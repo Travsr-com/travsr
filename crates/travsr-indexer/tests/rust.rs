@@ -972,3 +972,37 @@ fn a_sibling_workspace_crate_use_links_to_its_files() {
     let none = link_imports_rust_fs(&out.nodes, vname_path, "c", repo.path(), &[]);
     assert!(none.is_empty(), "{none:?}");
 }
+
+/// #1148 review: a `crates/*` member listed under `[workspace] exclude` is not
+/// importable, and a member whose `[lib] path` is not `src/lib.rs` resolves
+/// against that file's directory.
+#[test]
+fn workspace_crates_honour_exclude_and_lib_path() {
+    let repo = tempfile::tempdir().unwrap();
+    let write = |f: &str, text: &str| {
+        let p = repo.path().join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, text).unwrap();
+    };
+    write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/scratch/\"]\n",
+    );
+    write(
+        "crates/scratch/Cargo.toml",
+        "[package]\nname = \"scratch\"\n",
+    );
+    write("crates/scratch/src/lib.rs", "");
+    write(
+        "crates/flat/Cargo.toml",
+        "[package]\nname = \"flat\"\n[lib]\npath = \"lib.rs\"\n",
+    );
+    write("crates/flat/lib.rs", "");
+
+    let crates = rust_workspace_crates(repo.path());
+    let names: Vec<(&str, String)> = crates
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.to_string_lossy().replace('\\', "/")))
+        .collect();
+    assert_eq!(names, vec![("flat", "crates/flat".to_string())]);
+}
