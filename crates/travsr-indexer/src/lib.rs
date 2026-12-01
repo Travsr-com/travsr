@@ -456,7 +456,8 @@ pub fn link_imports_rust_fs(
 /// for [`link_imports_rust_fs`] (#1120): a member's `[lib] name`, else its
 /// package name with `-` read as `_`, mapped to its repo-relative `src/`.
 /// Members come from the root manifest's `[workspace] members`, as exact paths
-/// or a trailing `dir/*`; only members with a `src/lib.rs` are importable.
+/// or a trailing `dir/*`, less `[workspace] exclude`; only members with a lib
+/// root on disk (`[lib] path`, else `src/lib.rs`) are importable.
 /// Empty without a root `Cargo.toml`. Read once per batch, like
 /// [`parse_tsconfig_path_aliases`].
 pub fn rust_workspace_crates(repo_root: &Path) -> Vec<(String, std::path::PathBuf)> {
@@ -468,16 +469,20 @@ pub fn rust_workspace_crates(repo_root: &Path) -> Vec<(String, std::path::PathBu
         return Vec::new();
     };
     let mut dirs: Vec<std::path::PathBuf> = vec![std::path::PathBuf::new()];
-    let members = root
-        .get("workspace")
-        .and_then(|w| w.get("members"))
-        .and_then(|m| m.as_array())
-        .cloned();
-    for m in members
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|m| m.as_str())
-    {
+    let list = |key: &str| -> Vec<String> {
+        root.get("workspace")
+            .and_then(|w| w.get(key))
+            .and_then(|m| m.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|m| m.as_str())
+                    .map(|m| m.trim_end_matches('/').to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let exclude = list("exclude");
+    for m in &list("members") {
         match m.strip_suffix("/*") {
             Some(parent) => {
                 let Ok(entries) = std::fs::read_dir(repo_root.join(parent)) else {
@@ -493,24 +498,30 @@ pub fn rust_workspace_crates(repo_root: &Path) -> Vec<(String, std::path::PathBu
             None => dirs.push(std::path::PathBuf::from(m)),
         }
     }
+    dirs.retain(|d| !exclude.iter().any(|e| Path::new(e) == d));
     let mut out = Vec::new();
     for dir in dirs {
-        if !repo_root.join(&dir).join("src").join("lib.rs").is_file() {
-            continue;
-        }
         let Some(manifest) = read(&dir) else {
             continue;
         };
+        let lib = dir.join(
+            manifest
+                .get("lib")
+                .and_then(|l| l.get("path"))
+                .and_then(|p| p.as_str())
+                .unwrap_or("src/lib.rs"),
+        );
+        if !repo_root.join(&lib).is_file() {
+            continue;
+        }
         let name = manifest
             .get("lib")
             .and_then(|l| l.get("name"))
             .or_else(|| manifest.get("package").and_then(|p| p.get("name")))
             .and_then(|n| n.as_str());
         if let Some(name) = name {
-            out.push((
-                name.replace('-', "_"),
-                normalize_vname_path(&dir.join("src")),
-            ));
+            let src = lib.parent().unwrap_or(&dir);
+            out.push((name.replace('-', "_"), normalize_vname_path(src)));
         }
     }
     out
