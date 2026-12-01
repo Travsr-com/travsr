@@ -1576,6 +1576,15 @@ fn contentless_query_confidence(
     }
 }
 
+/// Whether signature `member` is a member of the symbol `owner` names
+/// (`variant:StoreError.Sqlite` of `enum:StoreError`), kind prefixes ignored.
+fn is_member_of(member: &str, owner: &str) -> bool {
+    let leaf = |s: &str| s.split_once(':').map_or(s, |(_, rest)| rest).to_string();
+    leaf(member)
+        .split_once('.')
+        .is_some_and(|(o, _)| o == leaf(owner))
+}
+
 /// #462 WS4: apply the anchor-gated rerank recall-floor rescue to a base verdict.
 ///
 /// Rescues `None → Weak` iff **all** hold: the base verdict abstained; the query is
@@ -1601,15 +1610,6 @@ fn contentless_query_confidence(
 /// alone let a `coverage=0.000` query be rescued. Requiring `coverage_ok`
 /// (`n_resolved >= 1`) means `get map handle` abstains while W1/W2
 /// (`coverage` 0.5–1.0) still rescue.
-/// Whether signature `member` is a member of the symbol `owner` names
-/// (`variant:StoreError.Sqlite` of `enum:StoreError`), kind prefixes ignored.
-fn is_member_of(member: &str, owner: &str) -> bool {
-    let leaf = |s: &str| s.split_once(':').map_or(s, |(_, rest)| rest).to_string();
-    leaf(member)
-        .split_once('.')
-        .is_some_and(|(o, _)| o == leaf(owner))
-}
-
 fn anchor_rescued_confidence(
     base: Confidence,
     g1_bypass: bool,
