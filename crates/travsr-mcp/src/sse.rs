@@ -1107,10 +1107,36 @@ mod tests {
     }
 
     /// #1134: SSE answered `tools/list` with "method not found" and served 7
-    /// tools. It now lists exactly `SSE_TOOLS`, and every listed tool reaches
-    /// its handler instead of "unknown tool".
+    /// tools. It now lists every stdio global tool except the ones left out on
+    /// purpose, and each listed tool reaches its handler.
     #[test]
     fn tools_list_matches_the_tools_sse_dispatches() {
+        // Spelled out here, not derived from SSE_TOOLS, so exposing one of these
+        // over SSE (or a new stdio tool) fails this test until it is decided.
+        const NOT_OVER_SSE: &[&str] = &[
+            "repos_list",
+            "repos_remove",
+            "repos_prune",
+            "get_daemon_logs",
+            "get_index_status",
+            "get_graph_health",
+            "get_graph_stats",
+            "get_graph_json",
+            "repo_languages",
+            "get_architecture_brief",
+            "get_subsystem_brief",
+            "check_invariants",
+        ];
+        let names = |v: &serde_json::Value| {
+            let mut n: Vec<String> = v["tools"]
+                .as_array()
+                .expect("a tools array")
+                .iter()
+                .filter_map(|t| t["name"].as_str().map(str::to_owned))
+                .collect();
+            n.sort_unstable();
+            n
+        };
         let repos = HashMap::new();
         let list: serde_json::Value = serde_json::from_str(&dispatch_tool_call(
             &json!({ "jsonrpc": "2.0", "id": "1", "method": "tools/list" }),
@@ -1118,16 +1144,9 @@ mod tests {
             &repos,
         ))
         .unwrap();
-        let mut listed: Vec<&str> = list["result"]["tools"]
-            .as_array()
-            .expect("tools/list must return a tools array")
-            .iter()
-            .filter_map(|t| t["name"].as_str())
-            .collect();
-        listed.sort_unstable();
-        let mut want = SSE_TOOLS.to_vec();
-        want.sort_unstable();
-        assert_eq!(listed, want);
+        let mut want = names(&crate::server::tools_list_global());
+        want.retain(|n| !NOT_OVER_SSE.contains(&n.as_str()));
+        assert_eq!(names(&list["result"]), want);
 
         for name in SSE_TOOLS {
             let resp = dispatch_tool_call(
@@ -1140,5 +1159,70 @@ mod tests {
             );
             assert!(!resp.contains("unknown tool"), "{name}: {resp}");
         }
+    }
+
+    /// #1134: the newly served get_context and get_snippets answer with source
+    /// over SSE, not only reach a dispatch arm.
+    #[test]
+    fn get_context_and_get_snippets_return_source_over_sse() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.ts"),
+            "function hello() {\n  return 'hi';\n}\n",
+        )
+        .unwrap();
+        let db = dir.path().join(".travsr/graph.db");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let mut store = travsr_store::SqliteStore::open(&db).unwrap();
+        let node = travsr_core::Node::new(
+            travsr_core::VName::new("corpus", "", "lib.ts", "typescript", "fn:hello"),
+            "function",
+        )
+        .with_line(1)
+        .with_end_line(3);
+        store
+            .write_file_graphs_batch(
+                &[travsr_store::FileGraph {
+                    nodes: vec![node],
+                    edges: vec![],
+                    vname_path: "lib.ts".to_string(),
+                    new_hash: "deadbeef".to_string(),
+                    source: None,
+                }],
+                false,
+            )
+            .unwrap();
+        store
+            .set_meta("repo_root", dir.path().to_str().unwrap())
+            .unwrap();
+        drop(store);
+        let key = dir.path().to_string_lossy().into_owned();
+        let repos = HashMap::from([(key.clone(), db)]);
+
+        let call = |name: &str, args: serde_json::Value| {
+            let resp: serde_json::Value = serde_json::from_str(&dispatch_tool_call(
+                &json!({
+                    "jsonrpc": "2.0", "id": "3", "method": "tools/call",
+                    "params": { "name": name, "arguments": args }
+                }),
+                "3",
+                &repos,
+            ))
+            .unwrap();
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let snippets = call(
+            "get_snippets",
+            json!({ "symbols": "hello", "path": "lib.ts", "repo": key }),
+        );
+        assert!(snippets.contains("return 'hi'"), "get_snippets: {snippets}");
+        let context = call(
+            "get_context",
+            json!({ "query": "hello", "include_snippets": true, "repo": key }),
+        );
+        assert!(context.contains("return 'hi'"), "get_context: {context}");
     }
 }
