@@ -5867,8 +5867,8 @@ pub fn init_running(repo_root: &Path) -> bool {
 /// three at once and left a 4 GB Linux VM with 3 MB free; the daemons
 /// themselves stayed under 340 MB. The returned guard holds an flock on
 /// `~/.travsr/phase-b.lock`, which the OS releases if the holder dies, so a
-/// crashed daemon never wedges the rest. `None` (no home, unwritable lock)
-/// runs unguarded, as before.
+/// crashed daemon never wedges the rest. `None` (no home, unwritable lock, a
+/// filesystem without flock) runs unguarded, as before.
 ///
 /// The wait is bounded: a holder can run several analyzers back to back, each
 /// up to its own LSIF timeout, and an unbounded wait would stall Phase B in
@@ -5891,13 +5891,28 @@ fn machine_phase_b_lock_within(wait: std::time::Duration) -> Option<std::fs::Fil
         .truncate(false) // used only as an flock handle
         .open(dir.join("phase-b.lock"))
         .ok()?;
-    if file.try_lock_exclusive().is_err() {
+    // Only contention is worth waiting for. Any other error (flock unsupported
+    // on some network mounts: ENOLCK, ENOTSUP) never clears, so run unguarded
+    // now instead of after the whole wait.
+    let held = |file: &std::fs::File| match file.try_lock_exclusive() {
+        Ok(()) => Some(true),
+        Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Some(false),
+        Err(e) => {
+            tracing::warn!(
+                event = "phase_b.lock",
+                err = %e,
+                "cannot lock phase-b.lock; running semantic indexing unguarded"
+            );
+            None
+        }
+    };
+    if !held(&file)? {
         tracing::info!(
             event = "phase_b.wait",
             "another repository's semantic indexing is running; waiting for it to finish"
         );
         let deadline = std::time::Instant::now() + wait;
-        while file.try_lock_exclusive().is_err() {
+        while !held(&file)? {
             if std::time::Instant::now() >= deadline {
                 tracing::warn!(
                     event = "phase_b.wait",
