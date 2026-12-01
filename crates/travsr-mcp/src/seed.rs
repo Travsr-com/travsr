@@ -2455,49 +2455,67 @@ pub(crate) fn build_seed_set(
         // runs only for a compound identifier (`stdio_tools_list`), the shape
         // an alias takes. A plain word (`sanitize`) keeps its name matches.
         let compound = travsr_core::ident::segments(token).len() >= 2;
-        let (exact_nodes, resolve_token, corrected): (Vec<CoreNode>, String, bool) =
-            if has_direct && (names_a_symbol || n_content != 1 || !compound) {
-                (direct_nodes, token.clone(), false)
-            } else {
-                // A bare name that exists only as an `as` alias (`Node as CoreNode`)
-                // anchors its original, as `find_references` resolves it. Parsers
-                // index the original name, so nothing else can ground it. Only for a
-                // single-token query: the lookup is a git grep. The impl/import of
-                // the original share its name but are not it (#991). The alias names
-                // only these definitions, so that count is its frequency: measured by
-                // the original (`Node`, ~700 symbols) it read as generic and abstained,
-                // and the cross-encoder cannot rate a name the definition never spells.
-                let aliased: Vec<CoreNode> = if n_content == 1 {
-                    crate::tools::resolve_alias(store, token, None)
-                        .into_iter()
-                        .filter(|n| n.kind != "impl" && n.kind != "import")
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                // Tried before the typo correction (#1154): an alias one edit from
-                // its original (`skeleton_for_node_inner`) is not a typo, and the
-                // correction would measure it by the original's frequency.
-                match aliased.first() {
-                    Some(orig) => {
-                        let name = travsr_core::ident::leaf_of(&orig.vname.signature).to_string();
-                        alias_freq = Some(aliased.len());
-                        (aliased, name, false)
-                    }
-                    None if has_direct => (direct_nodes, token.clone(), false),
-                    None => match corrections.get(token) {
-                        Some(fix) => {
-                            let fixed_nodes = store.search_nodes_by_name(fix).unwrap_or_default();
-                            if fixed_nodes.iter().any(|n| boundary(fix, n)) {
-                                (fixed_nodes, fix.clone(), true)
-                            } else {
-                                (direct_nodes, token.clone(), false)
-                            }
-                        }
-                        None => (direct_nodes, token.clone(), false),
-                    },
-                }
+        let (exact_nodes, resolve_token, corrected): (Vec<CoreNode>, String, bool) = if has_direct
+            && (names_a_symbol || n_content != 1 || !compound)
+        {
+            (direct_nodes, token.clone(), false)
+        } else {
+            // A bare name that exists only as an `as` alias (`Node as CoreNode`)
+            // anchors its original, as `find_references` resolves it. Parsers
+            // index the original name, so nothing else can ground it. Only for a
+            // single-token query: the lookup is a git grep. The impl/import of
+            // the original share its name but are not it (#991). The alias names
+            // only these definitions, so that count is its frequency: measured by
+            // the original (`Node`, ~700 symbols) it read as generic and abstained,
+            // and the cross-encoder cannot rate a name the definition never spells.
+            //
+            // Tried before the typo correction (#1154): an alias one edit from
+            // its original (`skeleton_for_node_inner`) is not a typo, and the
+            // correction would measure it by the original's frequency. Such an
+            // alias renames the correction itself, so its `as` line sits in a
+            // file importing it: only those files are searched. The full search
+            // took about 0.75 s on kubernetes, which every typo would pay.
+            let fixed_nodes = corrections
+                .get(token)
+                .filter(|_| !has_direct)
+                .map(|fix| store.search_nodes_by_name(fix).unwrap_or_default());
+            let files: Option<Vec<String>> = fixed_nodes.as_ref().map(|nodes| {
+                let mut f: Vec<String> = nodes
+                    .iter()
+                    .filter(|n| n.kind == "import")
+                    .map(|n| n.vname.path.clone())
+                    .collect();
+                f.sort();
+                f.dedup();
+                f
+            });
+            let aliased: Vec<CoreNode> = match &files {
+                Some(f) if f.is_empty() => Vec::new(),
+                _ if n_content != 1 => Vec::new(),
+                f => crate::tools::resolve_alias(store, token, None, f.as_deref().unwrap_or(&[]))
+                    .into_iter()
+                    .filter(|n| n.kind != "impl" && n.kind != "import")
+                    .collect(),
             };
+            match aliased.first() {
+                Some(orig) => {
+                    let name = travsr_core::ident::leaf_of(&orig.vname.signature).to_string();
+                    alias_freq = Some(aliased.len());
+                    (aliased, name, false)
+                }
+                None if has_direct => (direct_nodes, token.clone(), false),
+                None => match corrections.get(token).zip(fixed_nodes) {
+                    Some((fix, fixed_nodes)) => {
+                        if fixed_nodes.iter().any(|n| boundary(fix, n)) {
+                            (fixed_nodes, fix.clone(), true)
+                        } else {
+                            (direct_nodes, token.clone(), false)
+                        }
+                    }
+                    None => (direct_nodes, token.clone(), false),
+                },
+            }
+        };
 
         // #478: absent from the vocabulary (unknown token, or < 3 bytes so
         // never indexed) is treated as maximally generic, matching the
@@ -6262,6 +6280,20 @@ mod tests {
             "function",
         );
         store.put_node(&def).unwrap();
+        // The aliasing file's import, as the Rust parser records it: under the
+        // original name, which is what scopes the alias search.
+        store
+            .put_node(&Node::new(
+                VName::new(
+                    "corpus",
+                    "",
+                    "travsr-mcp/src/tools.rs",
+                    "rust",
+                    "use:travsr_analysis::skeleton::skeleton_for_node",
+                ),
+                "import",
+            ))
+            .unwrap();
         // Each segment of the original is common, as in travsr (freq 180), so
         // measured by it the alias read as generic. No helper is a closer typo
         // match than the original, so the correction is unique and fires.
