@@ -114,15 +114,13 @@ function parseHeader(line1: string, line2: string): ContextHeader | null {
 /**
  * Where a node-header row splits into `<sig> (<kind>)` and `<path>`.
  * PROTOCOL, not prose: rows print `" @ "` (#1116); rows from older travsr
- * builds used `" \u2014 "`, which is still accepted. Whichever comes first wins.
+ * builds used `" \u2014 "`, which is still accepted. A signature is free text
+ * and may contain either, so the split is the first separator right after a
+ * `(<kind>)`, the same rule `parseExecutionPath` applies.
  */
 function rowSeparator(line: string): { index: number; length: number } | null {
-  let best: { index: number; length: number } | null = null;
-  for (const sep of [" @ ", " \u2014 "]) {
-    const index = line.indexOf(sep);
-    if (index >= 0 && (best === null || index < best.index)) best = { index, length: sep.length };
-  }
-  return best;
+  const m = /\s\(\w+\)( @ | \u2014 )/.exec(line);
+  return m ? { index: m.index + m[0].length - m[1].length, length: m[1].length } : null;
 }
 
 function parseNodeLine(raw: string): Omit<ContextNode, "snippet"> | null {

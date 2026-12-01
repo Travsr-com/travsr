@@ -368,3 +368,20 @@ suite("context/parse: legacy em-dash separator", () => {
     );
   });
 });
+
+// #1144 review: a signature is free text, so a markdown heading may contain the
+// separator itself. The row splits after `(<kind>)`, not inside the signature.
+suite("context/parse: separator inside a signature", () => {
+  test("a heading containing ' @ ' keeps its full signature", () => {
+    const fixture = DEGRADED_FIXTURE.replace(
+      "foo (function) @ src/foo.ts:10",
+      "doc:h1: Deploy @ staging (heading) @ docs/a.md:1",
+    );
+    const p = parseContextResult(fixture);
+    assert.ok(isParsed(p), "must parse");
+    assert.strictEqual(p.nodes[0].sig, "doc:h1: Deploy @ staging");
+    assert.strictEqual(p.nodes[0].kind, "heading");
+    assert.strictEqual(p.nodes[0].path, "docs/a.md");
+    assert.strictEqual(p.nodes[0].line, 1);
+  });
+});
