@@ -2485,18 +2485,12 @@ fn cfg_gated_uses_note(
     let is_ident = |c: char| c.is_alphanumeric() || c == '_';
     // Each file's lines, and whether any of them is a cfg attribute that can
     // gate code (`#[cfg(test)]` cannot, see `cfg_gate_above`).
-    let mut files: HashMap<String, (Vec<String>, bool)> = HashMap::new();
+    let mut files: HashMap<String, (Vec<String>, bool, Option<String>)> = HashMap::new();
     // One answer per enclosing item: a common name hits the same item often.
     let mut gates: HashMap<NodeId, Option<String>> = HashMap::new();
     let mut hits = Vec::new();
     for line in body.lines() {
-        let mut parts = line.splitn(4, ':');
-        let (Some(path), Some(Ok(ln)), Some(Ok(col)), Some(text)) = (
-            parts.next(),
-            parts.next().map(str::parse::<u32>),
-            parts.next().map(str::parse::<usize>),
-            parts.next(),
-        ) else {
+        let Some((path, ln, col, text)) = split_grep_hit(line) else {
             continue;
         };
         // Whole word only: `find_references_raw` is not a use of `find_references`.
@@ -2516,9 +2510,10 @@ fn cfg_gated_uses_note(
         if is_def || recorded.iter().any(|(p, l)| p == path && *l == ln) {
             continue;
         }
-        // Cheap gate before any store lookup (about 1 ms each in a large
-        // file): most files have no cfg attribute that can gate code.
-        let (lines, gated) = files.entry(path.to_string()).or_insert_with(|| {
+        // Cheap gate before any per-item store lookup (about 1 ms each in a
+        // large file): most files have no cfg attribute that can gate code,
+        // and are not an out-of-line module behind one.
+        let (lines, gated, file_gate) = files.entry(path.to_string()).or_insert_with(|| {
             let lines: Vec<String> = std::fs::read_to_string(root.join(path))
                 .map(|s| s.lines().map(str::to_string).collect())
                 .unwrap_or_default();
@@ -2526,9 +2521,10 @@ fn cfg_gated_uses_note(
                 .iter()
                 .map(|l| l.trim())
                 .any(|l| l.starts_with("#[cfg(") && l != "#[cfg(test)]");
-            (lines, gated)
+            let file_gate = file_module_gate(store, &target.vname.corpus, path, &root);
+            (lines, gated, file_gate)
         });
-        if !*gated {
+        if !*gated && file_gate.is_none() {
             continue;
         }
         // The innermost definition and the innermost inline module around the
@@ -2550,7 +2546,8 @@ fn cfg_gated_uses_note(
                         cfg_gate_above(&item, lines, &root)
                     })
                     .clone()
-            });
+            })
+            .or_else(|| file_gate.clone());
         if let Some(gate) = gate {
             hits.push(format!("{path}:{ln} (in code behind `{gate}`)"));
         }
@@ -2565,6 +2562,18 @@ fn cfg_gated_uses_note(
          traced only in code enabled on the machine that built the index. {}]",
         hits.join(", ")
     ))
+}
+
+/// Split a `git grep -n --column` line, `path:line:col:text`, at the first
+/// `:<line>:<col>:`, so a path that contains `:` (legal on Linux and macOS)
+/// keeps its hit. Only a path containing `:<digits>:<digits>:` still splits early.
+fn split_grep_hit(line: &str) -> Option<(&str, u32, usize, &str)> {
+    line.match_indices(':').find_map(|(i, _)| {
+        let mut rest = line[i + 1..].splitn(3, ':');
+        let ln = rest.next()?.parse().ok()?;
+        let col = rest.next()?.parse().ok()?;
+        Some((&line[..i], ln, col, rest.next()?))
+    })
 }
 
 /// The `#[cfg(...)]` among the attribute lines right above `item`, as written.
@@ -2590,6 +2599,31 @@ fn cfg_gate_above(item: &CoreNode, lines: &[String], root: &std::path::Path) -> 
         return Some(attr.to_string());
     }
     skeleton_for_node_inner(item, root).and_then(|s| s.cfg)
+}
+
+/// The cfg gate on the `mod name;` that declares `path` as an out-of-line
+/// module (`#[cfg(windows)] mod win;` gates all of `win.rs`). The declaration
+/// sits in the parent file, linked to this file by a `file-module` resolves-to
+/// edge. One level only: a module nested under a gated one is not followed.
+fn file_module_gate(
+    store: &SqliteStore,
+    corpus: &str,
+    path: &str,
+    root: &std::path::Path,
+) -> Option<String> {
+    let file = store.file_node_at(corpus, path).ok().flatten()?;
+    store
+        .iter_edges_to(file)
+        .ok()?
+        .into_iter()
+        .filter(|e| e.kind == travsr_core::EdgeKind::ResolvesTo)
+        .filter_map(|e| store.get_node(e.src).ok().flatten())
+        .filter(|n| n.kind == "file-module")
+        .find_map(|decl| {
+            let text = std::fs::read_to_string(root.join(&decl.vname.path)).ok()?;
+            let lines: Vec<String> = text.lines().map(str::to_string).collect();
+            cfg_gate_above(&decl, &lines, root)
+        })
 }
 
 /// Structural fallback: enumerate caller definitions of `target` via `RefCall`
@@ -2765,6 +2799,9 @@ fn reference_fallback_from_edges(store: &SqliteStore, target: &CoreNode, header:
                     let text = std::fs::read_to_string(root.join(&v.path)).ok()?;
                     let lines: Vec<String> = text.lines().map(str::to_string).collect();
                     cfg_gate_above(&module, &lines, &root)
+                })
+                .or_else(|| {
+                    file_module_gate(store, &target.vname.corpus, &target.vname.path, &root)
                 })
             });
             if let Some(gate) = gate {
@@ -22033,6 +22070,84 @@ mod snippet_tests {
                 && !out.contains("src/lib.rs:9 (")
                 && !out.contains("src/lib.rs:10 ("),
             "the definition, a longer name (MARKS) and a comment are not uses: {out}"
+        );
+    }
+
+    #[test]
+    fn split_grep_hit_keeps_a_path_with_a_colon() {
+        assert_eq!(
+            split_grep_hit("src/a.rs:3:5:let x = y::z;"),
+            Some(("src/a.rs", 3, 5, "let x = y::z;"))
+        );
+        assert_eq!(
+            split_grep_hit("docs/a:b.rs:12:1:MARK"),
+            Some(("docs/a:b.rs", 12, 1, "MARK"))
+        );
+        assert_eq!(split_grep_hit("no hit here"), None);
+    }
+
+    #[test]
+    fn find_references_names_uses_in_a_cfg_gated_out_of_line_module() {
+        // #1153 review: `#[cfg(windows)] mod win;` in lib.rs gates all of
+        // win.rs, which carries no attribute of its own.
+        use std::process::Command;
+        use travsr_core::{Edge, EdgeKind, Node, VName};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .expect("git");
+        };
+        git(&["init", "-q"]);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub const MARK: &str = \"m\";\n#[cfg(windows)]\nmod win;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/win.rs"),
+            "fn probe() -> bool {\n    \"x\".contains(crate::MARK)\n}\n",
+        )
+        .unwrap();
+        git(&["add", "-A"]);
+
+        let mut store = travsr_store::SqliteStore::open_in_memory().unwrap();
+        let node = |path: &str, sig: &str, kind: &str, line: u32, end: u32| {
+            Node::new(VName::new("", "", path, "rust", sig), kind)
+                .with_line(line)
+                .with_end_line(end)
+        };
+        let mark = node("src/lib.rs", "const:MARK", "constant", 1, 1);
+        let decl = node("src/lib.rs", "filemod:win", "file-module", 3, 3);
+        let file = node("src/win.rs", "file", "file", 1, 3);
+        let probe = node("src/win.rs", "fn:probe", "function", 1, 3);
+        for n in [&mark, &decl, &file, &probe] {
+            store.put_node(n).unwrap();
+        }
+        store
+            .put_edge(&Edge::new(decl.id, file.id, EdgeKind::ResolvesTo))
+            .unwrap();
+        // Some other recorded use, so MARK is analyzed and the note runs.
+        let other = node("src/lib.rs", "fn:other", "function", 1, 1);
+        store.put_node(&other).unwrap();
+        store
+            .record_edge_sites(&[(other.id, mark.id, 1, None)])
+            .unwrap();
+        store
+            .set_meta("repo_root", &root.to_string_lossy())
+            .unwrap();
+
+        if !root.join(".git").exists() {
+            return; // git unavailable in this sandbox
+        }
+        let out = find_references(&store, "MARK", None);
+        assert!(
+            out.contains("src/win.rs:2 (in code behind `#[cfg(windows)]`)"),
+            "a use in a cfg-gated out-of-line module must be named: {out}"
         );
     }
 
