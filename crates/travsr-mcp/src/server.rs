@@ -1176,6 +1176,8 @@ fn handle_request_global(req: RpcRequest) -> Option<String> {
 /// distinct checkouts is an error listing them (#1110), never a silent pick.
 /// No match is the one "unknown repo" error for every tool (#1111): left to the
 /// tools, most answered an empty result or `nodes: 0`, which reads as a fact.
+/// The repo root an ambiguity error prints is accepted too, so every listed
+/// path selects its checkout even when its key is a legacy bare name.
 pub(crate) fn resolve_repo_arg(
     repos: &HashMap<String, PathBuf>,
     repo: Option<&str>,
@@ -1183,12 +1185,17 @@ pub(crate) fn resolve_repo_arg(
     let Some(name) = repo else {
         return Ok(None);
     };
+    let root_of = |db: &PathBuf| {
+        let root = db.parent().and_then(std::path::Path::parent).unwrap_or(db);
+        registry::strip_verbatim_prefix(&root.to_string_lossy()).into_owned()
+    };
     let mut matches: Vec<(&PathBuf, &String)> = repos
         .iter()
         .filter(|(k, db)| {
             (k.as_str() == name
                 || registry::strip_verbatim_prefix(k) == name
-                || registry::display_name(k) == name)
+                || registry::display_name(k) == name
+                || root_of(db) == name)
                 && db.exists()
         })
         .map(|(k, db)| (db, k))
@@ -1200,13 +1207,7 @@ pub(crate) fn resolve_repo_arg(
         [] => Err(crate::observability::UNKNOWN_REPO_ERR.to_owned()),
         [(_, key)] => Ok(Some((*key).clone())),
         many => {
-            let roots: Vec<String> = many
-                .iter()
-                .map(|(db, _)| {
-                    let root = db.parent().and_then(std::path::Path::parent).unwrap_or(db);
-                    registry::strip_verbatim_prefix(&root.to_string_lossy()).into_owned()
-                })
-                .collect();
+            let roots: Vec<String> = many.iter().map(|(db, _)| root_of(db)).collect();
             Err(format!(
                 "ambiguous repo '{name}': {} registered repos match, pass one of these paths as `repo`: {}",
                 roots.len(),
@@ -1784,6 +1785,20 @@ mod tests {
         assert_eq!(resolve_repo_arg(&repos, Some(&a)), Ok(Some(a.clone())));
         let err = resolve_repo_arg(&repos, Some("demo")).unwrap_err();
         assert!(err.contains(&a) && err.contains(&b), "got: {err}");
+
+        // An orphaned legacy key (bare name, own db): the root the error
+        // prints for it must select it.
+        let mut repos = HashMap::new();
+        let legacy_root = tmp.path().join("legacy/demo");
+        repos.insert("demo".to_string(), live_db("legacy/demo"));
+        repos.insert(a.clone(), live_db("a/demo"));
+        let err = resolve_repo_arg(&repos, Some("demo")).unwrap_err();
+        let legacy_root = legacy_root.to_string_lossy().into_owned();
+        assert!(err.contains(&legacy_root), "got: {err}");
+        assert_eq!(
+            resolve_repo_arg(&repos, Some(&legacy_root)),
+            Ok(Some("demo".to_string()))
+        );
     }
 
     /// #1111: an unknown `repo` got an empty envelope from most tools,
