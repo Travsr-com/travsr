@@ -1220,7 +1220,8 @@ pub(crate) fn resolve_repo_arg(
 /// The `tools/call` result for a `repo` that [`resolve_repo_arg`] rejected.
 pub(crate) fn repo_error_result(msg: &str) -> serde_json::Value {
     serde_json::json!({
-        "content": [{ "type": "text", "text": crate::observability::repo_error_text(msg) }]
+        "content": [{ "type": "text", "text": crate::observability::repo_error_text(msg) }],
+        "isError": true
     })
 }
 
@@ -1831,6 +1832,7 @@ mod tests {
                 Some(expected.as_str()),
                 "{name}: {resp}"
             );
+            assert_eq!(resp["result"]["isError"], true, "{name}: {resp}");
         }
     }
 
