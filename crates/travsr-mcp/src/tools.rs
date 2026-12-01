@@ -2416,6 +2416,31 @@ fn references_body_for_target(store: &SqliteStore, target: &CoreNode) -> String 
     }
 }
 
+/// The `#[cfg(...)]` among the attribute lines right above `item`, as written.
+/// Read from the lines, not a skeleton parse, which re-parses the whole file
+/// for every item and made a common name's scan cost hundreds of ms. The parse
+/// is kept only for an attribute that spans several lines. `#[cfg(test)]` is
+/// no gate here: rust-analyzer enables it for workspace crates, so an
+/// uncounted match in test code is another symbol's, not a missed use.
+fn cfg_gate_above(item: &CoreNode, lines: &[String], root: &std::path::Path) -> Option<String> {
+    let above = item.line.map_or(0, |l| l.saturating_sub(1) as usize);
+    let attr = lines
+        .get(..above.min(lines.len()))
+        .unwrap_or_default()
+        .iter()
+        .rev()
+        .map(|l| l.trim())
+        .take_while(|l| l.starts_with("#[") || l.starts_with("//"))
+        .find(|l| l.starts_with("#[cfg("))?;
+    if attr == "#[cfg(test)]" {
+        return None;
+    }
+    if attr.ends_with(")]") {
+        return Some(attr.to_string());
+    }
+    skeleton_for_node_inner(item, root).and_then(|s| s.cfg)
+}
+
 /// Structural fallback: enumerate caller definitions of `target` via `RefCall`
 /// edges when no `edge_sites` occurrence rows exist. Always labelled as
 /// degraded so the caller knows these are definition lines, not exact sites.
@@ -2574,10 +2599,23 @@ fn reference_fallback_from_edges(store: &SqliteStore, target: &CoreNode, header:
         // #1146: rust-analyzer traces only code enabled for the machine that
         // built the index, so a `#[cfg(windows)]` item indexed on macOS has no
         // recorded uses however many it has. Same soften shape as Dart above.
+        // The gate may sit on the item or on an inline module around it
+        // (`#[cfg(windows)] mod win { fn f() {} }`).
         if lang == "rust" {
-            let gate = resolve_repo_root(store)
-                .and_then(|root| skeleton_for_node_inner(target, &root))
-                .and_then(|s| s.cfg);
+            let gate = resolve_repo_root(store).and_then(|root| {
+                let own = skeleton_for_node_inner(target, &root).and_then(|s| s.cfg);
+                own.or_else(|| {
+                    let v = &target.vname;
+                    let module = store
+                        .enclosing_node_at(&v.corpus, &v.path, target.line?, &["module"])
+                        .ok()
+                        .flatten()?;
+                    let module = store.get_node(module).ok().flatten()?;
+                    let text = std::fs::read_to_string(root.join(&v.path)).ok()?;
+                    let lines: Vec<String> = text.lines().map(str::to_string).collect();
+                    cfg_gate_above(&module, &lines, &root)
+                })
+            });
             if let Some(gate) = gate {
                 return format!(
                     "{header}\n0 recorded reference(s), not a definitive zero: this \
@@ -21780,6 +21818,35 @@ mod snippet_tests {
         assert!(
             out.contains("not a definitive zero") && out.contains("#[cfg(windows)]"),
             "a cfg-gated definition must not earn the definitive zero: {out}"
+        );
+    }
+
+    #[test]
+    fn find_references_softens_zero_inside_a_cfg_gated_inline_module() {
+        // #1152 review: the attribute is on the enclosing module, not the fn.
+        let mut store = store_with_analyzed_target();
+        let module = travsr_core::Node::new(
+            travsr_core::VName::new("", "", "src/svc.rs", "rust", "mod:win"),
+            "module",
+        )
+        .with_line(19)
+        .with_end_line(21);
+        store.put_node(&module).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        let src = format!(
+            "{}#[cfg(windows)]\nmod win {{\nfn unused() {{}}\n}}\n",
+            "\n".repeat(17)
+        );
+        std::fs::write(dir.path().join("src/svc.rs"), src).unwrap();
+        store
+            .set_meta("repo_root", &dir.path().to_string_lossy())
+            .unwrap();
+
+        let out = find_references(&store, "unused", None);
+        assert!(
+            out.contains("not a definitive zero") && out.contains("#[cfg(windows)]"),
+            "a fn inside a cfg-gated module must not earn the definitive zero: {out}"
         );
     }
 
