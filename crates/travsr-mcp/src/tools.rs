@@ -1688,7 +1688,7 @@ pub(crate) fn resolve_reference_targets(
 ) -> RefTarget {
     let mut candidates = resolve_symbol_nodes(store, symbol, path);
     if candidates.is_empty() {
-        candidates = resolve_alias(store, symbol, path, &[]);
+        candidates = resolve_alias(store, symbol, path);
     }
 
     // C/C++ split a symbol into a header declaration and a source definition
@@ -1731,9 +1731,17 @@ pub(crate) fn resolve_reference_targets(
 /// name, so a lookup by the alias found nothing although its calls are in the
 /// graph under the original. One bounded text search over the indexed files,
 /// run only when the name has no definition of its own; an original that
-/// resolves to no definition (a cast like `x as u32`) is dropped. `files`, when
-/// not empty, limits the search to those paths.
+/// resolves to no definition (a cast like `x as u32`) is dropped.
 pub(crate) fn resolve_alias(
+    store: &SqliteStore,
+    symbol: &str,
+    path: Option<&str>,
+) -> Vec<CoreNode> {
+    resolve_alias_in(store, symbol, path, &[])
+}
+
+/// [`resolve_alias`], with the search limited to `files` when not empty.
+pub(crate) fn resolve_alias_in(
     store: &SqliteStore,
     symbol: &str,
     path: Option<&str>,
