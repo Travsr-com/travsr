@@ -384,12 +384,14 @@ fn repo_arg_by_basename_resolves_or_reports_ambiguity_end_to_end() {
         "got: {}",
         responses[1]
     );
-    let text = tool_text(&responses[1]);
-    assert!(text.contains("ambiguous repo 'demo'"), "got: {text}");
+    // Read the message out of the JSON envelope: Windows paths are escaped there.
+    let payload = envelope_json(&tool_text(&responses[1]));
+    let err = payload["error"].as_str().unwrap_or_default();
+    assert!(err.contains("ambiguous repo 'demo'"), "got: {payload}");
     assert!(
-        text.contains(&registry_key_for(fake_home.path(), &first))
-            && text.contains(&registry_key_for(fake_home.path(), &second)),
-        "both checkouts must be named: {text}"
+        err.contains(&registry_key_for(fake_home.path(), &first))
+            && err.contains(&registry_key_for(fake_home.path(), &second)),
+        "both checkouts must be named: {err}"
     );
 }
 
