@@ -16220,15 +16220,30 @@ fn parse_symbol_tokens(symbols_arg: &str) -> Vec<SymbolToken<'_>> {
             // always carries a trailing ":{line}" definition locator. The " ("
             // separates sig from kind; " @ " separates kind from path.
             // #1116: rows from older builds (or pasted from them) used
-            // " \u{2014} ", which is still accepted.
+            // " \u{2014} ", which is still accepted. A signature is free text (a
+            // test title) and may contain either, or " (", so the split is the
+            // first separator right after a `(<kind>)`, as the extension's
+            // `rowSeparator` does.
+            let after_kind = |p: usize| {
+                token[..p]
+                    .strip_suffix(')')
+                    .and_then(|h| h.rsplit_once(" ("))
+                    .is_some_and(|(_, kind)| {
+                        !kind.is_empty()
+                            && kind
+                                .chars()
+                                .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+                    })
+            };
             let sep = [" @ ", " \u{2014} "]
                 .into_iter()
-                .filter_map(|s| token.find(s).map(|p| (p, s.len())))
+                .flat_map(|s| token.match_indices(s).map(move |(p, _)| (p, s.len())))
+                .filter(|&(p, _)| after_kind(p))
                 .min();
             if let Some((em_pos, sep_len)) = sep {
-                // sig is everything before the first " ("
+                // sig is everything before the " (<kind>)"
                 let before_em = &token[..em_pos];
-                let sig = if let Some(p) = before_em.find(" (") {
+                let sig = if let Some(p) = before_em.rfind(" (") {
                     before_em[..p].trim()
                 } else {
                     before_em.trim()
@@ -17986,6 +18001,18 @@ mod snippet_tests {
         assert_eq!(t1m.len(), 1);
         assert!(
             matches!(t1m[0], SymbolToken::FullHeader { sig, .. } if sig == "fn:Iterator::next")
+        );
+
+        // A test title is free text: a " @ " or " (" inside it is not the
+        // separator, which follows the `(<kind>)`.
+        let title = "test:renders @ 2x (retina) (test) @ src/a.test.ts:3";
+        let tt = parse_symbol_tokens(title);
+        assert_eq!(tt.len(), 1);
+        assert!(
+            matches!(tt[0], SymbolToken::FullHeader { sig, path }
+                if sig == "test:renders @ 2x (retina)" && path == "src/a.test.ts"),
+            "FullHeader parse failed: {:?}",
+            tt[0]
         );
 
         // Tier 2: path:line or path:line-end.
