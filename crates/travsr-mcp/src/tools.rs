@@ -1737,6 +1737,16 @@ pub(crate) fn resolve_alias(
     symbol: &str,
     path: Option<&str>,
 ) -> Vec<CoreNode> {
+    resolve_alias_in(store, symbol, path, &[])
+}
+
+/// [`resolve_alias`], with the search limited to `files` when not empty.
+pub(crate) fn resolve_alias_in(
+    store: &SqliteStore,
+    symbol: &str,
+    path: Option<&str>,
+    files: &[String],
+) -> Vec<CoreNode> {
     if symbol.is_empty() || !symbol.chars().all(|c| c.is_alphanumeric() || c == '_') {
         return Vec::new();
     }
@@ -1751,7 +1761,7 @@ pub(crate) fn resolve_alias(
         store,
         &repo_root,
         &format!("as {symbol}"),
-        &[],
+        files,
         true,
         0,
         false,
