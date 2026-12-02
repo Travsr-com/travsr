@@ -2445,7 +2445,19 @@ pub(crate) fn build_seed_set(
         // always emitted as an anchor below, the cross-encoder reranker is the
         // precision backstop. Only fires on the exact-miss cold branch.
         let mut alias_freq: Option<usize> = None;
-        let (exact_nodes, resolve_token, corrected): (Vec<CoreNode>, String, bool) = if has_direct {
+        // #1156: a name match that only contains the alias
+        // (`stdio_tools_list_contains_synonym_tools` for `stdio_tools_list`)
+        // is not a symbol of that name, so the alias is still tried.
+        let names_a_symbol = direct_nodes
+            .iter()
+            .any(|n| travsr_core::ident::leaf_of(&n.vname.signature).eq_ignore_ascii_case(token));
+        // The lookup is a repo-wide git grep, so with name matches in hand it
+        // runs only for a compound identifier (`stdio_tools_list`), the shape
+        // an alias takes. A plain word (`sanitize`) keeps its name matches.
+        let compound = travsr_core::ident::segments(token).len() >= 2;
+        let (exact_nodes, resolve_token, corrected): (Vec<CoreNode>, String, bool) = if has_direct
+            && (names_a_symbol || n_content != 1 || !compound)
+        {
             (direct_nodes, token.clone(), false)
         } else {
             // A bare name that exists only as an `as` alias (`Node as CoreNode`)
@@ -2465,6 +2477,7 @@ pub(crate) fn build_seed_set(
             // took about 0.75 s on kubernetes, which every typo would pay.
             let fixed_nodes = corrections
                 .get(token)
+                .filter(|_| !has_direct)
                 .map(|fix| store.search_nodes_by_name(fix).unwrap_or_default());
             let files: Option<Vec<String>> = fixed_nodes.as_ref().map(|nodes| {
                 let mut f: Vec<String> = nodes
@@ -2492,6 +2505,7 @@ pub(crate) fn build_seed_set(
                     alias_freq = Some(aliased.len());
                     (aliased, name, false)
                 }
+                None if has_direct => (direct_nodes, token.clone(), false),
                 None => match corrections.get(token).zip(fixed_nodes) {
                     Some((fix, fixed_nodes)) => {
                         if fixed_nodes.iter().any(|n| boundary(fix, n)) {
@@ -6315,6 +6329,116 @@ mod tests {
         assert_ne!(
             seed_set.confidence,
             Confidence::None,
+            "{:?}",
+            seed_set.terms
+        );
+    }
+
+    /// #1156: `ask stdio_tools_list` never tried the alias: a test named
+    /// `stdio_tools_list_contains_synonym_tools` contains the token, which
+    /// counted as a name match although no symbol is named `stdio_tools_list`.
+    #[test]
+    fn build_seed_set_tries_an_alias_when_only_a_longer_name_contains_it() {
+        use travsr_core::{Node, VName};
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        for args in [&["init", "-q"][..], &["add", "."][..]] {
+            std::fs::create_dir_all(repo.path().join("travsr-mcp/src")).unwrap();
+            std::fs::write(
+                repo.path().join("travsr-mcp/src/lib.rs"),
+                "pub use server::{tools_list as stdio_tools_list, tools_list_global};\n",
+            )
+            .unwrap();
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(args)
+                .status()
+                .unwrap();
+        }
+        store
+            .set_meta("repo_root", &repo.path().to_string_lossy())
+            .unwrap();
+        let def = Node::new(
+            VName::new(
+                "corpus",
+                "",
+                "travsr-mcp/src/server.rs",
+                "rust",
+                "fn:tools_list",
+            ),
+            "function",
+        );
+        let longer = Node::new(
+            VName::new(
+                "corpus",
+                "",
+                "travsr-mcp/tests/conformance.rs",
+                "rust",
+                "fn:stdio_tools_list_contains_synonym_tools",
+            ),
+            "function",
+        );
+        store.put_node(&def).unwrap();
+        store.put_node(&longer).unwrap();
+
+        let seed_set = build_seed_set(
+            &store,
+            "stdio_tools_list",
+            &travsr_retrieval::OpenFilter,
+            vec![],
+            &HashMap::new(),
+            None,
+        );
+
+        assert_eq!(
+            seed_set.terms[0].top_node,
+            Some(def.id),
+            "{:?}",
+            seed_set.terms
+        );
+    }
+
+    /// #1156 review: a plain word with name matches does not pay for the alias
+    /// git grep, so `use x::flush as sanitize` does not displace
+    /// `fn:sanitize_row` for `ask sanitize`.
+    #[test]
+    fn build_seed_set_keeps_name_matches_for_a_plain_word() {
+        use travsr_core::{Node, VName};
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("lib.rs"), "use x::flush as sanitize;\n").unwrap();
+        for args in [&["init", "-q"][..], &["add", "."][..]] {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(args)
+                .status()
+                .unwrap();
+        }
+        store
+            .set_meta("repo_root", &repo.path().to_string_lossy())
+            .unwrap();
+        let node = |path: &str, sig: &str| {
+            Node::new(VName::new("corpus", "", path, "rust", sig), "function")
+        };
+        let flush = node("x/src/lib.rs", "fn:flush");
+        let longer = node("row/src/lib.rs", "fn:sanitize_row");
+        store.put_node(&flush).unwrap();
+        store.put_node(&longer).unwrap();
+
+        let seed_set = build_seed_set(
+            &store,
+            "sanitize",
+            &travsr_retrieval::OpenFilter,
+            vec![],
+            &HashMap::new(),
+            None,
+        );
+
+        assert_ne!(
+            seed_set.terms[0].top_node,
+            Some(flush.id),
             "{:?}",
             seed_set.terms
         );
