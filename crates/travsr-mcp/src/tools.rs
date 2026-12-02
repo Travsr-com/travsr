@@ -2490,20 +2490,18 @@ fn cfg_gated_uses_note(
     let mut gates: HashMap<NodeId, Option<String>> = HashMap::new();
     let mut hits = Vec::new();
     for line in body.lines() {
-        let Some((path, ln, col, text)) = split_grep_hit(line) else {
+        let Some((path, ln, _, text)) = split_grep_hit(line) else {
             continue;
         };
-        // Whole word only: `find_references_raw` is not a use of `find_references`.
-        let start = col.saturating_sub(1);
-        let before = text.get(..start).and_then(|t| t.chars().next_back());
-        let after = text
-            .get(start + name.len()..)
-            .and_then(|t| t.chars().next());
-        if before.is_some_and(is_ident) || after.is_some_and(is_ident) {
-            continue;
-        }
-        // A mention in a comment is not a use.
-        if text.get(..start).is_some_and(|t| t.contains("//")) {
+        // A mention in a comment is not a use, and only a whole word is:
+        // `find_references_raw` is not a use of `find_references`. Every
+        // occurrence on the line counts, not only the first git grep reports.
+        let code = &text[..line_comment_start(text)];
+        let whole_word = code.match_indices(name.as_str()).any(|(i, _)| {
+            !code[..i].chars().next_back().is_some_and(is_ident)
+                && !code[i + name.len()..].chars().next().is_some_and(is_ident)
+        });
+        if !whole_word {
             continue;
         }
         let is_def = path == target.vname.path && Some(ln) == target.line;
@@ -2562,6 +2560,23 @@ fn cfg_gated_uses_note(
          traced only in code enabled on the machine that built the index. {}]",
         hits.join(", ")
     ))
+}
+
+/// Byte offset where a `//` line comment starts in `line`, or its length when
+/// it has none. A `//` inside a string literal (a URL) starts no comment.
+fn line_comment_start(line: &str) -> usize {
+    let mut in_str = false;
+    let mut prev = '\0';
+    for (i, c) in line.char_indices() {
+        match c {
+            '"' if prev != '\\' => in_str = !in_str,
+            '/' if !in_str && prev == '/' => return i - 1,
+            _ => {}
+        }
+        // An escaped backslash escapes nothing after it.
+        prev = if prev == '\\' && c == '\\' { '\0' } else { c };
+    }
+    line.len()
 }
 
 /// Split a `git grep -n --column` line, `path:line:col:text`, at the first
@@ -22034,7 +22049,8 @@ mod snippet_tests {
         std::fs::create_dir_all(root.join("src")).unwrap();
         let src = "const MARK: &str = \"m\";\n\
                    fn active() -> bool {\n    \"x\".contains(MARK)\n}\n\
-                   #[cfg(windows)]\n#[test]\nfn win() {\n    assert!(\"x\".contains(MARK));\n    let _ = MARKS;\n    // MARK\n}\n";
+                   #[cfg(windows)]\n#[test]\nfn win() {\n    assert!(\"x\".contains(MARK));\n    let _ = MARKS;\n    // MARK\n    \
+                   let _ = (MARKS, MARK);\n    let _ = (\"http://x\", MARK);\n}\n";
         std::fs::write(root.join("src/lib.rs"), src).unwrap();
         git(&["add", "-A"]);
 
@@ -22046,7 +22062,7 @@ mod snippet_tests {
         };
         let mark = node("const:MARK", "constant", 1, 1);
         let active = node("fn:active", "function", 2, 4);
-        let win = node("fn:win", "function", 7, 11);
+        let win = node("fn:win", "function", 7, 13);
         for n in [&mark, &active, &win] {
             store.put_node(n).unwrap();
         }
@@ -22061,16 +22077,29 @@ mod snippet_tests {
             return; // git unavailable in this sandbox
         }
         let out = find_references(&store, "MARK", None);
-        assert!(
-            out.contains("src/lib.rs:8 (in code behind `#[cfg(windows)]`)"),
-            "the uncounted use in cfg-gated code must be named: {out}"
-        );
+        for ln in [8, 11, 12] {
+            assert!(
+                out.contains(&format!(
+                    "src/lib.rs:{ln} (in code behind `#[cfg(windows)]`)"
+                )),
+                "the uncounted use on line {ln} must be named (a later whole word on \
+                 a line, a use after a URL): {out}"
+            );
+        }
         assert!(
             !out.contains("src/lib.rs:1 (")
                 && !out.contains("src/lib.rs:9 (")
                 && !out.contains("src/lib.rs:10 ("),
             "the definition, a longer name (MARKS) and a comment are not uses: {out}"
         );
+    }
+
+    #[test]
+    fn line_comment_start_skips_slashes_in_strings() {
+        assert_eq!(line_comment_start("let x = 1; // MARK"), 11);
+        assert_eq!(line_comment_start("f(\"http://x\", MARK)"), 19);
+        assert_eq!(line_comment_start("f(\"a\\\\\") // MARK"), 9);
+        assert_eq!(line_comment_start("no comment"), 10);
     }
 
     #[test]
