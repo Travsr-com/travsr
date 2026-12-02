@@ -428,6 +428,68 @@ fn a_main_rs_in_a_subdirectory_is_its_own_crate_root() {
     }
 }
 
+/// #1120 follow-up: Rust 2018 lets a file name its own child module without
+/// `self::` (`mod ffi; use ffi::inner::X;`). A bare head that is no declared
+/// module (`serde::`) still links nowhere, even with a same-named file.
+#[test]
+fn a_bare_path_through_a_declared_child_module_resolves() {
+    let got = resolved_targets(
+        "mod ffi;\nuse ffi::inner::Marker;\nuse serde::Serialize;\n",
+        "crates/idx/src/lib.rs",
+        &[
+            "crates/idx/src/ffi/inner.rs",
+            "crates/idx/src/ffi/inner/mod.rs",
+            "crates/idx/src/serde.rs",
+        ],
+    );
+    assert_eq!(
+        got,
+        vec![
+            "crates/idx/src/ffi/inner.rs".to_string(),
+            "crates/idx/src/ffi/inner/mod.rs".to_string()
+        ]
+    );
+}
+
+/// #1159 review: an ordinary file's child modules live in its own directory
+/// (`a.rs` declares `mod b;` in `a/b.rs`), not beside it.
+#[test]
+fn a_bare_path_through_a_child_of_an_ordinary_file_resolves_in_its_dir() {
+    let got = resolved_targets(
+        "mod b;\nuse b::X;\n",
+        "crates/idx/src/a.rs",
+        &[
+            "crates/idx/src/a/b.rs",
+            "crates/idx/src/a/b/mod.rs",
+            "crates/idx/src/b.rs",
+        ],
+    );
+    assert_eq!(
+        got,
+        vec![
+            "crates/idx/src/a/b.rs".to_string(),
+            "crates/idx/src/a/b/mod.rs".to_string()
+        ]
+    );
+}
+
+/// #1159 review: the grouped re-export from the motivating lib.rs.
+#[test]
+fn a_grouped_use_through_a_declared_child_module_resolves() {
+    let got = resolved_targets(
+        "pub mod ffi;\npub use ffi::{FfiMarker, FfiMarkerKind};\n",
+        "crates/idx/src/lib.rs",
+        &["crates/idx/src/ffi.rs", "crates/idx/src/ffi/mod.rs"],
+    );
+    assert_eq!(
+        got,
+        vec![
+            "crates/idx/src/ffi.rs".to_string(),
+            "crates/idx/src/ffi/mod.rs".to_string()
+        ]
+    );
+}
+
 /// Review of #1132: with one segment after `super::` / `crate::`, the item
 /// lives in the starting module, whose file was never linked.
 #[test]
