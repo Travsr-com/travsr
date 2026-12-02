@@ -2479,10 +2479,12 @@ pub(crate) fn build_seed_set(
             let aliased: Vec<CoreNode> = match &files {
                 Some(f) if f.is_empty() => Vec::new(),
                 _ if n_content != 1 => Vec::new(),
-                f => crate::tools::resolve_alias(store, token, None, f.as_deref().unwrap_or(&[]))
-                    .into_iter()
-                    .filter(|n| n.kind != "impl" && n.kind != "import")
-                    .collect(),
+                f => {
+                    crate::tools::resolve_alias_in(store, token, None, f.as_deref().unwrap_or(&[]))
+                        .into_iter()
+                        .filter(|n| n.kind != "impl" && n.kind != "import")
+                        .collect()
+                }
             };
             match aliased.first() {
                 Some(orig) => {
