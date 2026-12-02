@@ -2803,7 +2803,10 @@ fn reference_fallback_from_edges(store: &SqliteStore, target: &CoreNode, header:
         // (`#[cfg(windows)] mod win { fn f() {} }`).
         if lang == "rust" {
             let gate = resolve_repo_root(store).and_then(|root| {
-                let own = skeleton_for_node_inner(target, &root).and_then(|s| s.cfg);
+                // `#[cfg(test)]` is no gate, as in `cfg_gate_above`.
+                let own = skeleton_for_node_inner(target, &root)
+                    .and_then(|s| s.cfg)
+                    .filter(|g| g != "#[cfg(test)]");
                 own.or_else(|| {
                     let v = &target.vname;
                     let module = store
@@ -22283,6 +22286,26 @@ mod snippet_tests {
             out.contains("not a definitive zero")
                 && out.contains("src/svc.rs:23 (in code behind `#[cfg(windows)]`)"),
             "a zero whose only use is cfg-gated must say so: {out}"
+        );
+    }
+
+    #[test]
+    fn find_references_keeps_the_definitive_zero_for_a_cfg_test_definition() {
+        // rust-analyzer enables `cfg(test)` for workspace crates, so a test-only
+        // helper with no recorded uses has none: the zero stays definitive.
+        let mut store = store_with_analyzed_target();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        let src = format!("{}#[cfg(test)]\nfn unused() {{}}\n", "\n".repeat(18));
+        std::fs::write(dir.path().join("src/svc.rs"), src).unwrap();
+        store
+            .set_meta("repo_root", &dir.path().to_string_lossy())
+            .unwrap();
+
+        let out = find_references(&store, "unused", None);
+        assert!(
+            !out.contains("not a definitive zero"),
+            "cfg(test) is enabled for workspace crates: {out}"
         );
     }
 
