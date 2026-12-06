@@ -1820,7 +1820,8 @@ pub(crate) fn resolve_alias(
 
 /// The `pub use` lines naming `name` in the files `import` names: for
 /// `use travsr_indexer::{FfiMarker as RichFfi}`, travsr-indexer's
-/// `pub use travsr_analysis::ffi::{FfiMarker, FfiMarkerKind};`.
+/// `pub use travsr_analysis::ffi::{FfiMarker, FfiMarkerKind};`. For a member
+/// of a list wrapped over several lines, the line that opens the list.
 fn reexport_lines(
     store: &SqliteStore,
     repo_root: &std::path::Path,
@@ -1834,14 +1835,24 @@ fn reexport_lines(
     body.lines()
         .filter_map(|hit| {
             let mut parts = hit.splitn(4, ':');
-            let (Some(path), Some(_), Some(_), Some(text)) =
+            let (Some(path), Some(line_no), Some(_), Some(text)) =
                 (parts.next(), parts.next(), parts.next(), parts.next())
             else {
                 return None;
             };
+            if !import_names_home(import, path) {
+                return None;
+            }
             let text = text.trim_start();
-            (text.starts_with("pub use ") && import_names_home(import, path))
-                .then(|| text.to_string())
+            if text.starts_with("pub use ") {
+                return Some(text.to_string());
+            }
+            let line_no: usize = line_no.parse().ok()?;
+            let file = std::fs::read_to_string(repo_root.join(path)).ok()?;
+            let above: Vec<&str> = file.lines().take(line_no.saturating_sub(1)).collect();
+            import_list_opener(&above)
+                .filter(|o| o.starts_with("pub use "))
+                .map(str::to_string)
         })
         .collect()
 }
@@ -12632,50 +12643,54 @@ mod tests {
     #[test]
     fn an_alias_of_a_reexport_resolves_through_the_pub_use() {
         use travsr_core::{Node, VName};
-        let mut store = SqliteStore::open_in_memory().unwrap();
-        let repo = tempfile::tempdir().unwrap();
-        let files = [
-            (
-                "travsr-plugin-host/src/convert.rs",
-                "use travsr_indexer::{FfiMarker as RichFfi, ParseOutput};\n",
-            ),
-            (
-                "travsr-indexer/src/ffi.rs",
-                "pub use travsr_analysis::ffi::{FfiMarker, FfiMarkerKind};\n",
-            ),
-        ];
-        for (path, text) in files {
-            let full = repo.path().join(path);
-            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
-            std::fs::write(full, text).unwrap();
-        }
-        for args in [&["init", "-q"][..], &["add", "."][..]] {
-            std::process::Command::new("git")
-                .arg("-C")
-                .arg(repo.path())
-                .args(args)
-                .status()
+        // #1157 review: rustfmt wraps a long re-export list, and the hit is
+        // then the member line, not the `pub use` line.
+        for reexport in [
+            "pub use travsr_analysis::ffi::{FfiMarker, FfiMarkerKind};\n",
+            "pub use travsr_analysis::ffi::{\n    FfiMarker,\n    FfiMarkerKind,\n};\n",
+        ] {
+            let mut store = SqliteStore::open_in_memory().unwrap();
+            let repo = tempfile::tempdir().unwrap();
+            let files = [
+                (
+                    "travsr-plugin-host/src/convert.rs",
+                    "use travsr_indexer::{FfiMarker as RichFfi, ParseOutput};\n",
+                ),
+                ("travsr-indexer/src/ffi.rs", reexport),
+            ];
+            for (path, text) in files {
+                let full = repo.path().join(path);
+                std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+                std::fs::write(full, text).unwrap();
+            }
+            for args in [&["init", "-q"][..], &["add", "."][..]] {
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(repo.path())
+                    .args(args)
+                    .status()
+                    .unwrap();
+            }
+            store
+                .set_meta("repo_root", &repo.path().to_string_lossy())
                 .unwrap();
-        }
-        store
-            .set_meta("repo_root", &repo.path().to_string_lossy())
-            .unwrap();
-        let def = |path: &str| {
-            Node::new(
-                VName::new("corpus", "", path, "rust", "struct:FfiMarker"),
-                "struct",
-            )
-        };
-        let home = def("travsr-analysis/src/ffi.rs");
-        let rival = def("travsr-plugin-protocol/src/ffi_marker.rs");
-        store.put_node(&home).unwrap();
-        store.put_node(&rival).unwrap();
+            let def = |path: &str| {
+                Node::new(
+                    VName::new("corpus", "", path, "rust", "struct:FfiMarker"),
+                    "struct",
+                )
+            };
+            let home = def("travsr-analysis/src/ffi.rs");
+            let rival = def("travsr-plugin-protocol/src/ffi_marker.rs");
+            store.put_node(&home).unwrap();
+            store.put_node(&rival).unwrap();
 
-        let ids: Vec<_> = resolve_alias(&store, "RichFfi", None)
-            .iter()
-            .map(|n| n.id)
-            .collect();
-        assert_eq!(ids, vec![home.id]);
+            let ids: Vec<_> = resolve_alias(&store, "RichFfi", None)
+                .iter()
+                .map(|n| n.id)
+                .collect();
+            assert_eq!(ids, vec![home.id], "{reexport}");
+        }
     }
 
     #[test]
