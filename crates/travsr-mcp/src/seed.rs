@@ -1578,11 +1578,18 @@ fn contentless_query_confidence(
 
 /// Whether signature `member` is a member of the symbol `owner` names
 /// (`variant:StoreError.Sqlite` of `enum:StoreError`), kind prefixes ignored.
+/// The owner is the segment before the member's last `.`, so a qualified
+/// member (`method:a.ModelCallRecord.new`) counts too.
 fn is_member_of(member: &str, owner: &str) -> bool {
-    let leaf = |s: &str| s.split_once(':').map_or(s, |(_, rest)| rest).to_string();
-    leaf(member)
-        .split_once('.')
-        .is_some_and(|(o, _)| o == leaf(owner))
+    fn body(s: &str) -> &str {
+        s.split_once(':').map_or(s, |(_, rest)| rest)
+    }
+    fn last(s: &str) -> &str {
+        s.rsplit('.').next().unwrap_or(s)
+    }
+    body(member)
+        .rsplit_once('.')
+        .is_some_and(|(o, _)| last(o) == last(body(owner)))
 }
 
 /// #462 WS4: apply the anchor-gated rerank recall-floor rescue to a base verdict.
@@ -6203,6 +6210,13 @@ mod tests {
     fn a_member_of_the_named_type_counts_as_naming_it() {
         assert!(is_member_of("variant:StoreError.Sqlite", "enum:StoreError"));
         assert!(is_member_of("field:AgentSpec.role", "struct:AgentSpec"));
+        // #1160 review: the owner is the segment before the last `.`.
+        assert!(is_member_of(
+            "method:a.ModelCallRecord.new",
+            "struct:ModelCallRecord"
+        ));
+        assert!(is_member_of("field:Outer.Inner.x", "struct:Inner"));
+        assert!(!is_member_of("field:Outer.Inner.x", "struct:Outer"));
         assert!(!is_member_of(
             "method:ClaudeCodeAdapter.user",
             "enum:EventKind"
