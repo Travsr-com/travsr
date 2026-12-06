@@ -103,15 +103,6 @@ function parseHeader(line1: string, line2: string): ContextHeader | null {
 }
 
 /**
- * Parse a non-indented node line.
- *
- * Format (tools.rs format_node_line):
- *   {sig} ({kind}) @ {path}[:{line}][ [package: {pkg}]] [via: {role}][ [score: {N.NN}]]
- *
- * Parsing strategy: strip optional trailing bracketed tags from right-to-left,
- * then split sig+kind from path on the em-dash separator.
- */
-/**
  * Where a node-header row splits into `<sig> (<kind>)` and `<path>`.
  * PROTOCOL, not prose: rows print `" @ "` (#1116); rows from older travsr
  * builds used `" \u2014 "`, which is still accepted. A signature is free text
@@ -123,6 +114,15 @@ function rowSeparator(line: string): { index: number; length: number } | null {
   return m ? { index: m.index + m[0].length - m[1].length, length: m[1].length } : null;
 }
 
+/**
+ * Parse a non-indented node line.
+ *
+ * Format (tools.rs format_node_line):
+ *   {sig} ({kind}) @ {path}[:{line}][ [package: {pkg}]] [via: {role}][ [score: {N.NN}]]
+ *
+ * Parsing strategy: strip optional trailing bracketed tags from right-to-left,
+ * then split sig+kind from path on the row separator.
+ */
 function parseNodeLine(raw: string): Omit<ContextNode, "snippet"> | null {
   let rest = raw.trim();
 
