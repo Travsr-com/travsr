@@ -1625,9 +1625,12 @@ fn resolve_symbol_nodes(store: &SqliteStore, symbol: &str, path: Option<&str>) -
     // tiers above miss. Split at the last `.`, search the member, and keep
     // candidates whose signature carries the container qualifier; fall back to
     // a bare-member match only when it is unique AND genuinely unqualified
-    // (never a match with some OTHER, unrelated container).
+    // (never a match with some OTHER, unrelated container). A Rust or C++ path
+    // (`McpCommand::resolve`) is the same access spelled with `::`, and stored
+    // signatures qualify it with `.` (`method:McpCommand.resolve`).
     if candidates.is_empty() {
-        if let Some((container, member)) = symbol.rsplit_once('.') {
+        let dotted = symbol.replace("::", ".");
+        if let Some((container, member)) = dotted.rsplit_once('.') {
             if !container.is_empty() && !member.is_empty() {
                 let found = store.search_nodes_by_name(member).unwrap_or_else(|e| {
                     tracing::warn!("resolve_symbol_nodes dotted search '{member}': {e}");
@@ -9323,10 +9326,15 @@ fn get_context_body(
         let is_exact = matches!(
             seed_source_map.get(&id),
             Some(crate::seed::SeedSource::Exact)
-        );
+        ) && crate::seed::names_a_query_term(n, &seed_set.terms);
         // #479: test classification overrides seed-provenance bucketing.
         let ms = if test_node_ids.contains(&id) {
             crate::seed::MatchSource::Tests
+        } else if !is_exact && crate::seed::is_member_of_named_type(n, &seed_set.terms) {
+            // #1114: a member of the named type leads the related section,
+            // ordered by score among members (display scores are at most 1).
+            let score = display_score_map.get(&id).copied().unwrap_or(0.0);
+            return (crate::seed::MatchSource::Semantic, 1.0 + score);
         } else {
             crate::seed::match_source(primary_seed_ids.contains(&id), is_exact)
         };
@@ -11055,7 +11063,9 @@ pub fn get_graph_json_global(
 
     let candidates: Vec<(&str, &PathBuf)> = match repo {
         Some(name) => {
-            if let Err(reason) = validate_mcp_arg(name) {
+            // #1145: registry keys are absolute repo roots, which
+            // `validate_mcp_arg` rejects. Same validator as `collect_global`.
+            if let Err(reason) = crate::sanitize::validate_mcp_repo_key_arg(name) {
                 tracing::warn!("get_graph_json_global rejected invalid repo arg: {reason}");
                 return "{}".to_string();
             }
@@ -11078,6 +11088,9 @@ pub fn get_graph_json_global(
     // #617: union of per-repo degraded-state signals, deduped.
     let mut all_signals: Vec<serde_json::Value> = Vec::new();
     let mut seen_signals: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // #1145: `coverage` describes one repo, so it is kept only when exactly
+    // one repo answers (always, with `repo` set), as in single-repo mode.
+    let mut coverages: Vec<serde_json::Value> = Vec::new();
 
     for (_repo_name, db_path) in candidates {
         if !db_path.exists() {
@@ -11102,6 +11115,9 @@ pub fn get_graph_json_global(
                     Ok(v) => v,
                     Err(_) => continue,
                 };
+                if parsed["nodes"].as_array().is_some_and(|n| !n.is_empty()) {
+                    coverages.push(parsed["coverage"].clone());
+                }
                 for node in parsed["nodes"].as_array().into_iter().flatten() {
                     let id = node["id"].as_str().unwrap_or("").to_string();
                     if !id.is_empty() && seen_node_ids.insert(id) {
@@ -11133,6 +11149,9 @@ pub fn get_graph_json_global(
     });
     if !all_signals.is_empty() {
         out["signals"] = serde_json::Value::Array(all_signals);
+    }
+    if let [coverage] = coverages.as_slice() {
+        out["coverage"] = coverage.clone();
     }
     match serde_json::to_string(&out) {
         Ok(s) => s,
@@ -14766,6 +14785,49 @@ mod tests {
         );
     }
 
+    /// #1145: the global merge dropped `coverage`. One answering repo keeps
+    /// it; two repos have no single coverage, so it stays out.
+    #[test]
+    fn global_graph_json_keeps_coverage_from_the_one_answering_repo() {
+        use travsr_core::{Node, VName};
+        let dir = tempfile::tempdir().unwrap();
+        let repo_db = |name: &str, sig: &str| {
+            let db = dir.path().join(format!("{name}.db"));
+            let mut store = travsr_store::SqliteStore::open(&db).unwrap();
+            let n = Node::new(VName::new("", "", "src/lib.rs", "rust", sig), "struct");
+            store.put_node(&n).unwrap();
+            (name.to_string(), db)
+        };
+        let repos: HashMap<String, PathBuf> =
+            HashMap::from([repo_db("a", "struct:Money"), repo_db("b", "struct:Other")]);
+        let call = |repos: &HashMap<String, PathBuf>| {
+            let raw = get_graph_json_global(
+                repos,
+                None,
+                &GraphJsonParams {
+                    query: "Money",
+                    direction: "both",
+                    depth: 1,
+                    kind_filter: "",
+                    provenance: "",
+                    token_budget: 0,
+                    mode: "",
+                    path_prefix: "",
+                },
+            );
+            serde_json::from_str::<serde_json::Value>(&raw).unwrap()
+        };
+
+        let one = call(&repos);
+        assert_eq!(one["coverage"]["language"], "rust", "{one}");
+
+        let both: HashMap<String, PathBuf> =
+            HashMap::from([repo_db("a", "struct:Money"), repo_db("c", "struct:Money")]);
+        let two = call(&both);
+        assert!(!two["nodes"].as_array().unwrap().is_empty(), "{two}");
+        assert!(two.get("coverage").is_none(), "{two}");
+    }
+
     #[test]
     fn global_overview_honours_token_budget_after_merge() {
         use travsr_core::{Node, VName};
@@ -14821,6 +14883,44 @@ mod tests {
             raw.len(),
             budget
         );
+    }
+    /// #1145: every registry key is an absolute repo root. Naming one in `repo`
+    /// must answer that repo's subgraph, not `{}`.
+    #[test]
+    fn global_subgraph_accepts_absolute_repo_key() {
+        use travsr_core::{Node, VName};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("graph.db");
+        {
+            let mut store = travsr_store::SqliteStore::open(&db).unwrap();
+            let n = Node::new(
+                VName::new("", "", "src/money.rs", "rust", "struct:Money"),
+                "struct",
+            );
+            store.put_node(&n).unwrap();
+        }
+        let key = dir.path().to_string_lossy().to_string();
+        let repos: HashMap<String, PathBuf> = HashMap::from([(key.clone(), db)]);
+
+        let raw = get_graph_json_global(
+            &repos,
+            Some(&key),
+            &GraphJsonParams {
+                query: "Money",
+                direction: "both",
+                depth: 1,
+                kind_filter: "",
+                provenance: "",
+                token_budget: 0,
+                mode: "",
+                path_prefix: "",
+            },
+        );
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let nodes = v["nodes"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no nodes: {raw}"));
+        assert!(!nodes.is_empty(), "absolute repo key must answer: {raw}");
     }
 
     #[test]
@@ -22253,6 +22353,39 @@ mod snippet_tests {
         assert!(
             !out.contains("ClassD.shared"),
             "must not match the other container: {out}"
+        );
+    }
+
+    #[test]
+    fn find_references_rust_path_resolves_like_dotted() {
+        // `Type::method` is how a Rust user names a method; the stored signature
+        // spells it `method:Type.method`, so it must resolve via the dotted tier.
+        use travsr_core::{Node, VName};
+        let mut store = travsr_store::SqliteStore::open_in_memory().unwrap();
+        let ours = Node::new(
+            VName::new(
+                "",
+                "",
+                "src/connect.rs",
+                "rust",
+                "method:McpCommand.resolve",
+            ),
+            "method",
+        )
+        .with_line(217);
+        let other = Node::new(
+            VName::new("", "", "src/config.rs", "rust", "method:Config.resolve"),
+            "method",
+        )
+        .with_line(9);
+        store.put_node(&ours).unwrap();
+        store.put_node(&other).unwrap();
+
+        let out = find_references_structured(&store, "McpCommand::resolve", None);
+        assert_eq!(out.status, "resolved");
+        assert_eq!(
+            out.resolved_to.map(|r| r.signature),
+            Some("method:McpCommand.resolve".to_string())
         );
     }
 
