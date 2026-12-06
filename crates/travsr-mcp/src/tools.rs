@@ -2593,25 +2593,54 @@ fn split_grep_hit(line: &str) -> Option<(&str, u32, usize, &str)> {
 
 /// The `#[cfg(...)]` among the attribute lines right above `item`, as written.
 /// Read from the lines, not a skeleton parse, which re-parses the whole file
-/// for every item and made a common name's scan cost hundreds of ms. The parse
-/// is kept only for an attribute that spans several lines. `#[cfg(test)]` is
-/// no gate here: rust-analyzer enables it for workspace crates, so an
+/// for every item and made a common name's scan cost hundreds of ms. An
+/// attribute rustfmt wrapped over several lines is joined back into one. The
+/// parse is kept only for a cfg line that does not end in `)]`. `#[cfg(test)]`
+/// is no gate here: rust-analyzer enables it for workspace crates, so an
 /// uncounted match in test code is another symbol's, not a missed use.
 fn cfg_gate_above(item: &CoreNode, lines: &[String], root: &std::path::Path) -> Option<String> {
-    let above = item.line.map_or(0, |l| l.saturating_sub(1) as usize);
-    let attr = lines
-        .get(..above.min(lines.len()))
-        .unwrap_or_default()
-        .iter()
-        .rev()
-        .map(|l| l.trim())
-        .take_while(|l| l.starts_with("#[") || l.starts_with("//"))
-        .find(|l| l.starts_with("#[cfg("))?;
+    let mut end = item
+        .line
+        .map_or(0, |l| l.saturating_sub(1) as usize)
+        .min(lines.len());
+    let attr = loop {
+        let line = lines.get(end.checked_sub(1)?)?.trim();
+        if line.starts_with("//") {
+            end -= 1;
+            continue;
+        }
+        let start = if line.starts_with("#[") {
+            end - 1
+        } else if line.ends_with(")]") {
+            // The closing line of a wrapped attribute: find its `#[` opener,
+            // without crossing a line of code.
+            (0..end - 1)
+                .rev()
+                .take_while(|&j| !lines[j].trim_end().ends_with([';', '{', '}']))
+                .find(|&j| lines[j].trim_start().starts_with("#["))?
+        } else {
+            return None;
+        };
+        let text = lines[start..end]
+            .iter()
+            .map(|l| l.trim())
+            .fold(String::new(), |mut s, l| {
+                if s.ends_with(',') {
+                    s.push(' ');
+                }
+                s.push_str(l);
+                s
+            });
+        if text.starts_with("#[cfg(") {
+            break text;
+        }
+        end = start;
+    };
     if attr == "#[cfg(test)]" {
         return None;
     }
     if attr.ends_with(")]") {
-        return Some(attr.to_string());
+        return Some(attr);
     }
     skeleton_for_node_inner(item, root).and_then(|s| s.cfg)
 }
@@ -22335,6 +22364,37 @@ mod snippet_tests {
         assert!(
             out.contains("not a definitive zero") && out.contains("#[cfg(windows)]"),
             "a fn inside a cfg-gated module must not earn the definitive zero: {out}"
+        );
+    }
+
+    #[test]
+    fn find_references_softens_zero_inside_a_wrapped_cfg_gated_inline_module() {
+        // #1152 review: rustfmt wraps a long cfg(any(...)) over several lines,
+        // so the line right above the module is `))]`, not `#[`.
+        let mut store = store_with_analyzed_target();
+        let module = travsr_core::Node::new(
+            travsr_core::VName::new("", "", "src/svc.rs", "rust", "mod:win"),
+            "module",
+        )
+        .with_line(19)
+        .with_end_line(21);
+        store.put_node(&module).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        let src = format!(
+            "{}#[cfg(any(\n    target_os = \"linux\",\n    target_os = \"android\"\n))]\nmod win {{\nfn unused() {{}}\n}}\n",
+            "\n".repeat(14)
+        );
+        std::fs::write(dir.path().join("src/svc.rs"), src).unwrap();
+        store
+            .set_meta("repo_root", &dir.path().to_string_lossy())
+            .unwrap();
+
+        let out = find_references(&store, "unused", None);
+        assert!(
+            out.contains("not a definitive zero")
+                && out.contains(r#"#[cfg(any(target_os = "linux", target_os = "android"))]"#),
+            "a wrapped cfg on the enclosing module must gate the zero too: {out}"
         );
     }
 
