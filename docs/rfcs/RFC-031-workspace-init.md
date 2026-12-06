@@ -155,7 +155,21 @@ the debounced Phase B run.
 over the working tree in plain mode. It honours the folder's `.gitignore`, and
 the result lines go through the same filters as in a git repo (`SKIP_DIRS`,
 binary files, `.travsrignore`). The pass that re-includes gitignored files
-needs a repository and is skipped.
+(a `!` rule in `.travsrignore`) cannot list them with `git ls-files`, so in plain
+mode it walks the tree and keeps the files a `!` rule whitelists, minus the ones
+the first pass already searched.
+
+**Pending references.** In a git repo the references still pending "in recent
+edits" are those in files that differ from `HEAD`. A plain folder has no `HEAD`,
+so they are the pending references in files modified after the revision marker
+(`plain-<hex ms>`) Phase B last analysed.
+
+**Mode and `.gitignore`.** The mode is the stored `vcs` marker, not a `.git`
+probe. A `.git` that appears after init does not change the walk's ignore rules
+or let the watcher overwrite the `plain-<n>` marker with a commit SHA; the next
+`travsr init` re-classifies the folder. `init` writes the managed `.travsr/`
+block to `.gitignore` in a plain folder too, so a later `git init && git add -A`
+does not commit the graph.
 
 **Index status fields.** `get_index_status` reports `staleness.is_stale` and
 `head_commit` as null in plain mode, since there is no HEAD to compare. After a

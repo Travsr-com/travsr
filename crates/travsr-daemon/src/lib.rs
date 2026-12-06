@@ -863,7 +863,14 @@ fn runtime_files_already_ignored(repo_root: &Path) -> bool {
 fn scaffold_gitignore(repo_root: &Path) -> anyhow::Result<bool> {
     let path = repo_root.join(".gitignore");
     let text = std::fs::read_to_string(&path).unwrap_or_default();
-    let Some(new_text) = managed_gitignore_text(&text, || runtime_files_already_ignored(repo_root))
+    // `git check-ignore` exits 128 outside a repository, which
+    // `runtime_files_already_ignored` reads as "cannot tell, leave it alone". A
+    // plain folder has no repository to ask, so nothing can be ignored yet: write
+    // the block, or a later `git init && git add -A` commits the graph and its
+    // WAL and brings #893 back.
+    let plain = !is_git_checkout(repo_root);
+    let Some(new_text) =
+        managed_gitignore_text(&text, || !plain && runtime_files_already_ignored(repo_root))
     else {
         return Ok(false);
     };
@@ -1541,7 +1548,10 @@ fn next_plain_revision(prev: &str) -> String {
         .strip_prefix(PLAIN_REV_PREFIX)
         .and_then(|h| u64::from_str_radix(h, 16).ok())
         .unwrap_or(0);
-    format!("{PLAIN_REV_PREFIX}{:x}", now_ms.max(prev_ms + 1))
+    format!(
+        "{PLAIN_REV_PREFIX}{:x}",
+        now_ms.max(prev_ms.saturating_add(1))
+    )
 }
 
 /// The revision marker for a plain index after an init pass. Reuses the stored
@@ -1577,6 +1587,15 @@ fn plain_revision(store: &SqliteStore, tree_changed: bool) -> String {
 ///
 /// Inside a git repo the builder is exactly what it was before plain mode.
 pub fn source_walker(repo_root: &Path) -> ignore::WalkBuilder {
+    source_walker_in(repo_root, !is_git_checkout(repo_root))
+}
+
+/// [`source_walker`] with the mode given rather than probed. A caller that
+/// already knows the folder is a plain index (the stored `vcs` marker) passes
+/// `plain = true`, so a `.git` that appeared after `travsr init` does not turn
+/// on git ignore rules (parent `.gitignore`, `require_git`) for a folder whose
+/// watcher and every other reader still treat it as plain.
+pub fn source_walker_in(repo_root: &Path, plain: bool) -> ignore::WalkBuilder {
     let mut builder = ignore::WalkBuilder::new(repo_root);
     builder
         .hidden(false)
@@ -1585,7 +1604,7 @@ pub fn source_walker(repo_root: &Path) -> ignore::WalkBuilder {
         // T3 (1a): honor .travsrignore (gitignore-syntax) in addition to .gitignore.
         // Precedence: SKIP_DIRS (hard) < .gitignore < .travsrignore (user wins).
         .add_custom_ignore_filename(".travsrignore");
-    if !is_git_checkout(repo_root) {
+    if plain {
         builder.require_git(false).parents(false);
     }
     builder
@@ -6704,8 +6723,13 @@ pub fn reindex_files_reporting(
     // Only write when at least one file actually changed — avoids stamping
     // noise events (sockets, gitignored files, directories) as a real reindex.
     if any_changed {
-        if let Ok(sha) = read_head_commit_sha(repo_root) {
-            let _ = store.set_meta("last_commit", &sha);
+        // A plain index keeps its `plain-<n>` revision marker even after a `.git`
+        // appears: overwriting it with a commit SHA while `vcs` still says `none`
+        // would split the two. The next `travsr init` re-classifies the folder.
+        if !is_plain_store(store) {
+            if let Ok(sha) = read_head_commit_sha(repo_root) {
+                let _ = store.set_meta("last_commit", &sha);
+            }
         }
 
         // #583: rewriting a file's Phase A nodes drops that file's Phase B
@@ -7013,7 +7037,7 @@ fn gc_freshness_tick(
         reconcile_head_drift(repo_root, store, phase_b_scheduler, index_tx);
         return;
     }
-    if plain_reconcile_due(true, *seen, drops_now) {
+    if plain_reconcile_due(*seen, drops_now) {
         if reconcile_plain_tree(repo_root, store, phase_b_scheduler, index_tx).is_some() {
             *seen = Some(drops_now);
         }
@@ -7025,14 +7049,14 @@ fn gc_freshness_tick(
     }
 }
 
-/// Whether a gc tick should run the whole-tree reconcile (RFC-031 D2).
+/// Whether a plain-mode gc tick should run the whole-tree reconcile (RFC-031 D2).
 ///
-/// A git repo always reconciles: `reconcile_head_drift` is a cheap marker
-/// compare that returns early when `HEAD` has not moved. Plain mode has no such
-/// marker, so each pass costs a hash of every file and runs only at startup
-/// (`seen_drops` is `None`) or when events were dropped since the last pass.
-fn plain_reconcile_due(plain: bool, seen_drops: Option<u64>, drops_now: u64) -> bool {
-    !plain || seen_drops != Some(drops_now)
+/// A git repo has a cheap marker compare in `reconcile_head_drift` instead.
+/// Plain mode has no such marker, so each pass costs a hash of every file and
+/// runs only at startup (`seen_drops` is `None`) or when events were dropped
+/// since the last pass.
+fn plain_reconcile_due(seen_drops: Option<u64>, drops_now: u64) -> bool {
+    seen_drops != Some(drops_now)
 }
 
 /// The files a plain-mode reconcile visits: what the init walk indexes, as
@@ -7045,7 +7069,8 @@ fn plain_reconcile_due(plain: bool, seen_drops: Option<u64>, drops_now: u64) -> 
 /// prune that follows only removes a file that is also gone from disk.
 pub fn plain_tree_files(repo_root: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    for entry in source_walker(repo_root).build() {
+    // Always the plain walk: this is only called for an index stored as plain.
+    for entry in source_walker_in(repo_root, true).build() {
         let entry = match entry {
             Ok(e) => e,
             Err(err) => {
@@ -7102,11 +7127,19 @@ fn reconcile_plain_tree(
     let ignore = watcher::build_ignore_matcher(repo_root);
     paths.retain(|p| !watcher::should_skip_all(p, repo_root, &ignore));
 
-    let before = store
+    // A snapshot that cannot be read is a failed pass, not an empty index: with
+    // an empty map every file would look changed and arm a whole-project Phase B.
+    let before = match store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_all_file_hashes()
-        .unwrap_or_default();
+    {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::warn!(err = %e, "plain reconcile: could not read stored hashes");
+            return None;
+        }
+    };
     // A file that cannot be read is passed on too: the reindex reports it, or
     // treats a vanished one as a delete.
     let changed_paths: Vec<PathBuf> = paths
@@ -7125,6 +7158,25 @@ fn reconcile_plain_tree(
         .cloned()
         .collect();
 
+    // What this pass itself found different: a file whose hash differs from the
+    // snapshot, or a stored file the walk no longer sees and the disk no longer
+    // has (the prune only removes those). Judged from the snapshot and the walk,
+    // not by comparing the table before and after, so a watcher write that lands
+    // in between cannot read as a change this pass made.
+    let walked: std::collections::HashSet<String> = paths
+        .iter()
+        .map(|p| {
+            p.strip_prefix(repo_root)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    let pruned_any = before
+        .keys()
+        .any(|k| !walked.contains(k) && !repo_root.join(k).exists());
+    let pass_changed = !changed_paths.is_empty() || pruned_any;
+
     let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
     let (dirty, files) =
         match reconcile_tracked_tree_subset(repo_root, &mut s, paths, Some(&changed_paths)) {
@@ -7134,12 +7186,11 @@ fn reconcile_plain_tree(
                 return None;
             }
         };
-    let after = s.get_all_file_hashes().unwrap_or_default();
     // A file edited while the daemon ran was already reindexed by the watcher,
     // so the hashes match here, but the semantic layer was left degraded and
     // flagged `phase_b_dirty` (#583). That is a reason to rebuild as well.
     let semantic_dirty = s.get_meta("phase_b_dirty").ok().flatten().as_deref() == Some("1");
-    let changed = before != after || semantic_dirty;
+    let changed = pass_changed || semantic_dirty;
 
     if changed && s.get_signature_format_version().ok() == Some(SIGNATURE_FORMAT_VERSION) {
         let prev = s.get_meta("last_commit").ok().flatten().unwrap_or_default();
@@ -14704,6 +14755,65 @@ mod tests {
         assert!(!sched.is_pending(), "no change, so no Phase B run");
     }
 
+    /// `init` in a plain folder must write the managed `.gitignore` block even
+    /// though `git check-ignore` cannot run there (exit 128), or a later
+    /// `git init && git add -A` commits the graph and its WAL (#893).
+    #[test]
+    fn plain_folder_init_writes_the_gitignore_block() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!is_git_checkout(tmp.path()));
+        assert!(scaffold_gitignore(tmp.path()).unwrap());
+        let text = std::fs::read_to_string(tmp.path().join(".gitignore")).unwrap();
+        assert!(text.contains(GITIGNORE_BEGIN_PREFIX), "{text}");
+        assert!(text.contains("/.travsr/*"), "{text}");
+        // Idempotent: a second run leaves the balanced block alone.
+        assert!(!scaffold_gitignore(tmp.path()).unwrap());
+    }
+
+    /// A plain index whose folder later gains a `.git` keeps its `plain-<n>`
+    /// marker when the watcher reindexes a file: overwriting it with a commit SHA
+    /// would leave `vcs=none` next to a git revision.
+    #[test]
+    fn watcher_reindex_keeps_the_plain_marker_after_git_init() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("svc.ts"), "export class Svc { go() {} }").unwrap();
+        let (store, sched, index_tx) = plain_fixture(tmp.path());
+        assert!(reconcile_plain_tree(tmp.path(), &store, &sched, &index_tx).unwrap());
+        git_init(tmp.path());
+        git_commit_all(tmp.path(), "first");
+        let marker = {
+            let s = store.lock().unwrap_or_else(|e| e.into_inner());
+            s.get_meta("last_commit").unwrap().unwrap()
+        };
+        assert!(marker.starts_with(PLAIN_REV_PREFIX));
+
+        std::fs::write(tmp.path().join("svc.ts"), "export class Svc { go2() {} }").unwrap();
+        let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
+        reindex_files(&[tmp.path().join("svc.ts")], tmp.path(), &mut s).unwrap();
+        assert_eq!(
+            s.get_meta("last_commit").unwrap().as_deref(),
+            Some(marker.as_str()),
+            "a plain index must not take a git SHA"
+        );
+    }
+
+    /// The reconcile walk is driven by the stored mode: a `.git` that appeared
+    /// after init does not bring a parent `.gitignore` back into the walk.
+    #[test]
+    fn plain_walk_ignores_parent_gitignore_even_with_a_git_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join(".gitignore"), "from_parent.ts\n").unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        git_init(&ws);
+        std::fs::write(ws.join("from_parent.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(ws.join("kept.ts"), "export const b = 2;\n").unwrap();
+        assert_eq!(
+            rel_sorted(&ws, plain_tree_files(&ws)),
+            vec!["from_parent.ts", "kept.ts"]
+        );
+    }
+
     /// A file deleted while the daemon was down leaves no ghost behind, and the
     /// deletion counts as a change.
     #[test]
@@ -14835,14 +14945,11 @@ mod tests {
     /// at startup, then only when events were dropped since the last pass.
     #[test]
     fn plain_reconcile_runs_at_startup_and_after_dropped_events_only() {
-        // Git: always due, whatever the counters say.
-        assert!(plain_reconcile_due(false, None, 0));
-        assert!(plain_reconcile_due(false, Some(7), 7));
-        // Plain: the first tick is due, a quiet tick is not, a drop is.
-        assert!(plain_reconcile_due(true, None, 0));
-        assert!(!plain_reconcile_due(true, Some(0), 0));
-        assert!(plain_reconcile_due(true, Some(0), 3));
-        assert!(!plain_reconcile_due(true, Some(3), 3));
+        // The first tick is due, a quiet tick is not, a drop is.
+        assert!(plain_reconcile_due(None, 0));
+        assert!(!plain_reconcile_due(Some(0), 0));
+        assert!(plain_reconcile_due(Some(0), 3));
+        assert!(!plain_reconcile_due(Some(3), 3));
     }
 
     /// Marker == HEAD is the healthy steady state: the periodic tick must be

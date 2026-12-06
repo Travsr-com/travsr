@@ -74,11 +74,7 @@ pub fn find_root_for_init(start: &Path) -> anyhow::Result<InitRoot> {
 }
 
 fn resolve_init_root(start: &Path, home: Option<&Path>) -> anyhow::Result<InitRoot> {
-    let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
-    };
-    let is_home = |p: &Path| home.is_some_and(|h| same(p, h));
+    let is_home = |p: &Path| home.is_some_and(|h| same_dir(p, h));
 
     match find_git_root_for_write(start) {
         Ok(root) if root.join(".git").exists() => {
@@ -108,6 +104,13 @@ fn resolve_init_root(start: &Path, home: Option<&Path>) -> anyhow::Result<InitRo
     }
 }
 
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
 /// Plain mode never indexes `$HOME` or the filesystem root: neither has a
 /// natural boundary, so it is never what the user meant.
 fn refuse_unbounded_root(root: &Path, is_home: &dyn Fn(&Path) -> bool) -> anyhow::Result<()> {
@@ -123,6 +126,14 @@ fn refuse_unbounded_root(root: &Path, is_home: &dyn Fn(&Path) -> bool) -> anyhow
 }
 
 fn resolve_repo_root(start: &Path, mode: WorktreeMode) -> anyhow::Result<PathBuf> {
+    resolve_repo_root_with_home(start, mode, dirs::home_dir().as_deref())
+}
+
+fn resolve_repo_root_with_home(
+    start: &Path,
+    mode: WorktreeMode,
+    home: Option<&Path>,
+) -> anyhow::Result<PathBuf> {
     let mut current = start.to_path_buf();
     loop {
         let git_entry = current.join(".git");
@@ -153,10 +164,15 @@ fn resolve_repo_root(start: &Path, mode: WorktreeMode) -> anyhow::Result<PathBuf
             // the registry is skipped under `TRAVSR_DISABLE_REGISTRY`, and an
             // entry can fail to write or be pruned, while `.travsr/graph.db`
             // lives with the folder.
-            if let Some(root) = start
-                .ancestors()
-                .find(|dir| dir.join(".travsr/graph.db").is_file())
-            {
+            //
+            // `$HOME` and `/` are skipped, as `init` refuses them: a stray index
+            // left at `~` (a dotfiles repo whose `.git` was removed) must not make
+            // `daemon`, `status` or `mcp` from `~/notes` act on the whole home.
+            if let Some(root) = start.ancestors().find(|dir| {
+                dir.join(".travsr/graph.db").is_file()
+                    && dir.parent().is_some()
+                    && !home.is_some_and(|h| same_dir(dir, h))
+            }) {
                 return Ok(root.to_path_buf());
             }
             anyhow::bail!(
@@ -447,6 +463,31 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         let root = resolve_repo_root(&sub, WorktreeMode::StayInWorktree).unwrap();
         assert_eq!(root, tmp.path());
+    }
+
+    #[test]
+    fn a_stray_index_at_home_is_not_a_root_for_commands_below_it() {
+        // `init` refuses `~`; `daemon`, `status` and `mcp` must not resolve to it
+        // either, or they would watch and reconcile the whole home directory.
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".travsr")).unwrap();
+        std::fs::write(home.path().join(".travsr/graph.db"), b"").unwrap();
+        let notes = home.path().join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        let err =
+            resolve_repo_root_with_home(&notes, WorktreeMode::StayInWorktree, Some(home.path()))
+                .unwrap_err();
+        assert!(err.to_string().contains("travsr init"), "{err}");
+        // A nearer index still wins, with the home index present above it.
+        std::fs::create_dir_all(notes.join(".travsr")).unwrap();
+        std::fs::write(notes.join(".travsr/graph.db"), b"").unwrap();
+        let root = resolve_repo_root_with_home(
+            &notes.join("sub"),
+            WorktreeMode::StayInWorktree,
+            Some(home.path()),
+        )
+        .unwrap();
+        assert_eq!(root, notes);
     }
 
     #[test]

@@ -344,6 +344,12 @@ pub fn pending_refs_in_edited_files(store: &SqliteStore) -> Vec<(String, u64)> {
     let Some(root) = store.resolve_repo_root().filter(|_| dirty) else {
         return Vec::new();
     };
+    // A plain folder (`vcs=none`) has no `git diff` to name the edited files, so
+    // git would answer nothing and the count would read zero however many
+    // references are pending.
+    if store.get_meta("vcs").ok().flatten().as_deref() == Some("none") {
+        return plain_pending_refs_since_last_revision(store, &root);
+    }
     let git_paths = |args: &[&str]| -> Vec<String> {
         std::process::Command::new("git")
             .arg("-C")
@@ -369,6 +375,42 @@ pub fn pending_refs_in_edited_files(store: &SqliteStore) -> Vec<(String, u64)> {
         .unwrap_or_default()
         .into_iter()
         .filter(|(path, _)| edited.contains(path))
+        .collect()
+}
+
+/// Plain mode's stand-in for "files that differ from HEAD": the files modified
+/// after the revision marker (`plain-<hex ms>`, minted by the daemon) that Phase
+/// B last analysed. Pending references in an older file are calls no edit is
+/// waiting on, exactly as in the git case. The `plain-` prefix and the
+/// millisecond encoding are the daemon's `PLAIN_REV_PREFIX` /
+/// `next_plain_revision`; travsr-mcp cannot depend on the daemon, so the format
+/// is read here. A marker that does not parse reads as nothing pending, which is
+/// the conservative answer the git path gives when git is unavailable.
+fn plain_pending_refs_since_last_revision(
+    store: &SqliteStore,
+    root: &std::path::Path,
+) -> Vec<(String, u64)> {
+    let Some(since_ms) = store
+        .get_meta("phase_b_commit")
+        .ok()
+        .flatten()
+        .and_then(|m| m.strip_prefix("plain-").map(str::to_string))
+        .and_then(|hex| u64::from_str_radix(&hex, 16).ok())
+    else {
+        return Vec::new();
+    };
+    let modified_after = |rel: &str| {
+        std::fs::metadata(root.join(rel))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .is_some_and(|d| d.as_millis() as u64 > since_ms)
+    };
+    store
+        .pending_ref_counts_by_file(usize::MAX)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(path, _)| modified_after(path))
         .collect()
 }
 
@@ -1319,6 +1361,59 @@ mod tests {
             end_line: None,
             test_role: travsr_core::TestRole::None,
         }
+    }
+
+    /// Plain mode has no `git diff`, so the pending count must come from the
+    /// files modified since the revision Phase B last analysed. A file older
+    /// than that marker is not "a recent edit"; one newer than it is.
+    #[test]
+    fn plain_mode_counts_pending_refs_in_files_edited_since_the_last_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old.ts");
+        let fresh = dir.path().join("fresh.ts");
+        std::fs::write(&old, "x").unwrap();
+        std::fs::write(&fresh, "x").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(500))
+            .unwrap();
+
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store
+            .set_meta("repo_root", &dir.path().to_string_lossy())
+            .unwrap();
+        store.set_meta("vcs", "none").unwrap();
+        store.set_meta("phase_b_dirty", "1").unwrap();
+        // 0x3e8 = 1000 ms after the epoch: `old.ts` (500 ms) predates it.
+        store.set_meta("phase_b_commit", "plain-3e8").unwrap();
+        for path in ["old.ts", "fresh.ts"] {
+            let n = node("fn:caller", "function", path);
+            store.put_node(&n).unwrap();
+            store
+                .replace_ref_resolution_states(
+                    "test",
+                    path,
+                    &[travsr_store::RefResolution {
+                        src: n.id,
+                        ref_line: 3,
+                        ref_col: 0,
+                        name: "callee".to_string(),
+                        state: "pending",
+                        resolved_dst: None,
+                    }],
+                )
+                .unwrap();
+        }
+
+        assert_eq!(
+            pending_refs_in_edited_files(&store),
+            vec![("fresh.ts".to_string(), 1)]
+        );
+        // Not dirty: nothing is waiting, whatever is pending.
+        store.set_meta("phase_b_dirty", "0").unwrap();
+        assert!(pending_refs_in_edited_files(&store).is_empty());
     }
 
     fn seeded_store() -> (SqliteStore, Node, Node, Node) {
