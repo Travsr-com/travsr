@@ -210,17 +210,28 @@ pub fn register(repo_name: &str, db_path: &Path) -> anyhow::Result<()> {
     let mut repos = read_registry(&reg_path).unwrap_or_default();
     // #454: a re-`init` must not erase the record that this repo was indexed
     // before, so the upsert below carries the existing row's history over.
+    // #1110: a legacy key for the same graph.db is replaced below, so its
+    // history counts too. A stored db path may carry the verbatim prefix.
+    let same_repo = |k: &str, entry: &RepoEntry| {
+        strip_verbatim_prefix(k).as_ref() == repo_name.as_str()
+            || strip_verbatim_prefix(&entry.db_path.to_string_lossy()) == db_path.to_string_lossy()
+    };
     let index_history = repos
         .iter()
-        .find(|(k, _)| strip_verbatim_prefix(k).as_ref() == repo_name.as_str())
-        .map_or(IndexHistory::NeverIndexed, |(_, entry)| entry.index_history);
+        .filter(|(k, entry)| same_repo(k, entry))
+        .map(|(_, entry)| entry.index_history)
+        .find(|h| *h != IndexHistory::NeverIndexed)
+        .unwrap_or(IndexHistory::NeverIndexed);
     // UX-018: drop any pre-existing entry that only differs from the normalized
     // key by the Windows `\\?\` verbatim prefix, then re-insert the clean one.
     // Without this migration a repo first registered by an older build under its
     // prefixed key would keep *both* the old prefixed key and the new clean key
     // and show up twice in `repos`. Removing by normalized form and re-inserting
     // collapses the pair to a single clean entry on the next `init`.
-    repos.retain(|k, _| strip_verbatim_prefix(k).as_ref() != repo_name.as_str());
+    //
+    // #1110: same for a legacy key (an older build keyed by bare repo name)
+    // that points at this same graph.db, or the repo is listed twice.
+    repos.retain(|k, entry| !same_repo(k, entry));
     repos.insert(
         repo_name,
         RepoEntry {
@@ -681,6 +692,41 @@ mod tests {
             assert_eq!(repos.len(), 1, "prefixed + clean must collapse to one");
             assert!(repos.contains_key(r"D:\proj"));
             assert!(!repos.contains_key(r"\\?\D:\proj"));
+        });
+    }
+
+    #[test]
+    fn register_migrates_a_legacy_bare_name_key_for_the_same_db() {
+        // #1110: an older build keyed `axios` by bare name; the path-keyed
+        // registration of the same graph.db must replace it, not list it twice.
+        with_temp_home(|home| {
+            let db = home.join("axios/.travsr/graph.db");
+            let other = home.join("demo/axios/.travsr/graph.db");
+            register("axios", &db).unwrap();
+            register("/elsewhere/demo/axios", &other).unwrap();
+            register("/home/u/axios", &db).unwrap();
+            let repos = all_repos().unwrap();
+            assert_eq!(repos.len(), 2, "got: {repos:?}");
+            assert_eq!(repos.get("/home/u/axios"), Some(&db));
+            assert_eq!(repos.get("/elsewhere/demo/axios"), Some(&other));
+        });
+    }
+
+    #[test]
+    fn register_keeps_the_index_history_of_a_replaced_legacy_key() {
+        with_temp_home(|home| {
+            let db = home.join("axios/.travsr/graph.db");
+            register("axios", &db).unwrap();
+            mark_indexed("axios").unwrap();
+            register("/home/u/axios", &db).unwrap();
+            let reg = read_registry(&registry_path()).unwrap();
+            assert!(
+                matches!(
+                    reg["/home/u/axios"].index_history,
+                    IndexHistory::IndexedAt(_)
+                ),
+                "got: {reg:?}"
+            );
         });
     }
 

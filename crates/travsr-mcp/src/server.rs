@@ -134,6 +134,25 @@ fn place_note_in_envelope(text: String, note: &str) -> String {
     }
 }
 
+/// #1113: name the checkout and commit a global answer came from. The global
+/// server cannot tell that its caller sits in a linked worktree (that check
+/// lives in travsr-cli), so the agent gets what it needs to compare with its
+/// own `git rev-parse --short HEAD`. `None` when the index has no commit yet.
+fn index_source_note(db_path: &std::path::Path) -> Option<String> {
+    let root = db_path.parent()?.parent()?;
+    let commit = SqliteStore::open_read_only(db_path)
+        .ok()?
+        .get_meta("last_commit")
+        .ok()
+        .flatten()?;
+    let root = registry::strip_verbatim_prefix(&root.to_string_lossy()).into_owned();
+    Some(format!(
+        "[note: answered from {} at commit {}; a linked worktree or other checkout may differ, compare with your `git rev-parse --short HEAD`.]",
+        crate::sanitize::sanitize_log_value(&root, 512),
+        crate::sanitize::sanitize_log_value(&commit, 64),
+    ))
+}
+
 /// Capabilities advertised in the `initialize` response. The `prompts`
 /// capability is only declared when `mcp-sampling` is enabled, so that a
 /// spec-compliant client can discover and call the `prompts/*` endpoints that
@@ -1149,6 +1168,63 @@ fn handle_request_global(req: RpcRequest) -> Option<String> {
     Some(resp)
 }
 
+/// Map the `repo` argument to the registry key every `*_global` tool looks up
+/// by exact match (#1117). Accepts the key itself, the verbatim-stripped key,
+/// or the basename `repos_list` prints, like `registry::unregister_resolving`.
+/// Only live entries count, and entries sharing one graph.db (a legacy
+/// bare-name key next to its path key) count once. A name matching several
+/// distinct checkouts is an error listing them (#1110), never a silent pick.
+/// No match is the one "unknown repo" error for every tool (#1111): left to the
+/// tools, most answered an empty result or `nodes: 0`, which reads as a fact.
+/// The repo root an ambiguity error prints is accepted too, so every listed
+/// path selects its checkout even when its key is a legacy bare name.
+pub(crate) fn resolve_repo_arg(
+    repos: &HashMap<String, PathBuf>,
+    repo: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(name) = repo else {
+        return Ok(None);
+    };
+    let root_of = |db: &PathBuf| {
+        let root = db.parent().and_then(std::path::Path::parent).unwrap_or(db);
+        registry::strip_verbatim_prefix(&root.to_string_lossy()).into_owned()
+    };
+    let mut matches: Vec<(&PathBuf, &String)> = repos
+        .iter()
+        .filter(|(k, db)| {
+            (k.as_str() == name
+                || registry::strip_verbatim_prefix(k) == name
+                || registry::display_name(k) == name
+                || root_of(db) == name)
+                && db.exists()
+        })
+        .map(|(k, db)| (db, k))
+        .collect();
+    // Sorted so the dedup keeps the path key ('/' sorts before letters).
+    matches.sort();
+    matches.dedup_by(|a, b| a.0 == b.0);
+    match matches.as_slice() {
+        [] => Err(crate::observability::UNKNOWN_REPO_ERR.to_owned()),
+        [(_, key)] => Ok(Some((*key).clone())),
+        many => {
+            let roots: Vec<String> = many.iter().map(|(db, _)| root_of(db)).collect();
+            Err(format!(
+                "ambiguous repo '{name}': {} registered repos match, pass one of these paths as `repo`: {}",
+                roots.len(),
+                roots.join(", ")
+            ))
+        }
+    }
+}
+
+/// The `tools/call` result for a `repo` that [`resolve_repo_arg`] rejected.
+pub(crate) fn repo_error_result(msg: &str) -> serde_json::Value {
+    serde_json::json!({
+        "content": [{ "type": "text", "text": crate::observability::repo_error_text(msg) }],
+        "isError": true
+    })
+}
+
 fn handle_tool_call_global(
     repos: &HashMap<String, PathBuf>,
     id: serde_json::Value,
@@ -1162,7 +1238,11 @@ fn handle_tool_call_global(
         Ok(args) => args,
         Err(msg) => return ok_response(id, invalid_args_result(&msg)),
     };
-    let repo_arg = args["repo"].as_str();
+    let repo_arg = match resolve_repo_arg(repos, args["repo"].as_str()) {
+        Ok(resolved) => resolved,
+        Err(msg) => return ok_response(id, repo_error_result(&msg)),
+    };
+    let repo_arg = repo_arg.as_deref();
 
     // `repo` is what makes a shared global log readable: one process serves
     // every registered repo, so without it a line cannot be attributed. Carried
@@ -1349,6 +1429,19 @@ fn handle_tool_call_global(
         tool_calls_total = 1u64,
         "mcp.tool_call complete"
     );
+    // The observability tools already name `repo` and `indexed_commit`, in a
+    // JSON body a prose line would break.
+    let observability = matches!(
+        tool_name,
+        "get_index_status" | "get_daemon_logs" | "get_graph_health"
+    );
+    let text = match repo_arg.and_then(|key| repos.get(key)) {
+        Some(db) if !observability => match index_source_note(db) {
+            Some(note) => place_note_in_envelope(text, &note),
+            None => text,
+        },
+        _ => text,
+    };
     ok_response(
         id,
         serde_json::json!({ "content": [{ "type": "text", "text": with_stale_build_note(text) }] }),
@@ -1661,6 +1754,88 @@ fn handle_prompts_get(id: serde_json::Value, name: &str) -> String {
 mod tests {
     use super::*;
 
+    /// #1117 / #1110: the basename `repos_list` prints resolves to the registry
+    /// key; a legacy bare-name key on the same db is not a second repo; a name
+    /// shared by distinct checkouts is an error listing both roots.
+    #[test]
+    fn resolve_repo_arg_accepts_basename_and_reports_ambiguity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let live_db = |rel: &str| {
+            let db = tmp.path().join(rel).join(".travsr/graph.db");
+            std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+            std::fs::write(&db, b"x").unwrap();
+            db
+        };
+        let a = tmp.path().join("a/demo").to_string_lossy().into_owned();
+        let b = tmp.path().join("b/demo").to_string_lossy().into_owned();
+        let one = tmp.path().join("solo").to_string_lossy().into_owned();
+        let mut repos = HashMap::new();
+        repos.insert(a.clone(), live_db("a/demo"));
+        repos.insert("demo".to_string(), live_db("a/demo"));
+        repos.insert(one.clone(), live_db("solo"));
+
+        assert_eq!(resolve_repo_arg(&repos, None), Ok(None));
+        assert_eq!(resolve_repo_arg(&repos, Some("solo")), Ok(Some(one)));
+        assert_eq!(resolve_repo_arg(&repos, Some("demo")), Ok(Some(a.clone())));
+        assert_eq!(
+            resolve_repo_arg(&repos, Some("nope")),
+            Err(crate::observability::UNKNOWN_REPO_ERR.to_string())
+        );
+
+        repos.insert(b.clone(), live_db("b/demo"));
+        assert_eq!(resolve_repo_arg(&repos, Some(&a)), Ok(Some(a.clone())));
+        let err = resolve_repo_arg(&repos, Some("demo")).unwrap_err();
+        assert!(err.contains(&a) && err.contains(&b), "got: {err}");
+
+        // An orphaned legacy key (bare name, own db): the root the error
+        // prints for it must select it.
+        let mut repos = HashMap::new();
+        let legacy_root = tmp.path().join("legacy/demo");
+        repos.insert("demo".to_string(), live_db("legacy/demo"));
+        repos.insert(a.clone(), live_db("a/demo"));
+        let err = resolve_repo_arg(&repos, Some("demo")).unwrap_err();
+        let legacy_root = legacy_root.to_string_lossy().into_owned();
+        assert!(err.contains(&legacy_root), "got: {err}");
+        assert_eq!(
+            resolve_repo_arg(&repos, Some(&legacy_root)),
+            Ok(Some("demo".to_string()))
+        );
+    }
+
+    /// #1111: an unknown `repo` got an empty envelope from most tools,
+    /// "No symbols matching" from search_symbol and `nodes: 0` from
+    /// get_graph_stats, all of which read as facts. Every tool now gives the
+    /// "unknown repo" payload get_index_status already gave.
+    #[test]
+    fn unknown_repo_is_one_answer_for_every_global_tool() {
+        let repos = HashMap::new();
+        let expected =
+            crate::observability::repo_error_text(crate::observability::UNKNOWN_REPO_ERR);
+        for (name, args) in [
+            ("get_dependencies", serde_json::json!({ "file": "a.rs" })),
+            ("search_symbol", serde_json::json!({ "name": "x" })),
+            ("get_graph_stats", serde_json::json!({})),
+            ("get_graph_json", serde_json::json!({ "query": "x" })),
+            ("get_context", serde_json::json!({ "query": "x" })),
+            ("get_index_status", serde_json::json!({})),
+        ] {
+            let mut args = args;
+            args["repo"] = serde_json::json!("nope");
+            let resp = handle_tool_call_global(
+                &repos,
+                serde_json::json!(1),
+                serde_json::json!({ "name": name, "arguments": args }),
+            );
+            let resp: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            assert_eq!(
+                resp["result"]["content"][0]["text"].as_str(),
+                Some(expected.as_str()),
+                "{name}: {resp}"
+            );
+            assert_eq!(resp["result"]["isError"], true, "{name}: {resp}");
+        }
+    }
+
     /// #1049: the rebuilt-binary comparator. A newer mtime or a changed length
     /// is "rebuilt"; an unchanged file, or an older on-disk mtime (clock skew)
     /// at the same length, is not.
@@ -1693,6 +1868,24 @@ mod tests {
         );
         // get_graph_json returns raw JSON, which has no envelope to land in.
         assert_eq!(place("{\"nodes\":[]}"), "{\"nodes\":[]}");
+    }
+
+    /// #1113: the note names the checkout root and the indexed commit, and is
+    /// absent before the first index.
+    #[test]
+    fn index_source_note_names_root_and_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".travsr")).unwrap();
+        let db = tmp.path().join(".travsr/graph.db");
+        let mut store = SqliteStore::open(&db).unwrap();
+        assert_eq!(index_source_note(&db), None);
+        store.set_meta("last_commit", "abc1234").unwrap();
+        drop(store);
+        let note = index_source_note(&db).unwrap();
+        // The root goes through the same redaction as every logged path, so a
+        // temp dir under the home directory (Windows CI) reads as `~\...`.
+        let root = crate::sanitize::sanitize_log_value(&tmp.path().to_string_lossy(), 512);
+        assert!(note.contains(&format!("answered from {root} at commit abc1234")));
     }
 
     const ALL_TOOLS: &[&str] = &[
