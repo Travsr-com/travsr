@@ -220,21 +220,27 @@ fn bracket_delta(line: &str) -> i32 {
 /// vname.path always uses '/' (POSIX) as stored by Tree-sitter/LSIF, but a
 /// crafted DB entry could hold Windows-style absolute paths — both are covered.
 pub fn resolve_source_path(node: &Node, repo_root: &Path) -> Option<std::path::PathBuf> {
-    if node.vname.path.is_empty() {
+    resolve_repo_path(&node.vname.path, repo_root)
+}
+
+/// [`resolve_source_path`] for a bare repo-relative `path`, for readers that
+/// hold a path from the graph rather than a node. The database decides `path`,
+/// so it is never joined onto `repo_root` without this check.
+pub fn resolve_repo_path(path: &str, repo_root: &Path) -> Option<std::path::PathBuf> {
+    if path.is_empty() {
         return None;
     }
-    let p = &node.vname.path;
-    let looks_absolute = p.starts_with('/')         // Unix absolute
-        || p.starts_with('\\')                      // Windows UNC prefix
-        || p.get(1..3).map(|s| s == ":\\" || s == ":/").unwrap_or(false); // C:\ or C:/
-    if looks_absolute || p.contains("..") {
+    let looks_absolute = path.starts_with('/')         // Unix absolute
+        || path.starts_with('\\')                      // Windows UNC prefix
+        || path.get(1..3).map(|s| s == ":\\" || s == ":/").unwrap_or(false); // C:\ or C:/
+    if looks_absolute || path.contains("..") {
         tracing::debug!(
-            path = %node.vname.path,
-            "resolve_source_path: skipping node with absolute or traversal path"
+            path = %path,
+            "resolve_repo_path: skipping absolute or traversal path"
         );
         return None;
     }
-    let abs = repo_root.join(&node.vname.path);
+    let abs = repo_root.join(path);
     // Canonicalize both paths to resolve symlinks before comparing. Fall back to
     // lexical comparison when canonicalize fails (e.g. file missing) — the
     // starts_with guard below still catches traversal attempts.
@@ -243,10 +249,7 @@ pub fn resolve_source_path(node: &Node, repo_root: &Path) -> Option<std::path::P
         .canonicalize()
         .unwrap_or_else(|_| repo_root.to_path_buf());
     if !canon_abs.starts_with(&canon_root) {
-        tracing::warn!(
-            path = %node.vname.path,
-            "resolve_source_path: path escapes repo_root, skipping"
-        );
+        tracing::warn!(path = %path, "resolve_repo_path: path escapes repo_root, skipping");
         return None;
     }
     Some(canon_abs)
