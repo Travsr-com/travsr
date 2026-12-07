@@ -773,6 +773,24 @@ async fn rpc_handler(
     StatusCode::OK.into_response()
 }
 
+/// The global tools SSE serves, and so advertises in `tools/list` (#1134).
+/// RFC-007 makes SSE a transport shim over the same tools. Left out:
+/// `repos_list` and `get_daemon_logs` read the host's own registry and logs,
+/// not the tenant's, and the registry-mutating tools are stdio only.
+const SSE_TOOLS: &[&str] = &[
+    "get_dependencies",
+    "get_callers",
+    "find_references",
+    "find_pattern",
+    "get_blast_radius",
+    "get_lang_status",
+    "search_symbol",
+    "get_repo_map",
+    "get_execution_path",
+    "get_context",
+    "get_snippets",
+];
+
 /// Dispatch a JSON-RPC 2.0 tool call and return the response string.
 ///
 /// Mirrors the dispatch logic from server.rs global mode without touching that file.
@@ -800,6 +818,13 @@ fn dispatch_tool_call(
                 "instructions": crate::INSTRUCTIONS
             }),
         ),
+        "tools/list" => {
+            let mut list = crate::server::tools_list_global();
+            if let Some(tools) = list["tools"].as_array_mut() {
+                tools.retain(|t| t["name"].as_str().is_some_and(|n| SSE_TOOLS.contains(&n)));
+            }
+            jsonrpc_ok(rpc_id, list)
+        }
         "tools/call" => {
             let tool_name = match params["name"].as_str() {
                 Some(n) => n,
@@ -858,6 +883,39 @@ fn dispatch_tool_call(
                     args["exact"].as_bool().unwrap_or(false),
                 ),
                 "get_repo_map" => tools::get_repo_map_global(repos, repo_arg),
+                "find_references" => tools::find_references_global(
+                    repos,
+                    args["symbol"].as_str().unwrap_or(""),
+                    args["path"].as_str().filter(|s| !s.is_empty()),
+                    repo_arg,
+                ),
+                "find_pattern" => tools::find_pattern_global(
+                    repos,
+                    args["pattern"].as_str().unwrap_or(""),
+                    args["scope"].as_str().filter(|s| !s.is_empty()),
+                    repo_arg,
+                    args["fixed"].as_bool().unwrap_or(false),
+                    args["context"].as_u64().unwrap_or(0) as u32,
+                ),
+                "get_context" => tools::get_context_global(
+                    repos,
+                    args["query"].as_str().unwrap_or(""),
+                    args["token_budget"].as_u64().unwrap_or(4096) as usize,
+                    repo_arg,
+                    args["include_snippets"].as_bool().unwrap_or(false),
+                    args["snippet_budget"].as_u64().map(|v| v as usize),
+                ),
+                "get_snippets" => tools::get_snippets_global(
+                    repos,
+                    args["symbols"].as_str().unwrap_or(""),
+                    args["token_budget"]
+                        .as_u64()
+                        .unwrap_or(tools::SNIPPET_DEFAULT_BUDGET as u64)
+                        as usize,
+                    repo_arg,
+                    tools::SnippetMode::from_arg(args["mode"].as_str().unwrap_or("auto")),
+                    args["path"].as_str().filter(|s| !s.is_empty()),
+                ),
                 // TODO(RFC-008 / #197): replace OpenFilter with per-session RbacFilter
                 // once token-scoped RBAC is implemented for the SSE path.
                 "get_execution_path" => tools::get_execution_path_global(
@@ -1046,5 +1104,125 @@ mod tests {
         );
         drop(guard_b);
         assert!(map.is_empty());
+    }
+
+    /// #1134: SSE answered `tools/list` with "method not found" and served 7
+    /// tools. It now lists every stdio global tool except the ones left out on
+    /// purpose, and each listed tool reaches its handler.
+    #[test]
+    fn tools_list_matches_the_tools_sse_dispatches() {
+        // Spelled out here, not derived from SSE_TOOLS, so exposing one of these
+        // over SSE (or a new stdio tool) fails this test until it is decided.
+        const NOT_OVER_SSE: &[&str] = &[
+            "repos_list",
+            "repos_remove",
+            "repos_prune",
+            "get_daemon_logs",
+            "get_index_status",
+            "get_graph_health",
+            "get_graph_stats",
+            "get_graph_json",
+            "repo_languages",
+            "get_architecture_brief",
+            "get_subsystem_brief",
+            "check_invariants",
+        ];
+        let names = |v: &serde_json::Value| {
+            let mut n: Vec<String> = v["tools"]
+                .as_array()
+                .expect("a tools array")
+                .iter()
+                .filter_map(|t| t["name"].as_str().map(str::to_owned))
+                .collect();
+            n.sort_unstable();
+            n
+        };
+        let repos = HashMap::new();
+        let list: serde_json::Value = serde_json::from_str(&dispatch_tool_call(
+            &json!({ "jsonrpc": "2.0", "id": "1", "method": "tools/list" }),
+            "1",
+            &repos,
+        ))
+        .unwrap();
+        let mut want = names(&crate::server::tools_list_global());
+        want.retain(|n| !NOT_OVER_SSE.contains(&n.as_str()));
+        assert_eq!(names(&list["result"]), want);
+
+        for name in SSE_TOOLS {
+            let resp = dispatch_tool_call(
+                &json!({
+                    "jsonrpc": "2.0", "id": "2", "method": "tools/call",
+                    "params": { "name": name, "arguments": {} }
+                }),
+                "2",
+                &repos,
+            );
+            assert!(!resp.contains("unknown tool"), "{name}: {resp}");
+        }
+    }
+
+    /// #1134: the newly served get_context and get_snippets answer with source
+    /// over SSE, not only reach a dispatch arm.
+    #[test]
+    fn get_context_and_get_snippets_return_source_over_sse() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.ts"),
+            "function hello() {\n  return 'hi';\n}\n",
+        )
+        .unwrap();
+        let db = dir.path().join(".travsr/graph.db");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let mut store = travsr_store::SqliteStore::open(&db).unwrap();
+        let node = travsr_core::Node::new(
+            travsr_core::VName::new("corpus", "", "lib.ts", "typescript", "fn:hello"),
+            "function",
+        )
+        .with_line(1)
+        .with_end_line(3);
+        store
+            .write_file_graphs_batch(
+                &[travsr_store::FileGraph {
+                    nodes: vec![node],
+                    edges: vec![],
+                    vname_path: "lib.ts".to_string(),
+                    new_hash: "deadbeef".to_string(),
+                    source: None,
+                }],
+                false,
+            )
+            .unwrap();
+        store
+            .set_meta("repo_root", dir.path().to_str().unwrap())
+            .unwrap();
+        drop(store);
+        let key = dir.path().to_string_lossy().into_owned();
+        let repos = HashMap::from([(key.clone(), db)]);
+
+        let call = |name: &str, args: serde_json::Value| {
+            let resp: serde_json::Value = serde_json::from_str(&dispatch_tool_call(
+                &json!({
+                    "jsonrpc": "2.0", "id": "3", "method": "tools/call",
+                    "params": { "name": name, "arguments": args }
+                }),
+                "3",
+                &repos,
+            ))
+            .unwrap();
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let snippets = call(
+            "get_snippets",
+            json!({ "symbols": "hello", "path": "lib.ts", "repo": key }),
+        );
+        assert!(snippets.contains("return 'hi'"), "get_snippets: {snippets}");
+        let context = call(
+            "get_context",
+            json!({ "query": "hello", "include_snippets": true, "repo": key }),
+        );
+        assert!(context.contains("return 'hi'"), "get_context: {context}");
     }
 }

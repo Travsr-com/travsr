@@ -2717,7 +2717,7 @@ fn file_module_gate(
         .filter_map(|e| store.get_node(e.src).ok().flatten())
         .filter(|n| n.kind == "file-module")
         .find_map(|decl| {
-            let text = std::fs::read_to_string(root.join(&decl.vname.path)).ok()?;
+            let text = std::fs::read_to_string(resolve_repo_path(&decl.vname.path, root)?).ok()?;
             let lines: Vec<String> = text.lines().map(str::to_string).collect();
             cfg_gate_above(&decl, &lines, root)
         })
@@ -2896,7 +2896,7 @@ fn reference_fallback_from_edges(store: &SqliteStore, target: &CoreNode, header:
                         .ok()
                         .flatten()?;
                     let module = store.get_node(module).ok().flatten()?;
-                    let text = std::fs::read_to_string(root.join(&v.path)).ok()?;
+                    let text = std::fs::read_to_string(resolve_repo_path(&v.path, &root)?).ok()?;
                     let lines: Vec<String> = text.lines().map(str::to_string).collect();
                     cfg_gate_above(&module, &lines, &root)
                 })
@@ -3070,7 +3070,7 @@ fn tracked_rel_paths(store: &SqliteStore) -> Option<TrackedSet> {
 /// those would be mislabelled not-yet-committed and sorted below real results.
 fn is_untracked_scratch(path: &str, tracked: &TrackedSet) -> bool {
     let (set, root) = tracked;
-    !set.contains(path) && root.join(path).is_file()
+    !set.contains(path) && resolve_repo_path(path, root).is_some_and(|p| p.is_file())
 }
 
 /// Stably reorder `nodes` so definitions in git-tracked files come before those
@@ -11520,6 +11520,21 @@ fn get_graph_json_global_overview(
 mod tests {
     use super::*;
 
+    /// #1140 review: a node path is the database's to decide, so one that
+    /// leaves the repo root must not reach the file system. Before the guard
+    /// `../outside.rs` read as an existing untracked file.
+    #[test]
+    fn a_node_path_outside_the_root_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(dir.path().join("outside.rs"), "fn x() {}\n").unwrap();
+        std::fs::write(root.join("inside.rs"), "fn y() {}\n").unwrap();
+        let tracked: TrackedSet = (Default::default(), root);
+        assert!(!is_untracked_scratch("../outside.rs", &tracked));
+        assert!(is_untracked_scratch("inside.rs", &tracked));
+    }
+
     /// The visual graph renderer strips the native `kind:` prefix (`fn:home` →
     /// `home`), keeps the canonicalized `Type.member` name for synthesized
     /// external symbols, and shows a file node's basename. The vscode fixture
@@ -16584,7 +16599,8 @@ mod tests {
 use travsr_analysis::skeleton::skeleton_for_node as skeleton_for_node_inner;
 pub use travsr_analysis::snippet::SNIPPET_DEFAULT_BUDGET;
 use travsr_analysis::snippet::{
-    call_site_lines, snippet_for_node, snippet_for_node_full, snippet_line_cap, SNIPPET_SEP,
+    call_site_lines, resolve_repo_path, snippet_for_node, snippet_for_node_full, snippet_line_cap,
+    SNIPPET_SEP,
 };
 
 /// How `get_snippets` renders each symbol's body.
@@ -16839,7 +16855,7 @@ fn file_drifted_since_index(store: &SqliteStore, repo_root: &std::path::Path, pa
     let Ok(Some(indexed)) = store.get_file_hash(path) else {
         return false;
     };
-    let Ok(bytes) = std::fs::read(repo_root.join(path)) else {
+    let Some(Ok(bytes)) = resolve_repo_path(path, repo_root).map(std::fs::read) else {
         // Unreadable is already handled by the snippet reader returning None.
         return false;
     };
