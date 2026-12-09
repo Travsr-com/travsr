@@ -279,16 +279,16 @@ pub fn phase_b_degraded_note(store: &SqliteStore) -> Option<String> {
                 Some(STALE.to_string())
             } else if pending == 0 {
                 Some(
-                    "[note: a background update dropped some calls; edits not yet \
-                     committed were traced again where found, but a few calls may \
-                     be missing until the next commit.]"
+                    "[note: a background update dropped some calls; recent edits \
+                     were traced again where found, but a few calls may be \
+                     missing until the next full refresh.]"
                         .to_string(),
                 )
             } else {
                 Some(format!(
-                    "[note: {pending} reference(s) in edits not yet committed are \
-                     not traced yet, so a few calls may be missing until the next \
-                     commit; other results are current.]"
+                    "[note: {pending} reference(s) in recent edits are not \
+                     traced yet, so a few calls may be missing until the next \
+                     full refresh; other results are current.]"
                 ))
             }
         }
@@ -352,7 +352,7 @@ fn live_overlay_note(store: &SqliteStore, answer: &str, has_live_row: bool) -> O
     let mut parts = Vec::new();
     if live > 0 {
         parts.push(format!(
-            "{live} call{} found in edits not yet committed {} included and marked `live` \
+            "{live} call{} found in recent edits {} included and marked `live` \
              (repo-wide)",
             if live == 1 { "" } else { "s" },
             if live == 1 { "is" } else { "are" }
@@ -3446,23 +3446,78 @@ pub const SKIP_DIRS: &[&str] = &[
 /// `remaining` is what is left of the caller's [`GREP_TIMEOUT`], not a fresh
 /// budget: this runs between the two grep passes, so giving it its own ceiling
 /// would make the real worst case a multiple of the documented one.
-fn travsrignore_reincluded_files(
+/// The `.travsrignore` matcher, only when the file has a `!` rule: the cheap
+/// gate (one small file read) shared by both re-inclusion listings, since only a
+/// negation can re-include a gitignored path.
+fn travsrignore_negation_matcher(
     repo_root: &std::path::Path,
-    remaining: std::time::Duration,
-) -> Vec<String> {
-    let contents = match std::fs::read_to_string(repo_root.join(".travsrignore")) {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
-    };
-    // Cheap gate: only a `!` rule can re-include a gitignored path.
+) -> Option<ignore::gitignore::Gitignore> {
+    let contents = std::fs::read_to_string(repo_root.join(".travsrignore")).ok()?;
     let has_negation = contents
         .lines()
         .map(str::trim)
         .any(|l| l.starts_with('!') && l.len() > 1);
     if !has_negation {
-        return Vec::new();
+        return None;
     }
-    let Some(matcher) = build_travsrignore_matcher(repo_root) else {
+    build_travsrignore_matcher(repo_root)
+}
+
+/// [`travsrignore_reincluded_files`] for a plain folder (RFC-031), where
+/// `git ls-files` has no repository to list. The indexer's walker lets
+/// `.travsrignore` win over `.gitignore`, so a `!` rule indexes files the
+/// folder's own `.gitignore` excludes; without this they would be in the graph
+/// and invisible to `find_pattern`. Walks the tree with no ignore rules applied
+/// and keeps what a `!` rule whitelists. That includes files `.gitignore` does
+/// not exclude, so the caller drops the ones pass 1 already searched.
+///
+/// Same bounds as the git listing: `SKIP_DIRS` is never entered, and the walk
+/// stops when `remaining` runs out.
+fn plain_reincluded_files(
+    repo_root: &std::path::Path,
+    remaining: std::time::Duration,
+) -> Vec<String> {
+    let Some(matcher) = travsrignore_negation_matcher(repo_root) else {
+        return Vec::new();
+    };
+    let started = std::time::Instant::now();
+    let mut out = Vec::new();
+    let walker = ignore::WalkBuilder::new(repo_root)
+        .standard_filters(false)
+        .follow_links(false)
+        .filter_entry(|e| {
+            !e.file_type().is_some_and(|t| t.is_dir())
+                || e.file_name()
+                    .to_str()
+                    .map_or(true, |n| n != ".git" && !SKIP_DIRS.contains(&n))
+        })
+        .build();
+    for entry in walker.flatten() {
+        if started.elapsed() > remaining {
+            tracing::warn!("find_pattern stopped listing re-included files at the deadline");
+            break;
+        }
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(repo_root) else {
+            continue;
+        };
+        if matcher
+            .matched_path_or_any_parents(entry.path(), false)
+            .is_whitelist()
+        {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    out
+}
+
+fn travsrignore_reincluded_files(
+    repo_root: &std::path::Path,
+    remaining: std::time::Duration,
+) -> Vec<String> {
+    let Some(matcher) = travsrignore_negation_matcher(repo_root) else {
         return Vec::new();
     };
 
@@ -3542,6 +3597,12 @@ fn build_travsrignore_matcher(repo_root: &std::path::Path) -> Option<ignore::git
     // still better than none, so only bail when the build itself fails.
     let _ = builder.add(&path);
     builder.build().ok()
+}
+
+/// True when this index was initialised in plain mode (no VCS, RFC-031 D1).
+/// Reads the stored `vcs` marker the daemon writes, not the presence of `.git`.
+fn is_plain_store(store: &SqliteStore) -> bool {
+    store.get_meta("vcs").ok().flatten().as_deref() == Some("none")
 }
 
 /// Outcome of a `git grep` invocation, distinguishing a clean zero-match run
@@ -3753,12 +3814,21 @@ fn run_git_grep(
     // is in the graph the moment the watcher sees it, and "always fresh" means
     // the search has to see it too); `--exclude-standard` keeps `.gitignore`
     // authoritative, matching the walker's `git_ignore(true)`.
+    //
+    // A plain folder (RFC-031, `vcs=none`) has no repository, so `git grep`
+    // without `--no-index` refuses to run. `--no-index --exclude-standard`
+    // searches the working tree directly and still honours the folder's own
+    // `.gitignore`. `SKIP_DIRS`, binary files and `.travsrignore` are filtered
+    // from these lines below exactly as in a git repo.
+    let plain = is_plain_store(store);
     let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(repo_root)
-        .arg("grep")
-        .arg("--untracked")
-        .arg("--exclude-standard");
+    cmd.arg("-C").arg(repo_root).arg("grep");
+    if plain {
+        cmd.arg("--no-index");
+    } else {
+        cmd.arg("--untracked");
+    }
+    cmd.arg("--exclude-standard");
     with_common_args(&mut cmd);
     for spec in pathspecs {
         cmd.arg(spec);
@@ -3773,10 +3843,23 @@ fn run_git_grep(
     // `!` rule in `.travsrignore` re-included. `--no-index` searches the given
     // paths directly instead of consulting the index or the ignore rules that
     // excluded them in the first place. Empty for any repo without a `!` rule.
-    let reincluded = scoped_to_pathspecs(
-        travsrignore_reincluded_files(repo_root, remaining()),
-        pathspecs,
-    );
+    // Pass 2 lists ignored files with `git ls-files`, which needs a repository,
+    // so a plain folder lists them by walking the tree instead
+    // ([`plain_reincluded_files`]). That walk also yields files `.gitignore` does
+    // not exclude, which pass 1 already searched, so those are dropped here.
+    let reincluded = if plain {
+        let searched: std::collections::HashSet<&str> =
+            all.iter().filter_map(|l| l.split(':').next()).collect();
+        scoped_to_pathspecs(plain_reincluded_files(repo_root, remaining()), pathspecs)
+            .into_iter()
+            .filter(|f| !searched.contains(f.as_str()))
+            .collect()
+    } else {
+        scoped_to_pathspecs(
+            travsrignore_reincluded_files(repo_root, remaining()),
+            pathspecs,
+        )
+    };
     let mut pass2_error: Option<String> = None;
     for chunk in argv_chunks(&reincluded) {
         let mut cmd = Command::new("git");
@@ -19687,7 +19770,7 @@ mod snippet_tests {
         // This drops the heavy "degraded, run init" note, but not all caution:
         // the counts are repo-wide, so a resolved file cannot prove a *separate*
         // headless edit (which leaves no rows) also came back. So the note is a
-        // light "a few edges may be missing until the next commit", never the
+        // light "a few edges may be missing until the next full refresh", never the
         // false "results are current".
         let mut store = travsr_store::SqliteStore::open_in_memory().unwrap();
         store.set_meta("last_commit", "abc").unwrap();
@@ -19719,8 +19802,8 @@ mod snippet_tests {
             "a resolved overlay must drop the heavy degraded/run-init note, got: {note}"
         );
         assert!(
-            note.contains("until the next commit"),
-            "the light caution must still name the commit as the full refresh, got: {note}"
+            note.contains("until the next full refresh"),
+            "the light caution must still name a full refresh, got: {note}"
         );
     }
 
@@ -19996,7 +20079,7 @@ mod snippet_tests {
         let note = live_overlay_note(&store, "callers in a.ts:3", true)
             .expect("an overlay must be announced");
         assert!(
-            note.contains("1 call found in edits not yet committed is included"),
+            note.contains("1 call found in recent edits is included"),
             "singular form: {note}"
         );
         assert!(
@@ -23539,6 +23622,84 @@ mod snippet_tests {
         assert!(
             out.contains("untracked.rs"),
             "an indexed-but-untracked file must be searchable: {out}"
+        );
+    }
+
+    #[test]
+    fn find_pattern_works_in_a_plain_folder_without_a_repository() {
+        // RFC-031 plain mode: no `.git` anywhere, so a bare `git grep` dies with
+        // "not a git repository". The search must run over the working tree,
+        // honour the folder's own `.gitignore`, and skip the hard `SKIP_DIRS`.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let body = "fn charge() {}\n";
+        std::fs::write(root.join(".gitignore"), "ignored/\n").unwrap();
+        std::fs::write(root.join("kept.rs"), body).unwrap();
+        for d in ["ignored", "node_modules", ".travsr"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+            std::fs::write(root.join(d).join("dep.rs"), body).unwrap();
+        }
+        let mut store = travsr_store::SqliteStore::open_in_memory().unwrap();
+        store.set_meta("repo_root", root.to_str().unwrap()).unwrap();
+        store.set_meta("vcs", "none").unwrap();
+
+        let git_ok = std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !git_ok {
+            return; // git is missing in this sandbox: nothing to exercise
+        }
+        let out = find_pattern(&store, "charge", None, false, 0);
+        assert!(out.contains("kept.rs"), "plain folder search failed: {out}");
+        for hidden in ["ignored/dep.rs", "node_modules/dep.rs", ".travsr/dep.rs"] {
+            assert!(!out.contains(hidden), "{hidden} must stay out: {out}");
+        }
+    }
+
+    #[test]
+    fn find_pattern_reaches_a_reincluded_file_in_a_plain_folder() {
+        // #448 in plain mode: `.travsrignore` outranks `.gitignore` in the
+        // indexer's walker, so `!gen/api.ts` puts a gitignored file in the graph.
+        // Pass 2 cannot list it with `git ls-files` here, so it is found by
+        // walking the tree. A file `.gitignore` does not exclude is searched by
+        // pass 1 and must not be reported twice.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let body = "fn charge() {}\n";
+        std::fs::write(root.join(".gitignore"), "gen/\n").unwrap();
+        std::fs::write(root.join(".travsrignore"), "!gen/api.rs\n!kept.rs\n").unwrap();
+        std::fs::write(root.join("kept.rs"), body).unwrap();
+        for d in ["gen", "node_modules"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("gen/api.rs"), body).unwrap();
+        std::fs::write(root.join("gen/other.rs"), body).unwrap();
+        std::fs::write(root.join("node_modules/dep.rs"), body).unwrap();
+        let mut store = travsr_store::SqliteStore::open_in_memory().unwrap();
+        store.set_meta("repo_root", root.to_str().unwrap()).unwrap();
+        store.set_meta("vcs", "none").unwrap();
+
+        let git_ok = std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !git_ok {
+            return; // git is missing in this sandbox: nothing to exercise
+        }
+        let out = find_pattern(&store, "charge", None, false, 0);
+        assert!(
+            out.contains("gen/api.rs"),
+            "a `!`-re-included gitignored file must be searchable: {out}"
+        );
+        assert!(
+            !out.contains("gen/other.rs") && !out.contains("node_modules/dep.rs"),
+            "files no rule re-includes stay out: {out}"
+        );
+        assert_eq!(
+            extract_match_count(&out),
+            2,
+            "kept.rs once (pass 1) and gen/api.rs once (pass 2): {out}"
         );
     }
 
