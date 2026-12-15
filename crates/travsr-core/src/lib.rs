@@ -118,9 +118,13 @@ fn sanitize_local(s: &str) -> String {
 /// Used by the indexer dispatcher ([`Language::from_extension`]) and stored on
 /// the `nodes.language` column. The `#[non_exhaustive]` attribute prevents
 /// external crates from writing exhaustive matches — Phase 4 will add `Go`
-/// without a breaking change. **Within the travsr workspace** the compiler
-/// still enforces exhaustive matches, so adding a variant is a compile-time
-/// forcing function that updates every dispatch site.
+/// without a breaking change. **Within the travsr workspace** only a `match`
+/// with no catch-all (such as [`Language::as_str`]) is forced to cover a new
+/// variant; the dispatch and lookup sites (`from_extension`, `from_str`, and
+/// the `_ => ParseOutput::default()` arms) end in a catch-all, so a new variant
+/// compiles without touching them and silently no-ops until wired by hand.
+/// Adding a variant is therefore not a complete forcing function; see RFC-032
+/// §1.3, which measured this.
 ///
 /// See RFC-003 and ADR-005 for the design rationale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -1,13 +1,18 @@
-# RFC-028: Runtime User-Defined Language Plugins (Phase A)
+# RFC-032: Runtime User-Defined Language Plugins (Phase A)
 
 **Status:** Draft
 **Author:** Abhishek
 **Date:** 2026-08-24
 **Phase:** Post-v1.0 (unscheduled)
 **Crate(s) affected:** `travsr-core`, `travsr-analysis`, `travsr-plugin-host`, `travsr-indexer`, `travsr-store`, `travsr-mcp`, `travsr-cli`
-**Related:** RFC-008 (multi-language extension architecture), RFC-009 (cross-language bridge plugins, section 6 rejects dynamic native loading), RFC-011 (two-transport plugin architecture), RFC-017 (travsr-analysis crate), ADR-017 (unified plugin sandbox and trust model)
+**Related:** RFC-008 (multi-language extension architecture), RFC-009 (cross-language bridge plugins, section 6 rejects dynamic native loading), RFC-011 (two-transport plugin architecture), RFC-017 (travsr-analysis crate)
+**Amends:** ADR-017 (unified plugin sandbox and trust model), Rule 4 — see §9. Both transports fail Rule 4 as written, so this RFC proposes a sandboxed-in-process arm for WASM and a narrow exception (or rejection) for native, and does not merge until that amendment is accepted.
 **Fills:** the never-written "RFC-013" placeholder for runtime language pluggability
 **Tracking issue:** #796
+
+> Renumbered from RFC-028 during review: `RFC-028-extension-ui-honest-state`
+> (#834) already holds that number on master, and 029-031 are taken too. The
+> branch name keeps the old number.
 
 ---
 
@@ -29,15 +34,29 @@ Phase B (cross-file semantic resolution) is explicitly out of scope. This RFC is
 grounded in two runnable spikes (native and WASM); every feasibility claim below
 is backed by measured behavior, quoted inline.
 
+**Scope note on references.** #796 lists "defs, imports, **references**" in scope,
+but `LanguageConfig` has no capture kind that expresses a reference or a call
+site — it emits definition nodes plus `DefinesBinding` and `Depends` (import)
+edges, and nothing else. References for the compiled languages come from Phase B,
+which is excluded here, and RFC-027's live-reference detector reaches them through
+a separate hardcoded per-language query table, not through `LanguageConfig`, so a
+runtime language gets nothing there either. This RFC therefore narrows the Phase A
+deliverable to **definitions and imports**; references for a runtime language are
+deferred with Phase B (Unresolved Question 5).
+
 ---
 
 ## Motivation
 
-Travsr ships 16 languages, all compiled in. Adding a 17th today requires editing
-the `Language` enum, adding an `analysis/src/<lang>.rs`, wiring `registry.rs`,
-adding a grammar crate, regenerating `plugin-hashes.lock`, and rebuilding. An end
-user who installed the prebuilt npm binary has no path at all: `scripts/install.js`
-downloads a sealed binary and never compiles.
+Travsr ships a fixed, compiled-in set of languages. To be precise, since the rest
+of this RFC turns on it: the `Language` enum has 20 variants — 15 code languages
+(JavaScript maps to `TypeScript`) plus `Json`, `Yaml`, `Toml`, `Xml` and
+`Markdown`. (Prose elsewhere in the tree says "16" or "15"; this RFC uses the enum
+as the definition.) Adding a new one today requires editing the `Language` enum,
+adding an `analysis/src/<lang>.rs`, wiring `registry.rs`, adding a grammar crate,
+regenerating `plugin-hashes.lock`, and rebuilding. An end user who installed the
+prebuilt npm binary has no path at all: `scripts/install.js` downloads a sealed
+binary and never compiles.
 
 The pain is concrete: a user whose repo contains an unsupported language (Zig,
 Nix, OCaml, and so on) gets zero structural intelligence for those files, and no
@@ -45,8 +64,20 @@ amount of local configuration changes that. The request "let me point Travsr at 
 grammar for my language" is reasonable and currently unanswerable for the shipped
 binary.
 
-This RFC adds a runtime path: `travsr lang add ./mylang.lang.toml` registers a
-grammar the daemon was never compiled with, and `travsr lang catalog` shows it.
+This RFC adds a runtime path: `travsr lang grammar add ./mylang.lang.toml`
+registers a grammar the daemon was never compiled with, and
+`travsr lang grammar list` shows the registered custom grammars.
+
+**Command naming.** `travsr lang` already has `add` and `remove`, and they mean
+something else: `lang add <name>` is the older alias for `lang install` (set up a
+Phase B analyzer for a built-in language, keyed on a language *name*), and
+`lang remove` turns that analyzer off. Reusing those verbs for a TOML-path
+argument would collide argument-for-argument (`travsr lang add rust` installs the
+Rust analyzer today; it must not also mean "fetch rust.wasm"). This RFC therefore
+puts every runtime-grammar operation under a new `travsr lang grammar` subgroup —
+`add <toml>`, `remove <name>`, `check <artifact>`, `list` — and leaves the
+existing `add`/`remove`/`install`/`detect` Phase B verbs untouched. Section 8
+uses `lang grammar check` and `lang grammar add <name>` accordingly.
 
 ---
 
@@ -180,17 +211,34 @@ not enforce completeness. This RFC therefore ships a conformance list of every
 site a custom language must reach. From the code walked during the spike:
 
 1. `travsr-plugin-host` `Dispatcher::parse_file` and `register_*`: the primary
-   Phase A dispatch, keyed by extension. This is the clean insertion point.
-2. `travsr-indexer` `Indexer::parse_file_with_vname`: matches on
+   Phase A dispatch, keyed by extension — where a custom language's parse output
+   is produced.
+2. **`travsr-plugin-protocol` `language_from_proto_str` (the actual gate).**
+   `Dispatcher::register` (`dispatcher.rs:70`) calls it and returns
+   `IndexError::UnknownLanguage` when it is `None`, so item 1 is not reachable
+   until this passes. `language_from_proto_str` (`language_map.rs`) is a hardcoded
+   `match` over the known names ending in `_ => None`, so `Language::Custom("zig")`
+   is rejected there first. The reverse, `language_to_proto_str`, is
+   `fn(Language) -> &'static str` delegating to `as_str`, so the same `'static`
+   name constraint (item 4) applies on the way back out. This is exactly the
+   silently-missing-wiring class §1.3 argues the conformance list exists for.
+3. `travsr-indexer` `Indexer::parse_file_with_vname`: matches on
    `Language::from_extension` and falls through `_ => ParseOutput::default()`.
    A custom language hits that arm and is silently skipped unless handled.
-3. `travsr-core` `Language::as_str` (the one forced arm), and the runtime
-   extension-to-language map that replaces the compile-time `from_extension`.
-4. `travsr-store`: the `nodes.language` column takes the custom name as a string
+4. `travsr-core` `Language::as_str` (the one forced arm, which is why
+   `Custom` needs a `'static` name — see §7 on interning), and the runtime
+   extension-to-language map that replaces the compile-time `from_extension` /
+   `from_str`.
+5. `travsr-store`: the `nodes.language` column takes the custom name as a string
    (no schema change expected, to be confirmed).
-5. `travsr-mcp` and `travsr-cli`: `get_lang_status`, `repo_languages`,
+6. `travsr-mcp` and `travsr-cli`: `get_lang_status`, `repo_languages`,
    `travsr lang list`, and status output enumerate known languages; custom ones
    must appear.
+
+(The doc comment above `pub enum Language` in `travsr-core/src/lib.rs` used to
+claim the compiler forces every dispatch site to handle a new variant. §1.3
+measured that false; the comment is corrected in the same change as this RFC, so
+it stops reinforcing the belief.)
 
 ### 7. Config production and lifecycle
 
@@ -200,15 +248,40 @@ configs are `const`; the plugin type and `register_generic` must accept a
 runtime-owned (heap) config. The generic parser `parse_with_config` is already
 data-driven, so no per-language Rust is needed.
 
+Heap-owning the config is necessary but **not sufficient**: the field
+`LanguageConfig.get_grammar: fn() -> tree_sitter::Language`
+(`travsr-analysis/src/generic.rs:73`) is a non-capturing function pointer, which
+is exactly what lets all the shipped configs be `pub const CONFIG`. A
+runtime-loaded grammar has to capture the loaded WASM module or the `dlopen`
+`Library`, so the field's *type* must change — to a `Box<dyn Fn() -> Language>`,
+or an enum over builtin / wasm / native — and that de-`const`s every existing
+config. This is a materially larger change than "accept a heap config"; it is
+called out in Drawbacks.
+
+**Cache invalidation.** `PluginIndexer` caches a parse by
+`(CARGO_PKG_VERSION, sha256(file))` (`plugin-host/src/indexer.rs`) and returns a
+hit before dispatch. For a compiled-in language, `plugin-hashes.lock` plus the
+version bump covers any grammar or query change. A runtime grammar has no such
+coupling: editing the TOML queries or swapping the artifact and re-running would
+return the stale parse for every unchanged file. The cache key must therefore
+also include the TOML hash and the artifact hash, or `lang grammar add` /
+`lang grammar remove` must invalidate the affected entries.
+
 Lifecycle:
 
 - Native: keep every `dlopen` `Library` alive for the process (or refcount against
-  in-flight parses). `lang remove` marks the entry unregistered but cannot
+  in-flight parses). `lang grammar remove` marks the entry unregistered but cannot
   `dlclose` mid-parse (section 1.1).
 - WASM: the `WasmStore` owns the module; drop is safe once no parser holds it.
   Each parser running a WASM language needs `set_wasm_store`, so the indexer needs
   a shared `wasmtime::Engine` and careful store handling in the parse loop. This
   plumbing is unique to WASM (`WasmStore` is `Send + Sync`).
+- Dispatcher construction cost: `PluginIndexer::new` builds a *fresh* `Dispatcher`
+  and calls `register_builtins`, and it is constructed from seven call sites across
+  `travsr-daemon` and `travsr-cli` (its own doc comment records this). "Registered
+  at runtime" therefore means each of those sites re-reads the catalog and, for
+  WASM, re-instantiates the module — a per-construction cold-start cost that
+  Unresolved Question 3 (binary size and startup) does not currently cover.
 
 ### 8. Artifact distribution and guardrails (no catalog service)
 
@@ -222,17 +295,17 @@ tree-sitter version the binary ships, which guarantees `dylink.0`, a static
 scanner, and an in-range ABI (the three section 1.2 failure modes, eliminated at
 the source). Assets are cosign-signed like the binaries and stored in the OCI
 `travsr-releases` bucket. The set is coupled to the release. Retrieval is either a
-docs download link, or a deterministic fetch: `travsr lang add <name>` resolves to
-`releases/<own-version>/grammars/<name>.wasm`, a plain download derived from the
-running version, not a listing API. Any network fetch is explicit, in keeping with
-local-first.
+docs download link, or a deterministic fetch: `travsr lang grammar add <name>`
+resolves to `releases/<own-version>/grammars/<name>.wasm`, a plain download derived
+from the running version, not a listing API. Any network fetch is explicit, in
+keeping with local-first.
 
 The build cost is low. The `.wasm` compilation is fast and fully automatable;
 artifacts are tens to hundreds of KB. The real recurring cost is per-language
 query authoring, which is the same work as shipping a language natively, minus the
 Rust wiring and recompile.
 
-**8.2 `lang add` accepts any `.wasm` behind a validating guardrail** that
+**8.2 `lang grammar add` accepts any `.wasm` behind a validating guardrail** that
 translates raw wasmtime errors into actions. Every row below is an error observed
 in the spike:
 
@@ -244,35 +317,66 @@ in the spike:
 | `module did not contain language function: tree_sitter_<n>` | The `name` in the TOML must match the grammar export. |
 | `unexpected end-of-file` | Not a valid or complete `.wasm`. |
 
-A `travsr lang check ./foo.wasm` runs this validation as a dry run, with no
-registration, so users test before committing.
+A `travsr lang grammar check ./foo.wasm` runs this validation as a dry run, with
+no registration, so users test before committing.
 
 **8.3 Build-your-own is docs-first.** Document the TOML properties and the honest
 toolchain requirement: `tree-sitter build --wasm` needs emscripten or Docker
-(section 1.2), and no wrapper can remove that. An optional `travsr lang build` may
-improve errors but must not imply it eliminates the dependency.
+(section 1.2), and no wrapper can remove that. An optional `travsr lang grammar
+build` may improve errors but must not imply it eliminates the dependency.
 
 ### 9. Security posture
 
 This feature adds a new threat surface: executing a user-supplied or third-party
 grammar artifact inside the daemon process, which holds the entire indexed graph
-(function names, call relationships, package layout). Proposed threat-model row:
+(function names, call relationships, package layout).
+
+**This RFC amends ADR-017 Rule 4; it is not a sign-off against it.** Rule 4
+("In-process is permitted only for first-party, fuzzed grammars") is a hard
+eligibility gate: in-process execution requires *all* of first-party, pinned,
+fuzzed and fixture-gated, and its stated rationale is that "Phase A executes **no**
+untrusted code — it parses bytes." A user-built `.dylib` meets none of the four.
+So does a downloaded `.wasm` — and the WASM path is *also* in-process (wasmtime
+inside the daemon), which Rule 4 has no arm for. The moment the grammar is
+user-supplied rather than a pinned workspace crate, Rule 4's premise stops holding.
+A verdict cannot clear a hard gate, so this feature requires an **explicit
+amendment to ADR-017 Rule 4**, not a sign-off under it:
+
+1. Add a fifth in-process arm: *sandboxed-in-process* (WASM in wasmtime, no host
+   capabilities), eligible without the first-party/pinned/fuzzed/fixture-gated
+   conditions because isolation replaces them.
+2. For native `dlopen`, either a narrow written exception (source builders only,
+   `unsafe` sanction, explicit opt-in) or an outright rejection on the sealed npm
+   binary. This RFC proposes the former.
+
+The amendment, and the threat row below, land in **ADR-017's threat table** (the
+closest existing home; the tree has no single canonical threat-model document).
+The row is **T14**: T11-T13 are already allocated in ADR-017, and T11-T13 are
+also used by RFC-012-ADDENDUM-01, so T13 is the highest number in the tree.
 
 | # | Asset | Threat | Likelihood | Impact | Mitigation |
 |---|---|---|---|---|---|
-| T11 | Local graph DB and daemon process | A user-supplied grammar artifact executes hostile or buggy code in the daemon | Med (native), Low (WASM) | High | WASM runs sandboxed in wasmtime with no host access, which is the default. Native is `dlopen` in-process with full graph access and is gated behind explicit `--trust-native` plus Security sign-off. Our own prebuilt assets are cosign-signed; `lang add` may verify the signature. Third-party artifacts are acceptable only under the WASM sandbox. |
+| T14 (proposed, ADR-017) | Local graph DB and daemon process | A user-supplied grammar artifact executes hostile or buggy code in the daemon | Med (native), Low (WASM) | High | WASM runs sandboxed in wasmtime with no host access, which is the default. Native is `dlopen` in-process with full graph access and is gated behind explicit `--trust-native` plus Security sign-off. Our own prebuilt assets are cosign-signed; `lang grammar add` may verify the signature. Third-party artifacts are acceptable only under the WASM sandbox. |
 
-Per-transport verdict, using the Principal Security Engineer framing:
+Per-transport verdict **(proposed, pending Principal Security Engineer sign-off —
+these are not recorded verdicts; see the sign-off ledger below):**
 
-- WASM: APPROVED. The wasmtime boundary satisfies the "sandbox anything that
-  executes user code" principle. Accepting a downloaded `.wasm` is defensible
-  precisely because it cannot reach the host.
-- Native: APPROVED_WITH_MITIGATIONS for source builders only, REJECTED as an
-  end-user path on the sealed npm binary. In-process `dlopen` of an artifact the
-  daemon did not build is the "run it anyway, the user trusts their own toolchain"
-  fallback that ADR-017 and the sandbox policy explicitly name as the
-  vulnerability. It requires the `unsafe` sanction and an explicit opt-in, and it
-  should not be the default anywhere.
+- WASM: proposed **APPROVED**. The wasmtime boundary satisfies the "sandbox
+  anything that executes user code" principle. Accepting a downloaded `.wasm` is
+  defensible precisely because it cannot reach the host.
+- Native: proposed **APPROVED_WITH_MITIGATIONS** for source builders only,
+  **REJECTED** as an end-user path on the sealed npm binary. In-process `dlopen`
+  of an artifact the daemon did not build is the "run it anyway, the user trusts
+  their own toolchain" fallback that ADR-017 and the sandbox policy explicitly
+  name as the vulnerability. It requires the `unsafe` sanction and an explicit
+  opt-in, and it should not be the default anywhere.
+
+**Sign-off ledger** (to be filled before this leaves Draft):
+
+| Role | Name | Verdict | Date |
+|---|---|---|---|
+| Principal Security Engineer | _pending_ | _pending_ | _pending_ |
+| Tech Lead (unsafe sanction, native) | _pending_ | _pending_ | _pending_ |
 
 Supply chain: prebuilt assets follow the existing release-signing path (sigstore
 or cosign). The third-party `tree-sitter-wasm` package is a viable known-good
@@ -349,17 +453,17 @@ are the hardening step.
 
 ## Appendix: spike artifacts
 
-Reproducible under `scratchpad/design-b-spike/`:
+The spikes are not reproducible from this repo. They lived in a throwaway
+scratch tree outside the workspace and were not vendored; the workspace carries
+no code changes from them (the throwaway `Language` variant used to measure
+section 1.3 was reverted). What the spikes consisted of, for the record:
 
-- `loader/`: the native dlopen loader (depends only on `tree-sitter` and
-  `libloading`).
-- `wasmloader/`: the WASM loader (depends only on `tree-sitter` with the `wasm`
-  feature).
-- `grammar/liblua_grammar.dylib`: Lua grammar compiled with the system `cc`.
-- The `dylink` to `dylink.0` converter and the converted JSON wasm.
-- The `tree-sitter-wasm` (version 1.1.6) prebuilt set, used to confirm that a
+- a native dlopen loader (depended only on `tree-sitter` and `libloading`);
+- a WASM loader (depended only on `tree-sitter` with the `wasm` feature);
+- a Lua grammar (`liblua_grammar.dylib`) compiled with the system `cc`;
+- a `dylink` to `dylink.0` converter and the converted JSON wasm;
+- the `tree-sitter-wasm` (version 1.1.6) prebuilt set, used to confirm that a
   correctly built third-party artifact loads at abi 15.
 
-All spike code lives outside the repo tree; the workspace carries no code changes
-from the spike (the throwaway `Language` variant used to measure section 1.3 was
-reverted).
+If these findings need to be re-verified, the spikes must be rebuilt from
+scratch against the versions named above.
