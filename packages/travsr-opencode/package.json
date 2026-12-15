@@ -18,7 +18,8 @@
     "index.ts"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "tsc -p tsconfig.test.json && node --test dist/test/*.test.js"
   },
   "peerDependencies": {
     "@opencode/plugin": "^2.0.27"

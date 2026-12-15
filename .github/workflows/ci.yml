@@ -134,6 +134,32 @@ jobs:
       - name: Test
         run: npm test
 
+  opencode:
+    name: opencode (typecheck + test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/travsr-opencode
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: packages/travsr-opencode/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test
+        run: npm test
+
   emitter-bundle:
     name: emitter bundle (build + smoke) (${{ matrix.os }})
     # release.yml runs the bundle step on all five release targets, so the
