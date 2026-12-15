@@ -53,13 +53,19 @@ pub async fn run(host: String, port: u16, tenants_dir: PathBuf) -> anyhow::Resul
                 continue;
             }
 
-            let db_path = path.join(".travsr/graph.db");
-            if db_path.exists() {
+            if let Some(db_path) = tenant_db(&path) {
                 let mut repos = HashMap::new();
                 // Use the tenant_id as the single repo name.
                 repos.insert(tenant_id.clone(), db_path);
                 tenant_repos.insert(tenant_id.clone(), repos);
                 tracing::info!(tenant = %tenant_id, "registered tenant");
+            } else if path.join(".travsr/graph.db").exists() {
+                tracing::warn!(
+                    tenant = %tenant_id,
+                    path = %path.display(),
+                    "skipping tenant directory: it is not a git checkout, so its graph.db \
+                     would choose which directory the server reads files from"
+                );
             } else {
                 tracing::debug!(
                     tenant = %tenant_id,
@@ -117,6 +123,18 @@ pub async fn run(host: String, port: u16, tenants_dir: PathBuf) -> anyhow::Resul
     Ok(())
 }
 
+/// The graph.db to serve for tenant directory `dir`, if it can be served.
+///
+/// The tenant directory must be a git checkout. Tools that read source
+/// (`find_pattern`, `get_snippets`, `get_context` with snippets) read under
+/// `SqliteStore::resolve_repo_root`, which falls back to the `repo_root` stored
+/// in the database when the directory beside it is not a repository. A database
+/// would then decide which directory the server reads (#1140 review).
+fn tenant_db(dir: &std::path::Path) -> Option<PathBuf> {
+    let db_path = dir.join(".travsr/graph.db");
+    (db_path.exists() && dir.join(".git").exists()).then_some(db_path)
+}
+
 /// Whether `host` addresses only this machine.
 ///
 /// #410 L1: drives the plaintext-exposure warning. Parsed rather than compared
@@ -135,7 +153,20 @@ fn is_loopback(host: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_loopback;
+    use super::{is_loopback, tenant_db};
+
+    #[test]
+    fn a_tenant_is_served_only_from_a_git_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".travsr")).unwrap();
+        std::fs::write(dir.path().join(".travsr/graph.db"), "").unwrap();
+        assert_eq!(tenant_db(dir.path()), None);
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        assert_eq!(
+            tenant_db(dir.path()),
+            Some(dir.path().join(".travsr/graph.db"))
+        );
+    }
 
     #[test]
     fn loopback_addresses_are_recognised() {
