@@ -6900,7 +6900,8 @@ fn plain_tree_stamp() -> String {
 
 /// Every file under a plain-mode root, as absolute paths: the list
 /// [`reconcile_tracked_tree`] takes where a git repo passes `git ls-files`
-/// (RFC-031 D2). Walked with the init walk's rules.
+/// (RFC-031 D2). Walked, and filtered to indexable files, with the init walk's
+/// rules, so a re-scan of a folder init just indexed finds nothing to change.
 fn plain_tree_files(repo_root: &Path) -> Vec<PathBuf> {
     WalkBuilder::new(repo_root)
         .hidden(false)
@@ -6913,6 +6914,7 @@ fn plain_tree_files(repo_root: &Path) -> Vec<PathBuf> {
         .flatten()
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
         .map(ignore::DirEntry::into_path)
+        .filter(|p| travsr_core::is_indexable_path(p))
         .collect()
 }
 
@@ -6943,6 +6945,7 @@ fn reconcile_on_tick(
     }
     let paths = plain_tree_files(repo_root);
     let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
+    let before = s.get_all_file_hashes().ok();
     let (dirty, files) = match reconcile_tracked_tree(repo_root, &mut s, paths) {
         Ok(r) => r,
         Err(e) => {
@@ -6950,6 +6953,12 @@ fn reconcile_on_tick(
             return false;
         }
     };
+    // Nothing changed on disk: the graph, and its Phase B, are already current,
+    // so re-stamping would only rerun Phase B and report calls as untraced
+    // while it runs.
+    if before.is_some() && before == s.get_all_file_hashes().ok() {
+        return false;
+    }
     // Same guard as `reconcile_head_drift`'s stamp.
     if s.get_signature_format_version().ok() == Some(SIGNATURE_FORMAT_VERSION) {
         let _ = s.set_meta("last_commit", &plain_tree_stamp());
@@ -14655,6 +14664,8 @@ mod tests {
         std::fs::write(root.join(".gitignore"), "gen/\n").unwrap();
         std::fs::write(root.join("keep.ts"), "export function kept() {}").unwrap();
         std::fs::write(root.join("gen/out.ts"), "export function generated() {}").unwrap();
+        // Init scaffolds this and does not index it; neither may the re-scan.
+        std::fs::write(root.join(".travsrignore"), "# rules\n").unwrap();
 
         std::fs::create_dir_all(root.join(".travsr")).unwrap();
         let mut store = travsr_store::SqliteStore::open(&root.join(".travsr/graph.db")).unwrap();
@@ -14685,6 +14696,10 @@ mod tests {
             !h.contains_key("gen/out.ts"),
             "the root's .gitignore must apply"
         );
+        assert!(
+            !h.contains_key(".travsrignore"),
+            "only files init would index"
+        );
         let stamp = {
             let s = store.lock().unwrap_or_else(|e| e.into_inner());
             s.get_meta("last_commit").unwrap().unwrap_or_default()
@@ -14703,6 +14718,19 @@ mod tests {
         assert!(
             hashes(&store).contains_key("new.ts"),
             "dropped events must be repaired by the next tick"
+        );
+        let stamp = {
+            let s = store.lock().unwrap_or_else(|e| e.into_inner());
+            s.get_meta("last_commit").unwrap().unwrap_or_default()
+        };
+        assert!(
+            !reconcile_on_tick(&root, &store, &sched, &index_tx, 4, &seen),
+            "a re-scan that changes nothing must not rerun Phase B"
+        );
+        let s = store.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            s.get_meta("last_commit").unwrap().unwrap_or_default(),
+            stamp
         );
     }
 
