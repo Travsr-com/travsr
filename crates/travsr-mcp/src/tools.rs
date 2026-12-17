@@ -6642,6 +6642,17 @@ fn search_symbol_raw(
     (nodes.len(), body)
 }
 
+/// Whether a `search_symbol` result line (`kind:Owner.name (kind) @ path`)
+/// names `term` exactly, as its whole name or its last segment.
+fn names_exactly(line: &str, term: &str) -> bool {
+    let sig = line.split(" (").next().unwrap_or("");
+    let name = sig.split_once(':').map_or(sig, |(_, n)| n);
+    name.rsplit('.')
+        .next()
+        .unwrap_or(name)
+        .eq_ignore_ascii_case(term)
+}
+
 /// Global variant of `search_symbol`.
 ///
 /// Infers a language filter from the query (e.g. `"PaymentService in Kotlin"` →
@@ -6693,13 +6704,14 @@ pub fn search_symbol_global(
         candidates.retain(|(_, db)| db.exists());
         let single = candidates.len() == 1;
 
-        let mut parts: Vec<(usize, &str, String)> = Vec::new();
+        let mut parts: Vec<(bool, usize, &str, String)> = Vec::new();
         for (repo_name, db_path) in &candidates {
             match SqliteStore::open_read_only(db_path) {
                 Ok(store) => {
                     let (count, result) =
                         search_symbol_raw(&store, search_term, lang_filter, exact);
                     if !result.is_empty() {
+                        let exact_hit = result.lines().any(|l| names_exactly(l, search_term));
                         let text = if single {
                             result
                         } else {
@@ -6709,7 +6721,7 @@ pub fn search_symbol_global(
                                 .collect::<Vec<_>>()
                                 .join("\n")
                         };
-                        parts.push((count, repo_name, text));
+                        parts.push((exact_hit, count, repo_name, text));
                     }
                 }
                 Err(e) => {
@@ -6718,15 +6730,21 @@ pub fn search_symbol_global(
                 }
             }
         }
-        // Most matches first — most relevant repo surfaces at the top, and
-        // survives the output cap, which truncates from the end. Repo name
-        // breaks ties: without it equal counts keep `HashMap` iteration order,
-        // so the same registry answered differently on each run (#893 B3).
-        parts.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        // A repo defining the exact name first (#1002: one exact definition
+        // sat below another repo's dozens of fuzzy hits), then most matches
+        // first, so the most relevant repo surfaces at the top and survives
+        // the output cap, which truncates from the end. Repo name breaks ties:
+        // without it equal counts keep `HashMap` iteration order, so the same
+        // registry answered differently on each run (#893 B3).
+        parts.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(b.2))
+        });
         skipped.sort();
         parts
             .into_iter()
-            .map(|(_, _, text)| text)
+            .map(|(_, _, _, text)| text)
             .collect::<Vec<_>>()
             .join("\n")
     };
@@ -12206,6 +12224,32 @@ mod tests {
             }
         }
         db_path
+    }
+
+    /// #1002: a repo with the one exact definition ranks above a repo with
+    /// more, fuzzier matches.
+    #[test]
+    fn search_symbol_global_fanout_ranks_an_exact_definition_first() {
+        use travsr_core::{Node, VName};
+        let fuzzy_dir = tempfile::tempdir().unwrap();
+        let exact_dir = tempfile::tempdir().unwrap();
+        let fuzzy = seed_fanout_repo(fuzzy_dir.path(), 9);
+        let exact = exact_dir.path().join("graph.db");
+        travsr_store::SqliteStore::open(&exact)
+            .unwrap()
+            .put_node(&Node::new(
+                VName::new("", "", "src/widget.rs", "rust", "struct:Widget"),
+                "struct",
+            ))
+            .unwrap();
+        let repos: HashMap<String, PathBuf> = [
+            ("a-fuzzy".to_string(), fuzzy),
+            ("b-exact".to_string(), exact),
+        ]
+        .into();
+        let out = search_symbol_global(&repos, "Widget", None, false);
+        let pos = |repo: &str| out.find(&format!("[{repo}]")).unwrap_or(usize::MAX);
+        assert!(pos("b-exact") < pos("a-fuzzy"), "{out}");
     }
 
     #[test]
