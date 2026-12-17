@@ -13494,6 +13494,62 @@ mod tests {
     /// editor re-resolves it, rather than leaving `run.go`'s live edge stranded
     /// until `run.go` is itself saved. Before the fix `dependent_resolution_
     /// targets` did not exist and the request answered with the saved file alone.
+    /// A call saved before its definition: the caller's save records it
+    /// `pending`, and the definition's save must settle it on the watcher path,
+    /// not only when an editor asks or Phase B next runs.
+    #[test]
+    fn saving_a_definition_settles_a_call_saved_before_it() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        git_init(tmp.path());
+        std::fs::write(tmp.path().join("tsconfig.json"), "{}").unwrap();
+        let a = tmp.path().join("a.ts");
+        let b = tmp.path().join("b.ts");
+        std::fs::write(&a, "export function alpha(): number { return 1; }\n").unwrap();
+        std::fs::write(
+            &b,
+            "import { alpha } from \"./a\";\nexport function beta(): number { return alpha(); }\n",
+        )
+        .unwrap();
+        std::env::set_var("TRAVSR_DISABLE_REGISTRY", "1");
+        init_repo(tmp.path()).unwrap();
+
+        let db_path = tmp.path().join(".travsr/graph.db");
+        let store = std::sync::Mutex::new(travsr_store::SqliteStore::open(&db_path).unwrap());
+        let (index_tx, _index_rx) =
+            std::sync::mpsc::sync_channel::<watcher::WatchEvent>(INDEX_QUEUE_CAP);
+        let sessions = std::sync::Mutex::new(EditorPlane::default());
+        let pending_in_b = || {
+            let s = store.lock().unwrap_or_else(|e| e.into_inner());
+            let corpus = s.get_meta("corpus").unwrap().unwrap_or_default();
+            s.pending_refs_in_file(&corpus, "b.ts").unwrap()
+        };
+
+        std::fs::write(
+            &b,
+            "import { alpha, zeta } from \"./a\";\nexport function beta(): number { return alpha() + zeta(); }\n",
+        )
+        .unwrap();
+        process_saved_file(&b, tmp.path(), &store, &index_tx, &sessions);
+        assert!(
+            pending_in_b().iter().any(|(n, _)| n == "zeta"),
+            "zeta is not defined yet: {:?}",
+            pending_in_b()
+        );
+
+        std::fs::write(
+            &a,
+            "export function alpha(): number { return 1; }\nexport function zeta(): number { return 8; }\n",
+        )
+        .unwrap();
+        process_saved_file(&a, tmp.path(), &store, &index_tx, &sessions);
+        assert!(
+            !pending_in_b().iter().any(|(n, _)| n == "zeta"),
+            "saving a.ts must settle b.ts's call to zeta: {:?}",
+            pending_in_b()
+        );
+    }
+
     #[test]
     fn saving_a_definition_names_its_pending_dependents_as_targets() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -17103,6 +17159,25 @@ fn process_saved_file(
                 let abs = repo_root.join(dependent);
                 if abs.as_path() != path && abs.is_file() {
                     live_resolve_file(&mut s, &corpus, repo_root, &abs, None);
+                }
+            }
+            // A file saved before this one defined what it calls holds that
+            // reference `pending`; this save can settle it now. The same set
+            // the editor lane re-resolves (`dependent_resolution_targets`).
+            if let Some((lang, _)) = live_language(path) {
+                let pending = s
+                    .dependents_pending_on_file(
+                        &corpus,
+                        &saved_vname,
+                        lang.as_str(),
+                        LIVE_CLOSURE_FILE_CAP,
+                    )
+                    .unwrap_or_default();
+                for dependent in pending {
+                    let abs = repo_root.join(&dependent);
+                    if abs.as_path() != path && abs.is_file() {
+                        live_resolve_file(&mut s, &corpus, repo_root, &abs, None);
+                    }
                 }
             }
             // RFC-027 #813 P2 / finding 2: stash this save's changed
