@@ -64,9 +64,13 @@ fn init_creates_db_in_git_repo() {
     );
 }
 
+/// RFC-031 D1: outside any git repo, init indexes the folder in plain mode
+/// instead of failing, and creates no `.git` (installing hooks would, and the
+/// folder would then pass for a repo).
 #[test]
-fn init_fails_outside_git_repo() {
+fn init_outside_git_repo_uses_plain_mode() {
     let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("app.ts"), "export function run() {}").unwrap();
 
     let output = Command::cargo_bin("travsr")
         .unwrap()
@@ -78,19 +82,13 @@ fn init_fails_outside_git_repo() {
         .output()
         .unwrap();
 
-    assert!(
-        !output.status.success(),
-        "init must fail outside a git repo"
-    );
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        combined.contains("not inside a git repository"),
-        "error message must mention 'not inside a git repository', got: {combined}"
-    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "plain init must succeed: {stderr}");
+    assert!(stderr.contains("plain mode"), "must say so: {stderr}");
+    assert!(!tmp.path().join(".git").exists(), "no .git may be created");
+    let store = SqliteStore::open(&tmp.path().join(".travsr/graph.db")).unwrap();
+    assert_eq!(store.get_meta("vcs").unwrap().as_deref(), Some("none"));
+    assert!(store.node_count().unwrap() > 0);
 }
 
 #[test]

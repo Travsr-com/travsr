@@ -290,8 +290,8 @@ pub fn spawn(
                             let n = raw_dropped_cb.fetch_add(1, Ordering::Relaxed) + 1;
                             if n == 1 || n % 10_000 == 0 {
                                 // #802 review: the old text promised "the periodic
-                                // reconcile still catches missed paths". There is
-                                // no periodic filesystem reconcile.
+                                // reconcile still catches missed paths". In a git
+                                // repo there is no periodic filesystem reconcile.
                                 // `reconcile_tracked_tree` runs only from
                                 // `reconcile_head_drift`, which returns early
                                 // unless `last_commit != HEAD`, and the only
@@ -299,13 +299,16 @@ pub fn spawn(
                                 // uncommitted file is recovered by nothing until a
                                 // commit, a checkout, or `travsr init`, while
                                 // `travsr status` still reports the index healthy
-                                // because `last_commit` matches HEAD.
+                                // because `last_commit` matches HEAD. A folder
+                                // without git (RFC-031) is re-scanned on the next
+                                // GC tick after a shed (`reconcile_on_tick`).
                                 tracing::warn!(
                                     dropped = n,
                                     cap = raw_event_cap(),
                                     "watcher event queue full; shedding events. \
-                                     Nothing recovers these until the next commit, \
-                                     checkout, or `travsr init`."
+                                     In a git repo nothing recovers these until the \
+                                     next commit, checkout, or `travsr init`; a folder \
+                                     without git is re-scanned within 5 minutes."
                                 );
                             }
                         }

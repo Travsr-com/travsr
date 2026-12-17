@@ -1,7 +1,7 @@
 // Delegates to travsr_daemon::init_repo (DEBT-010 closed in Sprint 2).
 use anyhow::Context as _;
 
-use crate::repo::find_git_root_for_write;
+use crate::repo::find_root_for_init;
 use travsr_plugin_host::phase_b::status::Readiness;
 
 // One parameter per `travsr init` flag, the same shape `graph::run` uses. A
@@ -19,8 +19,16 @@ pub fn run(
 ) -> anyhow::Result<()> {
     let cwd = std::env::current_dir().context("getting current directory")?;
     // Write command: index the worktree we are standing in, never redirect to
-    // the main worktree (issue #586).
-    let repo_root = find_git_root_for_write(&cwd)?;
+    // the main worktree (issue #586). With no git repo, the folder itself
+    // (RFC-031 D1 plain mode).
+    let repo_root = find_root_for_init(&cwd)?;
+    if !quiet && !repo_root.join(".git").exists() {
+        eprintln!(
+            "plain mode: {} is not a git repository, so the index is kept fresh by the file \
+             watcher and a full re-scan whenever the daemon starts (no git hooks)",
+            repo_root.display()
+        );
+    }
 
     // Apply the operator opt-in before any indexing begins. This sets a
     // process-global flag consulted by run_ra_lsif via allow_unsandboxed_opt_in().
@@ -286,6 +294,7 @@ pub fn run(
             .ok()
             .and_then(|st| st.get_meta("last_commit").ok().flatten())
             .is_none(),
+        plain: !repo_root.join(".git").exists(),
         quiet,
     };
     SUMMARY_PRINTED.store(true, std::sync::atomic::Ordering::SeqCst);

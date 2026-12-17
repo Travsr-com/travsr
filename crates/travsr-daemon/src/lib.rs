@@ -1623,7 +1623,17 @@ pub fn init_repo_with_progress(
         }
     }
 
-    install_hook(repo_root)?;
+    // RFC-031 D1: a plain folder gets no hooks (installing them would create
+    // `.git/hooks` and make it look like a repo). The mode is recorded so the
+    // daemon keeps it fresh the plain way until the next `travsr init`, even if
+    // the folder gains a `.git` meanwhile.
+    let plain = is_plain_root(repo_root);
+    if !plain {
+        install_hook(repo_root)?;
+    }
+    store
+        .set_meta("vcs", if plain { "none" } else { "git" })
+        .context("recording the folder's version control mode")?;
 
     // GHOST-NODE PURGE: directories added to SKIP_DIRS after a previous run may
     // have left stale nodes in graph.db. The hash-delta loop skips files that
@@ -1856,6 +1866,9 @@ pub fn init_repo_with_progress(
     let walker = WalkBuilder::new(repo_root)
         .hidden(false)
         .git_ignore(true)
+        // RFC-031 D2: see `is_plain_root`.
+        .require_git(!plain)
+        .parents(!plain)
         .follow_links(false)
         // T3 (1a): honor .travsrignore (gitignore-syntax) in addition to .gitignore.
         // Precedence: SKIP_DIRS (hard) < .gitignore < .travsrignore (user wins).
@@ -2174,7 +2187,11 @@ pub fn init_repo_with_progress(
     //     Skipped when Phase B already covers HEAD (`phase_b_inline_needed`).
     //   • No commit: `run_background_phase_b` bails when `last_commit` is empty,
     //     so there is no deferred path available for fresh repos.
-    let current_sha = read_head_commit_sha(repo_root).unwrap_or_default();
+    let current_sha = if plain {
+        plain_tree_stamp()
+    } else {
+        read_head_commit_sha(repo_root).unwrap_or_default()
+    };
     let has_commit = !current_sha.is_empty();
     let phase_b_commit_stored = store
         .get_meta("phase_b_commit")
@@ -2441,7 +2458,12 @@ pub fn init_repo_with_progress(
     // Always stamp last_commit after init — independent of whether any file
     // changed. Fixes the regression where reindex_files's any_changed guard
     // suppressed the stamp on clean re-runs (PR #207).
-    if let Ok(sha) = read_head_commit_sha(repo_root) {
+    let head = if plain {
+        Ok(current_sha.clone())
+    } else {
+        read_head_commit_sha(repo_root)
+    };
+    if let Ok(sha) = head {
         let _ = store.set_meta("last_commit", &sha);
         // #712 (supersedes C4): stamp phase_b_commit when Phase B ran inline and
         // made progress — either every language was clean, or at least one
@@ -4324,9 +4346,13 @@ fn collect_present_languages_and_paths(
     use ignore::WalkBuilder;
     let mut langs = std::collections::HashSet::new();
     let mut paths = Vec::new();
+    let plain = is_plain_root(repo_root);
     for entry in WalkBuilder::new(repo_root)
         .hidden(false)
         .git_ignore(true)
+        // RFC-031 D2: see `is_plain_root`.
+        .require_git(!plain)
+        .parents(!plain)
         .follow_links(false)
         .add_custom_ignore_filename(".travsrignore")
         .build()
@@ -6217,14 +6243,16 @@ fn run_background_phase_b_inner(
 /// afterwards, over `db_file_paths − tracked`, which is the same reconcile
 /// `fsck --fix` uses and carries the same mass-delete circuit breaker.
 ///
+/// `paths` is the whole tree as absolute paths: [`tracked_files_from_git`] in a
+/// git repo, [`plain_tree_files`] in a plain folder (RFC-031 D2).
+///
 /// Returns the Tier-0 callers the reindex left dirty, and how many files were
 /// visited.
 pub fn reconcile_tracked_tree(
     repo_root: &Path,
     store: &mut SqliteStore,
+    mut paths: Vec<PathBuf>,
 ) -> anyhow::Result<(travsr_core::DirtySet, usize)> {
-    let mut paths = tracked_files_from_git(repo_root)
-        .context("enumerating tracked files for a whole-tree reconcile")?;
     // Same ignore rules as init / the watcher / the hook path (#403).
     let ignore = watcher::build_ignore_matcher(repo_root);
     paths.retain(|p| !watcher::should_skip_all(p, repo_root, &ignore));
@@ -6851,6 +6879,93 @@ pub fn read_head_commit_sha(repo_root: &Path) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// RFC-031 D1: a root with no `.git` entry is a plain-mode root, the same test
+/// `resolve_repo_root` uses to recognize a repo. Walkers that enumerate files
+/// there set `require_git(false)`, or the `ignore` crate skips `.gitignore`
+/// outside a repo and `node_modules/` gets indexed, and `parents(false)`, so a
+/// `.gitignore` above the root has no effect (matching the watcher).
+fn is_plain_root(repo_root: &Path) -> bool {
+    !repo_root.join(".git").exists()
+}
+
+/// The freshness marker a plain-mode root stores in `last_commit` where a git
+/// repo stores HEAD (RFC-031 D2). A new value for each whole-tree pass, so
+/// `last_commit != phase_b_commit` arms Phase B the way a new commit does.
+fn plain_tree_stamp() -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    format!("plain-{ms}")
+}
+
+/// Every file under a plain-mode root, as absolute paths: the list
+/// [`reconcile_tracked_tree`] takes where a git repo passes `git ls-files`
+/// (RFC-031 D2). Walked with the init walk's rules.
+fn plain_tree_files(repo_root: &Path) -> Vec<PathBuf> {
+    WalkBuilder::new(repo_root)
+        .hidden(false)
+        .git_ignore(true)
+        .require_git(false)
+        .parents(false)
+        .follow_links(false)
+        .add_custom_ignore_filename(".travsrignore")
+        .build()
+        .flatten()
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+        .map(ignore::DirEntry::into_path)
+        .collect()
+}
+
+/// The gc tick's catch-up (first tick is immediate, so also the startup one).
+///
+/// A git repo reconciles on HEAD drift ([`reconcile_head_drift`]). A plain
+/// folder, recorded as `vcs = none` at init, has no HEAD, so it reconciles the
+/// whole walked tree at daemon start, and again on any tick after the watcher
+/// dropped events (#736): `dropped` is the running total, and `seen` the total
+/// at the last reconcile (`u64::MAX` before the first one). RFC-031 D2.
+fn reconcile_on_tick(
+    repo_root: &Path,
+    store: &std::sync::Mutex<SqliteStore>,
+    phase_b_scheduler: &phase_b_sched::PhaseBScheduler,
+    index_tx: &std::sync::mpsc::SyncSender<watcher::WatchEvent>,
+    dropped: u64,
+    seen: &std::sync::atomic::AtomicU64,
+) -> bool {
+    let plain = {
+        let s = store.lock().unwrap_or_else(|e| e.into_inner());
+        s.get_meta("vcs").ok().flatten().as_deref() == Some("none")
+    };
+    if !plain {
+        return reconcile_head_drift(repo_root, store, phase_b_scheduler, index_tx);
+    }
+    if seen.swap(dropped, std::sync::atomic::Ordering::AcqRel) == dropped {
+        return false;
+    }
+    let paths = plain_tree_files(repo_root);
+    let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
+    let (dirty, files) = match reconcile_tracked_tree(repo_root, &mut s, paths) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(err = %e, "plain reconcile: reindex failed");
+            return false;
+        }
+    };
+    // Same guard as `reconcile_head_drift`'s stamp.
+    if s.get_signature_format_version().ok() == Some(SIGNATURE_FORMAT_VERSION) {
+        let _ = s.set_meta("last_commit", &plain_tree_stamp());
+    }
+    drop(s);
+    // The same two steps `reconcile_head_drift` takes after its reindex.
+    enqueue_dirty_callers(dirty, repo_root, index_tx);
+    phase_b_scheduler.mark_dirty();
+    tracing::info!(
+        event = "plain.reconcile.complete",
+        files,
+        "plain reconcile complete: semantic rebuild armed"
+    );
+    true
+}
+
 /// #621: reconcile the stored `last_commit` marker against live `git rev-parse
 /// HEAD`. History can move while the daemon is down (reset, checkout, branch
 /// switch, rebase, pull); the watcher never saw those edits, so the graph
@@ -6892,7 +7007,9 @@ fn reconcile_head_drift(
         "last_commit does not match live HEAD (history moved during daemon downtime), reconciling"
     );
     let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
-    let (dirty, files) = match reconcile_tracked_tree(repo_root, &mut s) {
+    let tracked = tracked_files_from_git(repo_root)
+        .context("enumerating tracked files for a whole-tree reconcile");
+    let (dirty, files) = match tracked.and_then(|t| reconcile_tracked_tree(repo_root, &mut s, t)) {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(err = %e, "head reconcile: reindex failed");
@@ -14469,6 +14586,70 @@ mod tests {
         );
     }
 
+    /// RFC-031 D2: a plain folder (`vcs = none`) reconciles the walked tree on
+    /// the startup tick and after the watcher dropped events, not otherwise.
+    /// The walk honors the root's own `.gitignore` without git, and ignores one
+    /// in the folder above the root.
+    #[test]
+    fn reconcile_on_tick_plain_runs_at_startup_and_after_drops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("plain");
+        std::fs::create_dir_all(root.join("gen")).unwrap();
+        std::fs::write(tmp.path().join(".gitignore"), "keep.ts\n").unwrap();
+        std::fs::write(root.join(".gitignore"), "gen/\n").unwrap();
+        std::fs::write(root.join("keep.ts"), "export function kept() {}").unwrap();
+        std::fs::write(root.join("gen/out.ts"), "export function generated() {}").unwrap();
+
+        std::fs::create_dir_all(root.join(".travsr")).unwrap();
+        let mut store = travsr_store::SqliteStore::open(&root.join(".travsr/graph.db")).unwrap();
+        store
+            .set_signature_format_version(travsr_core::SIGNATURE_FORMAT_VERSION)
+            .unwrap();
+        store.set_meta("vcs", "none").unwrap();
+        let store = std::sync::Mutex::new(store);
+        let sched = phase_b_sched::PhaseBScheduler::new(std::time::Duration::from_secs(30));
+        let (index_tx, _index_rx) =
+            std::sync::mpsc::sync_channel::<watcher::WatchEvent>(INDEX_QUEUE_CAP);
+        let seen = std::sync::atomic::AtomicU64::new(u64::MAX);
+        let hashes = |store: &std::sync::Mutex<SqliteStore>| {
+            let s = store.lock().unwrap_or_else(|e| e.into_inner());
+            s.get_all_file_hashes().unwrap()
+        };
+
+        assert!(reconcile_on_tick(
+            &root, &store, &sched, &index_tx, 0, &seen
+        ));
+        assert!(sched.is_pending(), "the startup reconcile must arm Phase B");
+        let h = hashes(&store);
+        assert!(
+            h.contains_key("keep.ts"),
+            "a .gitignore above the root must not apply"
+        );
+        assert!(
+            !h.contains_key("gen/out.ts"),
+            "the root's .gitignore must apply"
+        );
+        let stamp = {
+            let s = store.lock().unwrap_or_else(|e| e.into_inner());
+            s.get_meta("last_commit").unwrap().unwrap_or_default()
+        };
+        assert!(stamp.starts_with("plain-"), "{stamp}");
+
+        std::fs::write(root.join("new.ts"), "export function fresh() {}").unwrap();
+        assert!(
+            !reconcile_on_tick(&root, &store, &sched, &index_tx, 0, &seen),
+            "no new drops: the watcher owns edits, the tick does nothing"
+        );
+        assert!(!hashes(&store).contains_key("new.ts"));
+        assert!(reconcile_on_tick(
+            &root, &store, &sched, &index_tx, 3, &seen
+        ));
+        assert!(
+            hashes(&store).contains_key("new.ts"),
+            "dropped events must be repaired by the next tick"
+        );
+    }
+
     /// An absent marker means init never stamped a commit; reconcile must not
     /// fabricate freshness for an index that never ran.
     #[test]
@@ -14578,7 +14759,12 @@ mod tests {
             .unwrap();
 
         // First pass: both tracked, both indexed.
-        reconcile_tracked_tree(tmp.path(), &mut store).unwrap();
+        reconcile_tracked_tree(
+            tmp.path(),
+            &mut store,
+            tracked_files_from_git(tmp.path()).unwrap(),
+        )
+        .unwrap();
         let hashes = store.get_all_file_hashes().unwrap();
         assert!(hashes.contains_key("kept.ts"), "kept.ts should be indexed");
         assert!(hashes.contains_key("gone.ts"), "gone.ts should be indexed");
@@ -14592,7 +14778,12 @@ mod tests {
             .status()
             .expect("git rm --cached");
 
-        let (_dirty, files) = reconcile_tracked_tree(tmp.path(), &mut store).unwrap();
+        let (_dirty, files) = reconcile_tracked_tree(
+            tmp.path(),
+            &mut store,
+            tracked_files_from_git(tmp.path()).unwrap(),
+        )
+        .unwrap();
 
         let hashes = store.get_all_file_hashes().unwrap();
         assert!(
@@ -15973,7 +16164,7 @@ impl Daemon {
         // established and .travsr/ is unwatched. Only then is it safe to create
         // the socket — otherwise kqueue opens the socket file and gets ENOTSUP,
         // crashing the entire watch setup.
-        let _watcher_handle =
+        let watcher_handle =
             watcher::spawn(&repo_root, tx.clone(), start_time).context("starting file watcher")?;
 
         // Control socket bound AFTER watcher scan completes (see above).
@@ -16000,6 +16191,9 @@ impl Daemon {
         // first firing is immediate, so the reconcile doubles as the startup
         // check; the flag stops a slow reconcile from overlapping the next tick.
         let head_reconcile_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // RFC-031 D2: dropped-event total at the last plain-mode reconcile;
+        // `u64::MAX` makes the first (startup) tick reconcile.
+        let plain_reconcile_seen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
         // #318 O3: poll the Phase B scheduler often enough to honour the debounce
         // window without busy-waiting. The tick is cheap (a single mutex peek);
         // it only spawns work when a re-run is actually due.
@@ -16362,12 +16556,17 @@ impl Daemon {
                             let sched_rc = Arc::clone(&phase_b_scheduler);
                             let index_tx_rc = index_tx.clone();
                             let flag = Arc::clone(&head_reconcile_running);
+                            let dropped = watcher_handle.raw_dropped()
+                                + WATCH_SHED_TOTAL.load(std::sync::atomic::Ordering::Relaxed);
+                            let seen = Arc::clone(&plain_reconcile_seen);
                             tokio::task::spawn_blocking(move || {
-                                reconcile_head_drift(
+                                reconcile_on_tick(
                                     repo_rc.as_path(),
                                     &store_rc,
                                     &sched_rc,
                                     &index_tx_rc,
+                                    dropped,
+                                    &seen,
                                 );
                                 flag.store(false, std::sync::atomic::Ordering::Release);
                             });
@@ -16542,12 +16741,17 @@ impl Daemon {
                             let sched_rc = Arc::clone(&phase_b_scheduler);
                             let index_tx_rc = index_tx.clone();
                             let flag = Arc::clone(&head_reconcile_running);
+                            let dropped = watcher_handle.raw_dropped()
+                                + WATCH_SHED_TOTAL.load(std::sync::atomic::Ordering::Relaxed);
+                            let seen = Arc::clone(&plain_reconcile_seen);
                             tokio::task::spawn_blocking(move || {
-                                reconcile_head_drift(
+                                reconcile_on_tick(
                                     repo_rc.as_path(),
                                     &store_rc,
                                     &sched_rc,
                                     &index_tx_rc,
+                                    dropped,
+                                    &seen,
                                 );
                                 flag.store(false, std::sync::atomic::Ordering::Release);
                             });

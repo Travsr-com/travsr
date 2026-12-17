@@ -322,6 +322,13 @@ pub fn run(verbose: bool) -> anyhow::Result<()> {
         "nodes: {} | edges: {} | schema: v{} | last_commit: {} | semantic: {}{}",
         payload.nodes, payload.edges, payload.schema, last_commit, phase_b_state, rerank_segment
     );
+    // RFC-031 D2: no git hooks here, so say what keeps the index fresh.
+    if payload.vcs.as_deref() == Some("none") {
+        println!(
+            "freshness: watcher (plain mode, no git; the whole folder is re-scanned when the \
+             daemon starts)"
+        );
+    }
 
     // #809: the daemon shed watch events because the indexer queue filled. A shed
     // event is recovered by the head reconcile or next commit, so this is not an
@@ -840,6 +847,7 @@ mod tests {
 
     fn payload(last: &str, phase_b: &str, dirty: bool) -> StatusPayload {
         StatusPayload {
+            vcs: None,
             nodes: 1,
             fts_nodes: 1,
             edges: 0,

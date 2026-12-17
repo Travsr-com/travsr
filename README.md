@@ -143,6 +143,15 @@ The single `--global` MCP server serves all of them. When you ask about a
 symbol, it searches all registered repos and prefixes results with
 `[repo-name]` so you always know which codebase the answer came from.
 
+### A folder without git (plain mode)
+
+`travsr init` in a folder with no git repo and no repos below it indexes the
+folder itself. Without git hooks, the file watcher keeps it fresh while the
+daemon runs, and the whole folder is re-scanned each time the daemon starts, so
+edits made while it was stopped are caught up. `.gitignore` files in the folder
+are honored; one in a folder above it is not. `travsr status` shows
+`freshness: watcher`. Your home directory and `/` are refused.
+
 ---
 
 ## Works with Every MCP-Compatible AI Tool
