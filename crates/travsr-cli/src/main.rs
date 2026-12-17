@@ -33,6 +33,7 @@ mod sidecar_health;
 mod status;
 mod synonym;
 mod ui;
+mod workspace;
 
 use anyhow::{Context as _, Result};
 use clap::{CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
@@ -118,6 +119,14 @@ enum Command {
         /// `repo` to MCP tools later.
         #[arg(long, value_name = "DIR")]
         path: Option<PathBuf>,
+        /// In a folder of git repos (a workspace), initialize them without
+        /// asking first.
+        #[arg(long)]
+        yes: bool,
+        /// In a folder of git repos (a workspace), list the repos that would be
+        /// initialized and stop.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Detect AI coding tools and wire them to the Travsr MCP server + rules.
     Connect {
@@ -934,6 +943,8 @@ async fn run(cli: Cli) -> Result<()> {
             no_connect,
             guard,
             path,
+            yes,
+            dry_run,
         } => {
             if let Some(dir) = path {
                 std::env::set_current_dir(&dir)
@@ -947,6 +958,8 @@ async fn run(cli: Cli) -> Result<()> {
                 allow_unsandboxed_lsif,
                 no_connect,
                 guard,
+                yes,
+                dry_run,
             )?
         }
         // Before anything that prints: stdout is the hook's decision channel,

@@ -128,7 +128,7 @@ fn raw_event_cap() -> usize {
 /// same file universe the graph is built from (#448). The dependency rules run
 /// `travsr-daemon → travsr-mcp`, so the constant cannot be shared; keep the two
 /// lists identical.
-pub(crate) const SKIP_DIRS: &[&str] = &[
+pub const SKIP_DIRS: &[&str] = &[
     ".claude",
     ".git",
     ".travsr",

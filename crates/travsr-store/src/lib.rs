@@ -9,6 +9,7 @@ pub mod fts_tokenize;
 pub mod migration;
 pub mod registry;
 mod seed_lexicon;
+pub mod workspace;
 
 pub use migration::{Migration, MigrationRunner, StoreMigratable};
 

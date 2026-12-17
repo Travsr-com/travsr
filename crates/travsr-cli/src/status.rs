@@ -290,7 +290,14 @@ pub fn run(verbose: bool) -> anyhow::Result<()> {
         let cwd = cwd.clone();
         std::thread::spawn(move || head_at(&cwd))
     };
-    let repo_root = find_git_root(&cwd)?;
+    let repo_root = match find_git_root(&cwd) {
+        Ok(root) => root,
+        // RFC-031 D4: a workspace root reports each member.
+        Err(e) => match travsr_store::workspace::find_workspace_root(&cwd) {
+            Some(ws) => return crate::workspace::status(&ws, verbose),
+            None => return Err(e),
+        },
+    };
     let head = head_handle.join().ok().flatten();
 
     let db_path = repo_root.join(".travsr").join("graph.db");

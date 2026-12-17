@@ -16,12 +16,29 @@ pub fn run(
     allow_unsandboxed_lsif: bool,
     no_connect: bool,
     guard: Option<crate::guard::GuardMode>,
+    yes: bool,
+    dry_run: bool,
 ) -> anyhow::Result<()> {
     let cwd = std::env::current_dir().context("getting current directory")?;
     // Write command: index the worktree we are standing in, never redirect to
     // the main worktree (issue #586). With no git repo, the folder itself
     // (RFC-031 D1 plain mode).
     let repo_root = find_root_for_init(&cwd)?;
+    // RFC-031 D4: a folder that is not a repo but holds repos is a workspace.
+    if !repo_root.join(".git").exists()
+        && crate::workspace::init(
+            &repo_root,
+            &crate::workspace::Opts {
+                quiet,
+                force,
+                jobs,
+                yes,
+                dry_run,
+            },
+        )?
+    {
+        return Ok(());
+    }
     if !quiet && !repo_root.join(".git").exists() {
         eprintln!(
             "plain mode: {} is not a git repository, so the index is kept fresh by the file \

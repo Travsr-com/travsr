@@ -119,12 +119,44 @@ fn resolve_repo_root(start: &Path, mode: WorktreeMode) -> anyhow::Result<PathBuf
         if !current.pop() {
             // Not inside a git repository — last resort, consult the registry
             // in case `start` sits under a repo that was initialized elsewhere.
-            if let Some(root) = registered_ancestor(start) {
+            // A workspace root (RFC-031 D4) holds no index of its own: name its
+            // members, unless a registered root sits below it.
+            let registered = registered_ancestor(start);
+            if let Some(ws) = travsr_store::workspace::find_workspace_root(start) {
+                let ws_c = ws.canonicalize().unwrap_or_else(|_| ws.clone());
+                if !registered
+                    .as_ref()
+                    .is_some_and(|r| r != &ws_c && r.starts_with(&ws_c))
+                {
+                    anyhow::bail!(workspace_member_hint(&ws));
+                }
+            }
+            if let Some(root) = registered {
                 return Ok(root);
             }
             anyhow::bail!("not inside a git repository; run `git init` first, then `travsr init`");
         }
     }
+}
+
+/// The error a command that acts on one index gets at a workspace root.
+fn workspace_member_hint(ws: &Path) -> String {
+    let members = travsr_store::workspace::read_members(ws)
+        .unwrap_or_default()
+        .iter()
+        .map(|m| {
+            m.strip_prefix(ws)
+                .unwrap_or(m)
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{} is a travsr workspace ({members}); run this inside one of its repos. \
+         `travsr status` here reports all of them",
+        ws.display()
+    )
 }
 
 /// Resolve the main-worktree root from inside a linked worktree.
