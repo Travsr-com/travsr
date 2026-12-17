@@ -213,6 +213,10 @@ enum Command {
         /// Serve all globally registered repos from ~/.travsr/registry.json.
         #[arg(long)]
         global: bool,
+        /// Serve the repos of the workspace `travsr init` made in this folder,
+        /// like --global but limited to them.
+        #[arg(long, value_name = "DIR", conflicts_with_all = ["global", "db"])]
+        workspace: Option<std::path::PathBuf>,
         /// Path to a specific graph.db file. Overrides automatic discovery from cwd.
         #[arg(long)]
         db: Option<std::path::PathBuf>,
@@ -701,9 +705,10 @@ async fn async_main() {
     // daemon, in the global home next to registry.json, so `travsr daemon logs`
     // can read it with the same reader.
     let global_log_dir = match &cli.command {
-        Command::Mcp { global: true, .. } => {
-            dirs::home_dir().map(|h| travsr_daemon::logfile::log_dir(&h))
-        }
+        Command::Mcp { global: true, .. }
+        | Command::Mcp {
+            workspace: Some(_), ..
+        } => dirs::home_dir().map(|h| travsr_daemon::logfile::log_dir(&h)),
         _ => None,
     };
     // Held for the process lifetime: dropping the guard closes the log.
@@ -980,7 +985,10 @@ async fn run(cli: Cli) -> Result<()> {
             // redirects a linked worktree to the main worktree (issue #302),
             // which would drop this checkout's AI config into a different one.
             // `travsr init` already wires connect through the write resolver.
-            let repo_root = repo::find_git_root_for_write(&cwd)?;
+            // A workspace root (RFC-031 D4) is wired too: its one server
+            // covers every member.
+            let repo_root = repo::find_git_root_for_write(&cwd)
+                .or_else(|e| travsr_store::workspace::find_workspace_root(&cwd).ok_or(e))?;
             if json {
                 println!("{}", connect::found_tools_json(&repo_root));
                 return Ok(());
@@ -1386,6 +1394,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Mcp {
             stdio: _,
             global,
+            workspace,
             db,
         } => {
             // #777: `travsr mcp` speaks JSON-RPC over stdin, so on a terminal it
@@ -1407,7 +1416,9 @@ async fn run(cli: Cli) -> Result<()> {
             {
                 anyhow::bail!(mcp_tty_message());
             }
-            if global {
+            if let Some(root) = workspace {
+                travsr_mcp::serve_stdio_workspace(root)?;
+            } else if global {
                 travsr_mcp::serve_stdio_global()?;
             } else {
                 let db_path = if let Some(p) = db {

@@ -7360,6 +7360,12 @@ pub fn synonym_list(store: &SqliteStore) -> String {
 /// keeps its position so an older VS Code extension build still parses the rows.
 /// Empty string when the registry is empty.
 pub fn repos_list() -> String {
+    repos_list_where(|_| true)
+}
+
+/// [`repos_list`] restricted to the registry keys `keep` accepts: a workspace
+/// server lists its members only (RFC-031 D6).
+pub fn repos_list_where(keep: impl Fn(&str) -> bool) -> String {
     let repos = match travsr_store::registry::all_entries() {
         Ok(r) => r,
         Err(e) => {
@@ -7367,7 +7373,8 @@ pub fn repos_list() -> String {
             return String::new();
         }
     };
-    let mut rows: Vec<(String, travsr_store::registry::RepoEntry)> = repos.into_iter().collect();
+    let mut rows: Vec<(String, travsr_store::registry::RepoEntry)> =
+        repos.into_iter().filter(|(k, _)| keep(k)).collect();
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     rows.iter()
         .map(|(name, entry)| {

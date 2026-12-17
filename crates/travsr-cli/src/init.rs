@@ -34,6 +34,7 @@ pub fn run(
                 jobs,
                 yes,
                 dry_run,
+                no_connect,
             },
         )?
     {
@@ -324,7 +325,7 @@ pub fn run(
 
 /// Detect AI coding tools and wire them to Travsr (RFC-026). Non-fatal: wiring
 /// is a convenience, so a failure here must never fail `travsr init`.
-fn maybe_connect(
+pub(crate) fn maybe_connect(
     repo_root: &std::path::Path,
     no_connect: bool,
     guard: Option<crate::guard::GuardMode>,

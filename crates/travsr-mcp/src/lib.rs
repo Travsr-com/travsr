@@ -66,7 +66,7 @@ pub use rerank::{
     install_model_blocking as install_rerank_model, model_installed as rerank_model_installed,
 };
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use travsr_store::SqliteStore;
@@ -133,6 +133,13 @@ pub fn serve_stdio_global() -> anyhow::Result<()> {
     server::record_startup_exe();
     rerank::warm_background();
     server::run_global()
+}
+
+/// Global mode scoped to one workspace's members (RFC-031 D6): `repo` selects
+/// a member, and omitting it fans out across the members only.
+pub fn serve_stdio_workspace(root: PathBuf) -> anyhow::Result<()> {
+    server::set_workspace(root);
+    serve_stdio_global()
 }
 
 /// The lazily-armed embed hooks for one repo, as installed on a `SqliteStore`.

@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::protocol::{INVALID_PARAMS, METHOD_NOT_FOUND, PARSE_ERROR};
 use crate::tools;
@@ -1120,6 +1120,47 @@ pub fn run_global() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// RFC-031 D6: the workspace folder `travsr mcp --workspace` serves, if any.
+static WORKSPACE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Scope this process's global-mode server to one workspace's members.
+pub(crate) fn set_workspace(root: PathBuf) {
+    let _ = WORKSPACE.set(root);
+}
+
+/// The registry entries the global-mode server answers for: every repo, or a
+/// workspace's members. Read on every call, like the registry, so a member that
+/// re-running `travsr init` added is served without a restart.
+fn served_repos() -> HashMap<String, PathBuf> {
+    let repos = registry::all_repos().unwrap_or_default();
+    match WORKSPACE.get() {
+        Some(root) => workspace_repos(repos, root),
+        None => repos,
+    }
+}
+
+/// `repos` narrowed to the members listed in `root`'s manifest, matched by the
+/// repo root each entry's graph.db sits in.
+fn workspace_repos(repos: HashMap<String, PathBuf>, root: &Path) -> HashMap<String, PathBuf> {
+    let members: std::collections::HashSet<PathBuf> =
+        match travsr_store::workspace::read_members(root) {
+            Ok(m) => m.iter().filter_map(|m| m.canonicalize().ok()).collect(),
+            Err(e) => {
+                tracing::warn!(err = %e, "workspace manifest unreadable, serving no repos");
+                return HashMap::new();
+            }
+        };
+    repos
+        .into_iter()
+        .filter(|(_, db)| {
+            db.parent()
+                .and_then(Path::parent)
+                .and_then(|r| r.canonicalize().ok())
+                .is_some_and(|r| members.contains(&r))
+        })
+        .collect()
+}
+
 fn handle_request_global(req: RpcRequest) -> Option<String> {
     let id = match req.id {
         Some(id) => id,
@@ -1141,7 +1182,7 @@ fn handle_request_global(req: RpcRequest) -> Option<String> {
         ),
         "tools/list" => ok_response(id, tools_list_global()),
         "tools/call" => {
-            let repos = registry::all_repos().unwrap_or_default();
+            let repos = served_repos();
             let params = req.params.unwrap_or(serde_json::Value::Null);
             handle_tool_call_global(&repos, id, params)
         }
@@ -1397,13 +1438,36 @@ fn handle_tool_call_global(
         }
         // repos_list is read-only: safe to expose in global mode so agents can
         // discover which repos are indexed before supplying the `repo` param.
-        "repos_list" => tools::repos_list(),
+        "repos_list" => tools::repos_list_where(|key| repos.contains_key(key)),
         "repos_prune" | "repos_remove" => {
             return error_response(
                 id,
                 INVALID_PARAMS,
                 "repos_prune and repos_remove require a single-repo (stdio) session".into(),
             );
+        }
+        // RFC-031 D6: `repo` is required by their schemas, so the one repo it
+        // names answers, through the single-repo path (whose closed schemas
+        // have no `repo`).
+        name if PER_REPO_GLOBAL_TOOLS.contains(&name) => {
+            let Some(db) = repo_arg.and_then(|key| repos.get(key)) else {
+                return ok_response(
+                    id,
+                    repo_error_result(crate::observability::UNKNOWN_REPO_ERR),
+                );
+            };
+            let mut store = match SqliteStore::open_read_only(db) {
+                Ok(store) => store,
+                Err(e) => {
+                    tracing::warn!("{name} failed to open {}: {e}", db.display());
+                    return ok_response(id, repo_error_result("failed to open repo database"));
+                }
+            };
+            let mut single = params.clone();
+            if let Some(a) = single["arguments"].as_object_mut() {
+                a.remove("repo");
+            }
+            return handle_tool_call(&mut store, id, single);
         }
         // #636: read-only observability tools. Never aggregate across repos:
         // each resolves to exactly one repo (`repo_arg`, or the sole live
@@ -1451,7 +1515,7 @@ fn handle_tool_call_global(
 /// The multi-repo `tools/list` payload, served by `travsr mcp --global`.
 /// Public for the same reason as [`tools_list`].
 pub fn tools_list_global() -> serde_json::Value {
-    serde_json::json!({
+    let mut list = serde_json::json!({
         "_schemaVersion": "1.1.0",
         "tools": [
             {
@@ -1704,8 +1768,38 @@ pub fn tools_list_global() -> serde_json::Value {
                 }
             }
         ]
-    })
+    });
+    // RFC-031 D6: each of these describes one repo, so a fan-out has no
+    // meaning and `repo` is required. Schemas come from the single-repo list so
+    // the two never drift.
+    let single = tools_list();
+    if let (Some(from), Some(into)) = (single["tools"].as_array(), list["tools"].as_array_mut()) {
+        for name in PER_REPO_GLOBAL_TOOLS {
+            let Some(mut tool) = from.iter().find(|t| t["name"] == *name).cloned() else {
+                continue;
+            };
+            let schema = &mut tool["inputSchema"];
+            schema["properties"]["repo"] = serde_json::json!({
+                "type": "string",
+                "description": "Repo name (run repos_list to discover). Required: this tool describes one repo."
+            });
+            match schema["required"].as_array_mut() {
+                Some(req) => req.push("repo".into()),
+                None => schema["required"] = serde_json::json!(["repo"]),
+            }
+            into.push(tool);
+        }
+    }
+    list
 }
+
+/// Single-repo tools served in global mode against the one repo `repo` names.
+const PER_REPO_GLOBAL_TOOLS: [&str; 4] = [
+    "get_architecture_brief",
+    "get_subsystem_brief",
+    "check_invariants",
+    "repo_languages",
+];
 
 // ── L2-D: MCP sampling borrow (RFC-012 A2 F3, feature = "mcp-sampling") ────────
 // The daemon is passive: it returns a prompt template string with a {{query}}
@@ -2055,6 +2149,31 @@ mod tests {
                 "tools_list_global missing: {expected}"
             );
         }
+    }
+
+    /// RFC-031 D6: a workspace server answers for the manifest's members only,
+    /// matched by the root each graph.db sits in, whatever the registry key.
+    #[test]
+    fn workspace_repos_keeps_only_manifest_members() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let db = |root: &Path| root.join(".travsr/graph.db");
+        for r in [ws.join("alpha"), ws.join("beta"), tmp.path().join("other")] {
+            std::fs::create_dir_all(r.join(".travsr")).unwrap();
+        }
+        travsr_store::workspace::write_manifest(&ws, &["alpha".to_string()]).unwrap();
+        let repos: HashMap<String, PathBuf> = [
+            ("legacy-alpha".to_string(), db(&ws.join("alpha"))),
+            ("beta".to_string(), db(&ws.join("beta"))),
+            ("other".to_string(), db(&tmp.path().join("other"))),
+        ]
+        .into_iter()
+        .collect();
+
+        let served = workspace_repos(repos.clone(), &ws);
+        assert_eq!(served.keys().collect::<Vec<_>>(), vec!["legacy-alpha"]);
+        // No manifest: nothing is served, never the whole registry.
+        assert!(workspace_repos(repos, tmp.path()).is_empty());
     }
 
     #[test]

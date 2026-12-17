@@ -143,6 +143,25 @@ The single `--global` MCP server serves all of them. When you ask about a
 symbol, it searches all registered repos and prefixes results with
 `[repo-name]` so you always know which codebase the answer came from.
 
+### A folder of repos (workspace)
+
+Run `travsr init` in a folder that is not a git repo but holds repos below it,
+and travsr lists the repos it found and asks before changing them (`--yes`
+skips the prompt, `--dry-run` only lists them). Each repo is then initialized
+exactly as `travsr init` inside it would be: its own `.travsr/graph.db`, git
+hooks and registry entry. The folder gets `.travsr/workspace.toml` listing the
+members, and one MCP server for all of them, `travsr mcp --stdio --workspace
+<folder>`. It works like `--global` limited to those repos: pass `repo` to ask
+one of them, or leave it out to search all of them. Run `travsr init` there
+again after cloning another repo and the running server picks it up.
+
+The members' graphs are not merged, so a repo's answers are the same whether
+you open it alone or through the workspace, and no edges cross between repos.
+`travsr status` in the folder reports each member; commands that act on one
+index (`fsck`, `embed`, `daemon`) ask you to run them inside a member. Linked
+worktrees are listed but not initialized, and source files outside every
+member are not indexed.
+
 ### A folder without git (plain mode)
 
 `travsr init` in a folder with no git repo and no repos below it indexes the
@@ -341,6 +360,7 @@ travsr graph <query>                 Show dependency graph for a symbol or file
 travsr graph --all                   Show graph for the entire indexed repository
 travsr mcp --stdio                   Start the MCP stdio server (single-repo, cwd-based)
 travsr mcp --stdio --global          Start the MCP stdio server (all registered repos)
+travsr mcp --stdio --workspace <dir> Start the MCP stdio server (the repos of one workspace)
 travsr mcp --stdio --db <path>       Start the MCP stdio server (explicit db path)
 travsr serve                         Serve MCP over HTTP/SSE with bearer-token auth (loopback by default)
 travsr ui                            Browse the graph in a web browser at http://localhost:7330 (--open, --port)

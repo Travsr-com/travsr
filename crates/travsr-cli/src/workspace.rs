@@ -3,7 +3,8 @@
 //! Each member is initialized exactly as `travsr init` inside it would be (its
 //! own graph, corpus, hooks and registry entry), so a member's node ids are the
 //! same whether it is opened alone or through the workspace. The folder gets a
-//! manifest listing the members. No graph is merged.
+//! manifest listing the members and one MCP server for all of them
+//! (`travsr mcp --workspace`). No graph is merged.
 
 use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
@@ -98,6 +99,7 @@ pub struct Opts {
     pub jobs: Option<usize>,
     pub yes: bool,
     pub dry_run: bool,
+    pub no_connect: bool,
 }
 
 /// Initialize `root` as a workspace when it has member repos below it.
@@ -130,7 +132,8 @@ pub fn init(root: &Path, opts: &Opts) -> anyhow::Result<bool> {
     }
     eprintln!(
         "Each repo gets travsr's git hooks and a block in its .gitignore, as `travsr init` \
-         inside it would. This folder gets .travsr/workspace.toml."
+         inside it would. This folder gets .travsr/workspace.toml and one MCP server for all \
+         of them."
     );
     if opts.dry_run {
         return Ok(true);
@@ -162,6 +165,7 @@ pub fn init(root: &Path, opts: &Opts) -> anyhow::Result<bool> {
 
     let members: Vec<String> = d.members.iter().map(|m| rel(root, m)).collect();
     travsr_store::workspace::write_manifest(root, &members)?;
+    crate::init::maybe_connect(root, opts.no_connect, None, crate::connect::Report::Silent);
     if !failed.is_empty() {
         anyhow::bail!(
             "{} of {} repos failed to initialize: {}",

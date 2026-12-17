@@ -1684,7 +1684,15 @@ fn rel(repo: &Path, path: &Path) -> Option<String> {
 pub fn run(repo_root: &Path, opts: &ConnectOpts) -> Result<Connected> {
     let mut connected = Connected::default();
     let home = dirs::home_dir();
-    let cmd = McpCommand::resolve();
+    let mut cmd = McpCommand::resolve();
+    // RFC-031 D6: a workspace root's one server covers all its members.
+    if repo_root.join(travsr_store::workspace::MANIFEST).is_file() {
+        cmd.args = vec![
+            "mcp".to_string(),
+            "--workspace".to_string(),
+            repo_root.to_string_lossy().into_owned(),
+        ];
+    }
     let verb = if opts.remove { "removed" } else { "configured" };
 
     // The report sink never affects what is written.
