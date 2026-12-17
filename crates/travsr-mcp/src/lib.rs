@@ -46,6 +46,7 @@ pub use tools::{check_architecture_invariants, InvariantReport, PROVENANCE_FILTE
 // promised the two would never disagree, and until now only the MCP side used
 // it, so a terminal user got an empty answer with no indication why.
 pub use tools::phase_b_degraded_note;
+pub use tools::{for_vcs, plain_wording};
 // #448: exported solely so `travsr-daemon` can assert its own `SKIP_DIRS` still
 // matches this copy. The dependency edge runs daemon → mcp, so the equality can
 // only be checked from that side; without it a future edit to the daemon's list

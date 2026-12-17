@@ -18112,17 +18112,20 @@ fn handle_control_message(
             let edges = s.edge_count().unwrap_or(0);
 
             // Live Phase B activity from the scheduler.
-            let phase_b_activity = semantic_line(
-                phase_b_scheduler.is_running(),
-                phase_b_scheduler.is_pending(),
-                &last_commit,
-                &phase_b_commit,
-                s.get_meta("phase_b_dirty").ok().flatten().as_deref() == Some("1"),
-                s.resolved_ref_count().unwrap_or(0),
-                travsr_mcp::query::pending_refs_in_edited_files(&s)
-                    .iter()
-                    .map(|(_, n)| n)
-                    .sum(),
+            let phase_b_activity = travsr_mcp::for_vcs(
+                &s,
+                semantic_line(
+                    phase_b_scheduler.is_running(),
+                    phase_b_scheduler.is_pending(),
+                    &last_commit,
+                    &phase_b_commit,
+                    s.get_meta("phase_b_dirty").ok().flatten().as_deref() == Some("1"),
+                    s.resolved_ref_count().unwrap_or(0),
+                    travsr_mcp::query::pending_refs_in_edited_files(&s)
+                        .iter()
+                        .map(|(_, n)| n)
+                        .sum(),
+                ),
             );
 
             // Embed progress — per-repo configured model only.

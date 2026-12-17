@@ -317,7 +317,10 @@ pub fn run(verbose: bool) -> anyhow::Result<()> {
         };
 
     let last_commit = payload.last_commit.as_deref().unwrap_or("(none)");
-    let phase_b_state = phase_b_state(&payload);
+    let mut phase_b_state = phase_b_state(&payload);
+    if payload.vcs.as_deref() == Some("none") {
+        phase_b_state = travsr_mcp::plain_wording(&phase_b_state);
+    }
     // RFC-021 P5: reranker state. Old daemons omit the field (serde default
     // empty) — suppress the segment then so mixed CLI/daemon versions stay clean.
     let rerank_segment = if payload.rerank.is_empty() {
