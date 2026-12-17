@@ -16300,17 +16300,42 @@ impl Daemon {
             // RFC-027 #813 P2: the worker stashes each save's changed-def
             // occurrences into the same plane the control loop serves from.
             let lsp_sessions_worker = Arc::clone(&lsp_sessions);
+            let sched_worker = Arc::clone(&phase_b_scheduler);
             tokio::task::spawn_blocking(move || {
                 loop {
                     match index_rx.recv_timeout(std::time::Duration::from_millis(50)) {
                         Ok(ev) => {
-                            handle_watch_event(
-                                ev,
-                                &repo_worker,
-                                &store_worker,
-                                &index_tx_worker,
-                                &lsp_sessions_worker,
-                            );
+                            let mut evs = vec![ev];
+                            while evs.len() < WATCH_BURST_MAX {
+                                match index_rx.try_recv() {
+                                    Ok(ev) => evs.push(ev),
+                                    Err(_) => break,
+                                }
+                            }
+                            if evs.len() >= WATCH_BURST {
+                                handle_watch_burst(
+                                    evs,
+                                    &repo_worker,
+                                    &store_worker,
+                                    &index_tx_worker,
+                                    &lsp_sessions_worker,
+                                    &sched_worker,
+                                );
+                                // The store mutex is not fair: without a pause
+                                // the next batch retakes it before a waiting
+                                // `status` or `stop` wakes up.
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                                continue;
+                            }
+                            for ev in evs {
+                                handle_watch_event(
+                                    ev,
+                                    &repo_worker,
+                                    &store_worker,
+                                    &index_tx_worker,
+                                    &lsp_sessions_worker,
+                                );
+                            }
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                             if worker_stop_inner.load(std::sync::atomic::Ordering::Acquire) {
@@ -17138,6 +17163,59 @@ fn handle_watch_event(
             }
         }
     }
+}
+
+/// Queued watch events at which the worker folds them in as one batch.
+const WATCH_BURST: usize = 64;
+/// The most events one batch takes, so the store lock is released between
+/// batches and `status` / `stop` still get through during a long burst.
+const WATCH_BURST_MAX: usize = 128;
+
+/// Fold a burst of watch events (a copy, an unzip, a generator) into the index
+/// as one batch, the way the hook folds in a commit, instead of one save at a
+/// time through the live lane (about 15x slower measured, #1002).
+///
+/// Each path is taken at its state on disk now, so event order does not matter.
+/// The live lane is skipped: a git repo traces the burst's calls at its next
+/// commit, and a plain folder, which has none, stamps and arms Phase B here.
+fn handle_watch_burst(
+    evs: Vec<watcher::WatchEvent>,
+    repo_root: &std::path::Path,
+    store: &std::sync::Mutex<SqliteStore>,
+    index_tx: &std::sync::mpsc::SyncSender<watcher::WatchEvent>,
+    lsp_sessions: &std::sync::Mutex<EditorPlane>,
+    phase_b_scheduler: &phase_b_sched::PhaseBScheduler,
+) {
+    let paths: std::collections::BTreeSet<PathBuf> = evs
+        .into_iter()
+        .map(|ev| match ev {
+            watcher::WatchEvent::Upsert(p) | watcher::WatchEvent::Remove(p) => p,
+        })
+        .collect();
+    let (present, gone): (Vec<PathBuf>, Vec<PathBuf>) =
+        paths.into_iter().partition(|p| p.is_file());
+    for p in gone {
+        let ev = watcher::WatchEvent::Remove(p);
+        handle_watch_event(ev, repo_root, store, index_tx, lsp_sessions);
+    }
+    let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
+    let callers = match reindex_files_reporting(&present, repo_root, &mut s) {
+        Ok((callers, _, _)) => callers,
+        Err(e) => {
+            tracing::warn!(files = present.len(), err = %e, "watcher burst reindex failed");
+            return;
+        }
+    };
+    let plain = s.get_meta("vcs").ok().flatten().as_deref() == Some("none");
+    // Same guard as `reconcile_on_tick`'s stamp.
+    if plain && s.get_signature_format_version().ok() == Some(SIGNATURE_FORMAT_VERSION) {
+        let _ = s.set_meta("last_commit", &plain_tree_stamp());
+    }
+    drop(s);
+    if plain {
+        phase_b_scheduler.mark_dirty();
+    }
+    enqueue_dirty_callers(callers, repo_root, index_tx);
 }
 
 /// Normalize the `query` field of NL tool args so punctuation variants like
