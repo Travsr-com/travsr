@@ -848,8 +848,8 @@ Pre-built binaries are available on the [Releases](https://github.com/Travsr-com
 
 ## Troubleshooting
 
-- **`not inside a git repository`**
-  Run `git init` before `travsr init`.
+- **`not inside a git repository or a folder travsr init has indexed`**
+  Run `travsr init` in the folder first. Git is optional: without it the folder is indexed in plain mode.
 
 - **`not initialized: run travsr init`**
   Run `travsr init` in the repo root before using `graph`, `ask`, `status`, or `mcp`.

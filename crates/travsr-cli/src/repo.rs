@@ -135,7 +135,11 @@ fn resolve_repo_root(start: &Path, mode: WorktreeMode) -> anyhow::Result<PathBuf
             if let Some(root) = registered {
                 return Ok(root);
             }
-            anyhow::bail!("not inside a git repository; run `git init` first, then `travsr init`");
+            // RFC-031 D1: init no longer needs git, so do not send the user to `git init`.
+            anyhow::bail!(
+                "not inside a git repository or a folder `travsr init` has indexed; run \
+                 `travsr init` here first"
+            );
         }
     }
 }
