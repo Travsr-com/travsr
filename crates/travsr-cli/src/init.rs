@@ -32,6 +32,8 @@ pub fn run(
                 quiet,
                 force,
                 jobs,
+                allow_unsandboxed_lsif,
+                json,
                 yes,
                 dry_run,
                 no_connect,

@@ -70,7 +70,9 @@ pub fn discover(root: &Path) -> Discovery {
                 .extension()
                 .and_then(|x| x.to_str())
                 .and_then(travsr_core::Language::from_extension)
-                .is_some()
+                // Source only: the JSON and Markdown `travsr connect` writes
+                // here (`.mcp.json`, `CLAUDE.md`) are not code left unindexed.
+                .is_some_and(|l| !l.is_phase_a_only())
         })
         .count();
     let mut d = std::mem::take(&mut *found.lock().unwrap_or_else(|p| p.into_inner()));
@@ -97,6 +99,8 @@ pub struct Opts {
     pub quiet: bool,
     pub force: bool,
     pub jobs: Option<usize>,
+    pub allow_unsandboxed_lsif: bool,
+    pub json: bool,
     pub yes: bool,
     pub dry_run: bool,
     pub no_connect: bool,
@@ -108,9 +112,93 @@ pub struct Opts {
 /// through to plain mode (D1).
 pub fn init(root: &Path, opts: &Opts) -> anyhow::Result<bool> {
     let d = discover(root);
+    let manifest = root.join(travsr_store::workspace::MANIFEST);
     if d.members.is_empty() {
+        // A workspace whose repos are all gone becomes a plain folder; a
+        // manifest left behind would hide its plain index from every command.
+        if !opts.dry_run && manifest.is_file() {
+            std::fs::remove_file(&manifest)
+                .with_context(|| format!("removing {}", manifest.display()))?;
+        }
         return Ok(false);
     }
+    if opts.json {
+        anyhow::bail!(
+            "{} is a folder of git repos, and `--json` reports one index; run \
+             `travsr init --json` inside each repo",
+            root.display()
+        );
+    }
+    // An index of the folder itself, from a `travsr init` here before it held
+    // repos, would keep indexing every member's files a second time.
+    let plain_index = root.join(".travsr/graph.db").is_file() && !manifest.is_file();
+    // The list is what a prompt or a dry run asks about, so `--quiet` keeps it then.
+    if !opts.quiet || opts.dry_run || !opts.yes {
+        print_plan(root, &d, plain_index);
+    }
+    if opts.dry_run {
+        return Ok(true);
+    }
+    if !opts.yes && !confirm()? {
+        anyhow::bail!("cancelled; nothing was changed");
+    }
+
+    let exe = std::env::current_exe().context("finding current exe path")?;
+    if plain_index {
+        retire_plain_index(root, &exe)?;
+    }
+    let mut failed = Vec::new();
+    for m in &d.members {
+        let name = rel(root, m);
+        if !opts.quiet {
+            eprintln!("\n{name}:");
+        }
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("init").arg("--no-connect").current_dir(m);
+        if opts.quiet {
+            cmd.arg("--quiet");
+        }
+        if opts.force {
+            cmd.arg("--force");
+        }
+        if let Some(n) = opts.jobs {
+            cmd.arg("--jobs").arg(n.to_string());
+        }
+        if opts.allow_unsandboxed_lsif {
+            cmd.arg("--allow-unsandboxed-lsif");
+        }
+        if !cmd.status().is_ok_and(|s| s.success()) {
+            failed.push(name);
+        }
+    }
+
+    let members: Vec<String> = d.members.iter().map(|m| rel(root, m)).collect();
+    travsr_store::workspace::write_manifest(root, &members)?;
+    crate::init::maybe_connect(
+        root,
+        opts.no_connect,
+        opts.guard,
+        crate::connect::Report::Silent,
+    );
+    if !failed.is_empty() {
+        anyhow::bail!(
+            "{} of {} repos failed to initialize: {}",
+            failed.len(),
+            members.len(),
+            failed.join(", ")
+        );
+    }
+    if !opts.quiet {
+        eprintln!(
+            "\nWorkspace ready: {} repos. `travsr status` here reports each one.",
+            members.len()
+        );
+    }
+    Ok(true)
+}
+
+/// What a workspace init is about to do, for the prompt or a dry run.
+fn print_plan(root: &Path, d: &Discovery, plain_index: bool) {
     eprintln!(
         "{} holds {} git repo{}; initializing it as a workspace of:",
         root.display(),
@@ -136,55 +224,39 @@ pub fn init(root: &Path, opts: &Opts) -> anyhow::Result<bool> {
          inside it would. This folder gets .travsr/workspace.toml and one MCP server for all \
          of them."
     );
-    if opts.dry_run {
-        return Ok(true);
-    }
-    if !opts.yes && !confirm()? {
-        anyhow::bail!("cancelled; nothing was changed");
-    }
-
-    let exe = std::env::current_exe().context("finding current exe path")?;
-    let mut failed = Vec::new();
-    for m in &d.members {
-        let name = rel(root, m);
-        eprintln!("\n{name}:");
-        let mut cmd = std::process::Command::new(&exe);
-        cmd.arg("init").arg("--no-connect").current_dir(m);
-        if opts.quiet {
-            cmd.arg("--quiet");
-        }
-        if opts.force {
-            cmd.arg("--force");
-        }
-        if let Some(n) = opts.jobs {
-            cmd.arg("--jobs").arg(n.to_string());
-        }
-        if !cmd.status().is_ok_and(|s| s.success()) {
-            failed.push(name);
-        }
-    }
-
-    let members: Vec<String> = d.members.iter().map(|m| rel(root, m)).collect();
-    travsr_store::workspace::write_manifest(root, &members)?;
-    crate::init::maybe_connect(
-        root,
-        opts.no_connect,
-        opts.guard,
-        crate::connect::Report::Silent,
-    );
-    if !failed.is_empty() {
-        anyhow::bail!(
-            "{} of {} repos failed to initialize: {}",
-            failed.len(),
-            members.len(),
-            failed.join(", ")
+    if plain_index {
+        eprintln!(
+            "This folder's own index (plain mode) is retired: its daemon is stopped and its \
+             graph.db removed, since each repo is indexed on its own."
         );
     }
-    eprintln!(
-        "\nWorkspace ready: {} repos. `travsr status` here reports each one.",
-        members.len()
-    );
-    Ok(true)
+}
+
+/// Stop the daemon of `root`'s plain-mode index, drop its registry entry, and
+/// delete its graph, before `root` becomes a workspace. `travsr daemon stop`
+/// also removes its Windows auto-start task.
+fn retire_plain_index(root: &Path, exe: &Path) -> anyhow::Result<()> {
+    let stopped = std::process::Command::new(exe)
+        .args(["daemon", "stop"])
+        .current_dir(root)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !stopped {
+        anyhow::bail!(
+            "could not stop the daemon serving {}'s own index; run `travsr daemon stop` there, \
+             then `travsr init` again",
+            root.display()
+        );
+    }
+    // Registered under the path init indexed, which is `root` as given.
+    let _ = travsr_store::registry::unregister(&root.to_string_lossy());
+    for name in ["graph.db", "graph.db-wal", "graph.db-shm"] {
+        let path = root.join(".travsr").join(name);
+        if path.exists() {
+            std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+        }
+    }
+    Ok(())
 }
 
 fn confirm() -> anyhow::Result<bool> {
@@ -244,11 +316,58 @@ mod tests {
         )
         .unwrap();
         std::fs::write(root.join("loose.ts"), "export const x = 1;").unwrap();
+        // What `travsr connect` writes here is not loose source.
+        std::fs::write(root.join(".mcp.json"), "{}").unwrap();
+        std::fs::write(root.join("CLAUDE.md"), "# rules").unwrap();
 
         let d = discover(root);
         assert_eq!(d.members, vec![root.join("alpha"), root.join("group/beta")]);
         assert_eq!(d.worktrees, vec![root.join("wt")]);
         assert_eq!(d.loose_files, 1);
+    }
+
+    fn opts() -> Opts {
+        Opts {
+            quiet: true,
+            force: false,
+            jobs: None,
+            allow_unsandboxed_lsif: false,
+            json: false,
+            yes: true,
+            dry_run: false,
+            no_connect: true,
+            guard: None,
+        }
+    }
+
+    /// A former workspace with no repos left falls through to plain mode, and
+    /// its manifest goes, or every command there would ask for a member.
+    #[test]
+    fn init_without_members_drops_a_stale_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        travsr_store::workspace::write_manifest(tmp.path(), &["gone".to_string()]).unwrap();
+        let dry = Opts {
+            dry_run: true,
+            ..opts()
+        };
+        assert!(!init(tmp.path(), &dry).unwrap());
+        assert!(tmp.path().join(travsr_store::workspace::MANIFEST).is_file());
+        assert!(!init(tmp.path(), &opts()).unwrap());
+        assert!(!tmp.path().join(travsr_store::workspace::MANIFEST).exists());
+    }
+
+    /// `--json` reports one index, so a workspace root refuses it up front.
+    #[test]
+    fn init_refuses_json_at_a_workspace_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("alpha/.git")).unwrap();
+        let json = Opts {
+            json: true,
+            ..opts()
+        };
+        let err = init(tmp.path(), &json).unwrap_err();
+        assert!(err.to_string().contains("--json"), "{err}");
+        assert!(!tmp.path().join(travsr_store::workspace::MANIFEST).exists());
     }
 
     #[test]

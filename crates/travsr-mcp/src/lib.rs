@@ -139,6 +139,13 @@ pub fn serve_stdio_global() -> anyhow::Result<()> {
 /// Global mode scoped to one workspace's members (RFC-031 D6): `repo` selects
 /// a member, and omitting it fans out across the members only.
 pub fn serve_stdio_workspace(root: PathBuf) -> anyhow::Result<()> {
+    // A wrong path would otherwise start a server that answers for no repo.
+    travsr_store::workspace::read_members(&root).with_context(|| {
+        format!(
+            "{} is not a travsr workspace; run `travsr init` there first",
+            root.display()
+        )
+    })?;
     server::set_workspace(root);
     serve_stdio_global()
 }
@@ -470,6 +477,18 @@ fn build_embed_hooks(store: &SqliteStore, db_path: &Path) -> Option<EmbedHooks> 
 
 #[cfg(test)]
 mod tests {
+    /// A folder with no workspace manifest fails before serving, instead of
+    /// starting a server that answers for no repo.
+    #[test]
+    fn serve_stdio_workspace_refuses_a_folder_without_a_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let err = super::serve_stdio_workspace(tmp.path().to_path_buf()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("not a travsr workspace"),
+            "{err:#}"
+        );
+    }
+
     /// A repo that never ran `travsr embed init` has no backend, even when the
     /// machine has one installed and active: nothing starts, which is what
     /// `daemon status` and `embed status` already report for it.
