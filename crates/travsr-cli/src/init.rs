@@ -35,10 +35,18 @@ pub fn run(
                 yes,
                 dry_run,
                 no_connect,
+                guard,
             },
         )?
     {
         return Ok(());
+    }
+    if dry_run {
+        anyhow::bail!(
+            "`--dry-run` lists the repos of a workspace (a folder of git repos), and {} is not \
+             one; nothing was changed",
+            repo_root.display()
+        );
     }
     if !quiet && !repo_root.join(".git").exists() {
         eprintln!(

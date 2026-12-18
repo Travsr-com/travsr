@@ -100,6 +100,7 @@ pub struct Opts {
     pub yes: bool,
     pub dry_run: bool,
     pub no_connect: bool,
+    pub guard: Option<crate::guard::GuardMode>,
 }
 
 /// Initialize `root` as a workspace when it has member repos below it.
@@ -165,7 +166,12 @@ pub fn init(root: &Path, opts: &Opts) -> anyhow::Result<bool> {
 
     let members: Vec<String> = d.members.iter().map(|m| rel(root, m)).collect();
     travsr_store::workspace::write_manifest(root, &members)?;
-    crate::init::maybe_connect(root, opts.no_connect, None, crate::connect::Report::Silent);
+    crate::init::maybe_connect(
+        root,
+        opts.no_connect,
+        opts.guard,
+        crate::connect::Report::Silent,
+    );
     if !failed.is_empty() {
         anyhow::bail!(
             "{} of {} repos failed to initialize: {}",

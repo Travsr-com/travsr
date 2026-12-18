@@ -262,16 +262,21 @@ const GUIDE_TITLE: &str = "Use Travsr first for all code questions";
 /// grepping, and the handful of rules about how this server behaves. Detail
 /// that a reader wants once, rather than on every turn, lives in the FAQ and is
 /// one command away.
-fn guide_body() -> String {
-    "This repository is indexed by Travsr, a code graph served over MCP. For any \
+fn guide_body(workspace: bool) -> String {
+    let scope = if workspace {
+        WORKSPACE_SCOPE
+    } else {
+        REPO_SCOPE
+    };
+    format!(
+        "This repository is indexed by Travsr, a code graph served over MCP. For any \
 question about where code lives or how it connects, query Travsr before grep, \
 find or reading whole files. It answers from the graph, so it is token-cheap and \
 does not invent structure that is not there.
 
 The tool names and their descriptions arrive over MCP, so choose from those.
 
-1. This server is bound to this repository alone, so no tool takes a `repo` \
-   argument. Every schema is closed: pass only the arguments it names.
+1. {scope} Every schema is closed: pass only the arguments it names.
 2. Start open-ended questions with get_context and include_snippets=true. It \
    returns the source inline, so there is no follow-up read.
 3. Prefer find_pattern over your own grep: the same regex search, already scoped \
@@ -282,20 +287,31 @@ The tool names and their descriptions arrive over MCP, so choose from those.
    index unavailable or stale.
 
 For anything about Travsr itself, run: travsr ask \"travsr: <question>\""
-        .to_string()
+    )
 }
 
+/// Rule 1 for the single-repo server `travsr mcp --stdio`.
+const REPO_SCOPE: &str =
+    "This server is bound to this repository alone, so no tool takes a `repo` \
+   argument.";
+
+/// Rule 1 for a workspace root's `travsr mcp --workspace` (RFC-031 D6), whose
+/// schemas are the global ones: `repo` picks a member, and four tools require it.
+const WORKSPACE_SCOPE: &str = "This server covers every repository of this workspace. A tool that \
+   describes one repository requires `repo`; the others search all of them unless `repo` names \
+   one. repos_list gives the names.";
+
 /// Markdown rules body (heading + directive) for managed blocks and owned files.
-fn markdown_rules() -> String {
-    format!("# {GUIDE_TITLE}\n\n{}\n", guide_body())
+fn markdown_rules(workspace: bool) -> String {
+    format!("# {GUIDE_TITLE}\n\n{}\n", guide_body(workspace))
 }
 
 /// Cursor `.mdc` file: YAML frontmatter with `alwaysApply: true` is what makes the
 /// rule load on every turn; a plain markdown block would never activate.
-fn cursor_mdc() -> String {
+fn cursor_mdc(workspace: bool) -> String {
     format!(
         "---\ndescription: Use Travsr's code graph (MCP) before grep/find\nalwaysApply: true\n---\n\n{}",
-        markdown_rules()
+        markdown_rules(workspace)
     )
 }
 
@@ -852,6 +868,8 @@ impl Tool {
     /// Project files to write when auto-detected.
     fn plan(&self, repo: &Path, cmd: &McpCommand, guard: Option<GuardMode>) -> Vec<Planned> {
         let flat = json!({ "command": cmd.command, "args": cmd.args });
+        // The guidance must describe the server the config runs.
+        let ws = cmd.args.iter().any(|a| a == "--workspace");
         match self {
             Tool::ClaudeCode => {
                 let mut planned = vec![
@@ -866,7 +884,7 @@ impl Tool {
                     Planned {
                         path: repo.join("CLAUDE.md"),
                         content: Content::ManagedMd {
-                            body: markdown_rules(),
+                            body: markdown_rules(ws),
                         },
                         gitignore: false,
                     },
@@ -908,7 +926,9 @@ impl Tool {
                 },
                 Planned {
                     path: repo.join(".cursor/rules/travsr.mdc"),
-                    content: Content::Owned { text: cursor_mdc() },
+                    content: Content::Owned {
+                        text: cursor_mdc(ws),
+                    },
                     gitignore: false,
                 },
             ],
@@ -925,7 +945,7 @@ impl Tool {
                 Planned {
                     path: repo.join(".github/copilot-instructions.md"),
                     content: Content::ManagedMd {
-                        body: markdown_rules(),
+                        body: markdown_rules(ws),
                     },
                     gitignore: false,
                 },
@@ -945,7 +965,7 @@ impl Tool {
                 Planned {
                     path: repo.join("GEMINI.md"),
                     content: Content::ManagedMd {
-                        body: markdown_rules(),
+                        body: markdown_rules(ws),
                     },
                     gitignore: false,
                 },
@@ -955,7 +975,7 @@ impl Tool {
             Tool::Antigravity => vec![Planned {
                 path: repo.join("GEMINI.md"),
                 content: Content::ManagedMd {
-                    body: markdown_rules(),
+                    body: markdown_rules(ws),
                 },
                 gitignore: false,
             }],
@@ -964,7 +984,7 @@ impl Tool {
             Tool::Codex => vec![Planned {
                 path: repo.join("AGENTS.md"),
                 content: Content::ManagedMd {
-                    body: markdown_rules(),
+                    body: markdown_rules(ws),
                 },
                 gitignore: false,
             }],
@@ -973,7 +993,7 @@ impl Tool {
             Tool::Windsurf => vec![Planned {
                 path: repo.join(".windsurf/rules/travsr.md"),
                 content: Content::Owned {
-                    text: markdown_rules(),
+                    text: markdown_rules(ws),
                 },
                 gitignore: false,
             }],
@@ -992,7 +1012,7 @@ impl Tool {
                 Planned {
                     path: zed_instruction_file(repo),
                     content: Content::ManagedMd {
-                        body: markdown_rules(),
+                        body: markdown_rules(ws),
                     },
                     gitignore: false,
                 },
@@ -2671,7 +2691,7 @@ mod tests {
         let planned = Planned {
             path: p.clone(),
             content: Content::Owned {
-                text: markdown_rules(),
+                text: markdown_rules(false),
             },
             gitignore: false,
         };
@@ -2687,7 +2707,7 @@ mod tests {
 
         // Edited: removal must decline and say why.
         execute(&planned, false, false).unwrap();
-        std::fs::write(&p, format!("{}\n\nmy own note\n", markdown_rules())).unwrap();
+        std::fs::write(&p, format!("{}\n\nmy own note\n", markdown_rules(false))).unwrap();
         assert!(matches!(
             execute(&planned, true, false).unwrap(),
             Outcome::Skipped(_)
@@ -2936,7 +2956,7 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap_or_default().to_string())
             .collect();
 
-        let named = guide_table_tools(&guide_body());
+        let named = guide_table_tools(&guide_body(false));
         // The guidance names only the few tools whose *use* needs explaining
         // beyond their own description, so this is a floor against the parser
         // silently matching nothing, not a target to grow.
@@ -3190,7 +3210,10 @@ mod tests {
     /// or making a deliberate case for raising the limit.
     #[test]
     fn the_always_on_guidance_stays_small() {
-        let n = guide_body().chars().count();
+        let n = guide_body(false)
+            .chars()
+            .count()
+            .max(guide_body(true).chars().count());
         assert!(
             n <= 1200,
             "agent guidance is {n} chars, over the 1200 budget. It is re-sent on \
@@ -3203,7 +3226,7 @@ mod tests {
     /// an agent that follows it gets an error and learns to distrust the rest.
     #[test]
     fn the_guidance_points_at_a_working_command() {
-        let body = guide_body();
+        let body = guide_body(false);
         let marker = "travsr ask \"travsr:";
         assert!(
             body.contains(marker),
@@ -3227,7 +3250,7 @@ mod tests {
     /// puts a rejected argument on every question it asks.
     #[test]
     fn guide_does_not_promise_a_repo_argument() {
-        let body = guide_body();
+        let body = guide_body(false);
         for bad in ["(repo", ", repo)", ", repo,"] {
             assert!(
                 !body.contains(bad),
@@ -3237,6 +3260,26 @@ mod tests {
         // repos_list is a global-registry tool; in a repo-scoped session it
         // answers a question the agent never needs to ask.
         assert!(!body.contains("repos_list"));
+    }
+
+    /// A workspace root's config runs `travsr mcp --workspace` (RFC-031 D6),
+    /// whose global schemas take `repo` and require it on four tools, so the
+    /// single-repo rule above would be false there.
+    #[test]
+    fn workspace_guidance_describes_the_workspace_server() {
+        let repo = tempfile::tempdir().unwrap();
+        let mut cmd = McpCommand::resolve();
+        cmd.args = vec!["mcp".into(), "--workspace".into(), "/ws".into()];
+        let planned = Tool::ClaudeCode.plan(repo.path(), &cmd, None);
+        let rules = planned
+            .iter()
+            .find_map(|p| match &p.content {
+                Content::ManagedMd { body } => Some(body.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(rules.contains("requires `repo`"), "{rules}");
+        assert!(!rules.contains("no tool takes a `repo`"), "{rules}");
     }
 
     /// The command written into every tool config must stay single-repo. Adding
@@ -3252,8 +3295,8 @@ mod tests {
 
     #[test]
     fn cursor_mdc_has_always_apply_frontmatter() {
-        assert!(cursor_mdc().starts_with("---\n"));
-        assert!(cursor_mdc().contains("alwaysApply: true"));
+        assert!(cursor_mdc(false).starts_with("---\n"));
+        assert!(cursor_mdc(false).contains("alwaysApply: true"));
     }
 
     // ── The PreToolUse guard (#916) ──────────────────────────────────────

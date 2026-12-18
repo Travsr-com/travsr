@@ -121,12 +121,13 @@ fn resolve_repo_root(start: &Path, mode: WorktreeMode) -> anyhow::Result<PathBuf
             // in case `start` sits under a repo that was initialized elsewhere.
             // A workspace root (RFC-031 D4) holds no index of its own: name its
             // members, unless a registered root sits below it.
+            // Both are ancestors of `start`, so they compare as spelled:
+            // canonicalizing one side alone breaks the match on Windows (`\\?\`).
             let registered = registered_ancestor(start);
             if let Some(ws) = travsr_store::workspace::find_workspace_root(start) {
-                let ws_c = ws.canonicalize().unwrap_or_else(|_| ws.clone());
                 if !registered
                     .as_ref()
-                    .is_some_and(|r| r != &ws_c && r.starts_with(&ws_c))
+                    .is_some_and(|r| r != &ws && r.starts_with(&ws))
                 {
                     anyhow::bail!(workspace_member_hint(&ws));
                 }

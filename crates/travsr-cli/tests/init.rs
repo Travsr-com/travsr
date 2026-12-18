@@ -91,6 +91,32 @@ fn init_outside_git_repo_uses_plain_mode() {
     assert!(store.node_count().unwrap() > 0);
 }
 
+/// `--dry-run` only lists a workspace's repos. In a folder with none it must
+/// refuse, not fall through to a real plain-mode init.
+#[test]
+fn init_dry_run_outside_a_workspace_changes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("app.ts"), "export function run() {}").unwrap();
+
+    let output = Command::cargo_bin("travsr")
+        .unwrap()
+        .env("TRAVSR_DISABLE_REGISTRY", "1") // UX-017: don't pollute the real registry
+        .current_dir(tmp.path())
+        .env("CI", "1")
+        .env("TRAVSR_SKIP_DOWNLOAD", "1")
+        .args(["init", "--dry-run"])
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "dry run must not init: {stderr}");
+    assert!(stderr.contains("nothing was changed"), "{stderr}");
+    assert!(
+        !tmp.path().join(".travsr").exists(),
+        "no index may be written"
+    );
+}
+
 #[test]
 fn init_is_idempotent() {
     let tmp = tempfile::tempdir().unwrap();
