@@ -1416,6 +1416,13 @@ async fn run(cli: Cli) -> Result<()> {
             {
                 anyhow::bail!(mcp_tty_message());
             }
+            // RFC-031: an editor opened at a workspace root runs plain `mcp --stdio`.
+            let workspace = workspace.or_else(|| {
+                let cwd = std::env::current_dir().ok()?;
+                (!global && db.is_none() && repo::find_git_root(&cwd).is_err())
+                    .then(|| travsr_store::workspace::find_workspace_root(&cwd))
+                    .flatten()
+            });
             if let Some(root) = workspace {
                 travsr_mcp::serve_stdio_workspace(root)?;
             } else if global {

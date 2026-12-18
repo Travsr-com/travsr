@@ -248,8 +248,13 @@ fn retire_plain_index(root: &Path, exe: &Path) -> anyhow::Result<()> {
             root.display()
         );
     }
-    // Registered under the path init indexed, which is `root` as given.
-    let _ = travsr_store::registry::unregister(&root.to_string_lossy());
+    // Matched by graph.db, as `register` does, since the key may spell `root` differently.
+    let db = std::fs::canonicalize(root.join(".travsr/graph.db")).ok();
+    for (key, path) in travsr_store::registry::all_repos().unwrap_or_default() {
+        if db.is_some() && std::fs::canonicalize(&path).ok() == db {
+            let _ = travsr_store::registry::unregister(&key);
+        }
+    }
     for name in ["graph.db", "graph.db-wal", "graph.db-shm"] {
         let path = root.join(".travsr").join(name);
         if path.exists() {
@@ -275,11 +280,12 @@ fn confirm() -> anyhow::Result<bool> {
 pub fn status(root: &Path, verbose: bool) -> anyhow::Result<()> {
     let members = travsr_store::workspace::read_members(root)?;
     let exe = std::env::current_exe().context("finding current exe path")?;
-    println!("workspace: {} ({} repos)", root.display(), members.len());
+    let noun = if members.len() == 1 { "repo" } else { "repos" };
+    println!("workspace: {} ({} {noun})", root.display(), members.len());
     for m in &members {
         println!("\n{}:", rel(root, m));
         if !m.is_dir() {
-            println!("missing; run `travsr init` here to drop it");
+            println!("missing; run `travsr init` in the workspace folder to drop it");
             continue;
         }
         let mut cmd = std::process::Command::new(&exe);
