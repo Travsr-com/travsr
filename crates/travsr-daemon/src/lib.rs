@@ -13603,6 +13603,49 @@ mod tests {
         assert!(s.get_file_hash("back/c.ts").unwrap().is_some());
     }
 
+    /// A burst is indexed as one batch, and its files' calls are traced as a
+    /// save traces them, not left until the next commit.
+    #[test]
+    fn a_watch_burst_traces_the_calls_it_indexes() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        git_init(tmp.path());
+        std::fs::write(tmp.path().join("tsconfig.json"), "{}").unwrap();
+        std::fs::write(tmp.path().join("a.ts"), "export function alpha() {}\n").unwrap();
+        std::env::set_var("TRAVSR_DISABLE_REGISTRY", "1");
+        init_repo(tmp.path()).unwrap();
+
+        let store = std::sync::Mutex::new(
+            travsr_store::SqliteStore::open(&tmp.path().join(".travsr/graph.db")).unwrap(),
+        );
+        let (index_tx, _index_rx) =
+            std::sync::mpsc::sync_channel::<watcher::WatchEvent>(INDEX_QUEUE_CAP);
+        let sessions = std::sync::Mutex::new(EditorPlane::default());
+        let sched = phase_b_sched::PhaseBScheduler::new(std::time::Duration::from_secs(30));
+        let resolved = |store: &std::sync::Mutex<SqliteStore>| {
+            let s = store.lock().unwrap_or_else(|e| e.into_inner());
+            s.resolved_ref_count().unwrap()
+        };
+        let before = resolved(&store);
+        let evs = (0..WATCH_BURST)
+            .map(|i| {
+                let p = tmp.path().join(format!("c{i}.ts"));
+                let body = format!(
+                    "import {{ alpha }} from \"./a\";\nexport function c{i}() {{ alpha(); }}\n"
+                );
+                std::fs::write(&p, body).unwrap();
+                watcher::WatchEvent::Upsert(p)
+            })
+            .collect();
+        handle_watch_burst(evs, tmp.path(), &store, &index_tx, &sessions, &sched);
+
+        let after = resolved(&store);
+        assert!(
+            after >= before + WATCH_BURST as u64,
+            "each file's alpha() must be traced: {before} -> {after}"
+        );
+    }
+
     #[test]
     fn saving_a_definition_names_its_pending_dependents_as_targets() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -17328,11 +17371,10 @@ const WATCH_BURST_MAX: usize = 128;
 
 /// Fold a burst of watch events (a copy, an unzip, a generator) into the index
 /// as one batch, the way the hook folds in a commit, instead of one save at a
-/// time through the live lane (about 15x slower measured, #1002).
+/// time (about 15x slower measured, #1002). The changed files' calls are then
+/// traced as a save traces them; a plain folder also stamps and arms Phase B.
 ///
 /// Each path is taken at its state on disk now, so event order does not matter.
-/// The live lane is skipped: a git repo traces the burst's calls at its next
-/// commit, and a plain folder, which has none, stamps and arms Phase B here.
 fn handle_watch_burst(
     evs: Vec<watcher::WatchEvent>,
     repo_root: &std::path::Path,
@@ -17354,19 +17396,38 @@ fn handle_watch_burst(
         handle_watch_event(ev, repo_root, store, index_tx, lsp_sessions);
     }
     let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
-    let callers = match reindex_files_reporting(&present, repo_root, &mut s) {
-        Ok((callers, _, _)) => callers,
-        Err(e) => {
-            tracing::warn!(files = present.len(), err = %e, "watcher burst reindex failed");
-            return;
-        }
-    };
+    let changed: Vec<&PathBuf> = present
+        .iter()
+        .filter(|p| !file_matches_index(&s, repo_root, p))
+        .collect();
+    let (callers, changed_occ, changed_defs) =
+        match reindex_files_reporting(&present, repo_root, &mut s) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(files = present.len(), err = %e, "watcher burst reindex failed");
+                return;
+            }
+        };
+    let corpus = s.get_meta("corpus").ok().flatten().unwrap_or_default();
     let plain = s.get_meta("vcs").ok().flatten().as_deref() == Some("none");
     // Same guard as `reconcile_on_tick`'s stamp.
     if plain && s.get_signature_format_version().ok() == Some(SIGNATURE_FORMAT_VERSION) {
         let _ = s.set_meta("last_commit", &plain_tree_stamp());
     }
     drop(s);
+    // One file per lock, so `status` and `stop` get in during a long burst.
+    for p in changed {
+        let rel = p
+            .strip_prefix(repo_root)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
+        let scope = changed_defs.iter().find(|(f, _)| *f == rel).map(|(_, d)| d);
+        live_resolve_file(&mut s, &corpus, repo_root, p, scope);
+        let occ = changed_occ.iter().find(|(f, _)| *f == rel);
+        let _ = s.record_pending_changed_occurrences(occ.map_or(&[], |(_, o)| o.as_slice()));
+    }
     if plain {
         phase_b_scheduler.mark_dirty();
     }

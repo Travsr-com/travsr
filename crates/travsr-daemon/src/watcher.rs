@@ -43,7 +43,8 @@ pub struct WatcherHandle {
     /// existing filter tests passed while the daemon grew 13 MB/s.
     raw_events: Arc<AtomicU64>,
     /// Events lost: raw events shed by the full bounded queue (#801), and new
-    /// paths dropped by the full debounce table.
+    /// paths dropped by the full debounce table. An ignore file change counts
+    /// too, so a plain folder re-scans and drops what is now ignored.
     raw_dropped: Arc<AtomicU64>,
     _event_thread: std::thread::JoinHandle<()>,
     _flush_thread: std::thread::JoinHandle<()>,
@@ -380,6 +381,7 @@ pub fn spawn(
                         // filtered so the new rules apply to this batch too.
                         if event.paths.iter().any(|p| is_ignore_file(p)) {
                             gitignore = build_ignore_matcher(&repo_root);
+                            table_dropped.fetch_add(1, Ordering::Relaxed);
                         }
                         for path in &event.paths {
                             // #801 review: the startup unwatch is a one-shot
@@ -1228,6 +1230,21 @@ mod tests {
     ///
     /// Linux only. It needs inotify's per-file event volume to overflow a small
     /// cap faster than a 200 ms consumer timeout drains it.
+    #[test]
+    fn an_ignore_file_change_asks_for_a_rescan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (tx, _rx) = mpsc::channel::<WatchEvent>(64);
+        let handle = spawn(&root, tx, Instant::now()).expect("watcher spawns");
+        std::thread::sleep(Duration::from_millis(500));
+        std::fs::write(root.join(".gitignore"), "gen/\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while handle.raw_dropped() == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(handle.raw_dropped() > 0);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_full_raw_queue_sheds_instead_of_blocking() {
