@@ -13591,6 +13591,16 @@ mod tests {
         assert!(!hashes.contains_key("mv1/a.ts"), "{hashes:?}");
         assert!(!hashes.contains_key("mv1/in/b.ts"), "{hashes:?}");
         assert!(hashes.contains_key("mv10.ts"), "{hashes:?}");
+
+        // Removed and recreated before its Remove is handled: keep its files.
+        std::fs::create_dir_all(tmp.path().join("back")).unwrap();
+        std::fs::write(tmp.path().join("back/c.ts"), "export function c() {}\n").unwrap();
+        let ev = watcher::WatchEvent::Upsert(tmp.path().join("back/c.ts"));
+        handle_watch_event(ev, tmp.path(), &store, &index_tx, &sessions);
+        let ev = watcher::WatchEvent::Remove(tmp.path().join("back"));
+        handle_watch_event(ev, tmp.path(), &store, &index_tx, &sessions);
+        let s = store.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(s.get_file_hash("back/c.ts").unwrap().is_some());
     }
 
     #[test]
@@ -17295,7 +17305,7 @@ fn handle_watch_event(
             // A directory removed or renamed away arrives as one event for
             // itself, none for its files: remove the indexed files under it.
             let mut gone = vec![vname_path.clone()];
-            if s.get_file_hash(&vname_path).ok().flatten().is_none() {
+            if !path.exists() && s.get_file_hash(&vname_path).ok().flatten().is_none() {
                 gone.extend(s.file_paths_under(&vname_path).unwrap_or_default());
             }
             for p in gone {

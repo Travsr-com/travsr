@@ -55,8 +55,7 @@ impl WatcherHandle {
         self.raw_events.load(Ordering::Relaxed)
     }
 
-    /// Events lost: shed by the full raw queue, or dropped by the full
-    /// debounce table. A plain-mode folder re-scans when it moves (RFC-031).
+    /// Events lost: shed by the full raw queue, or dropped by the full debounce table.
     ///
     /// #802 review, deferred: read only by tests today, so a shed episode leaves
     /// nothing behind but a throttled `tracing::warn!` that is easy to miss when
@@ -232,8 +231,6 @@ pub fn spawn(
     // Owns the `RecommendedWatcher` so it lives on a stable OS thread.
     let raw_events_cb = Arc::clone(&raw_events);
     let raw_dropped_cb = Arc::clone(&raw_dropped);
-    // The debounce table's drops count too: a plain-mode folder re-scans on
-    // any loss (RFC-031), and nothing else recovers these there.
     let table_dropped = Arc::clone(&raw_dropped);
     let stop_event = Arc::clone(&stop);
     let event_thread = std::thread::Builder::new()
