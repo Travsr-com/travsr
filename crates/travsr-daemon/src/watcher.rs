@@ -402,10 +402,14 @@ pub fn spawn(
                             // brought #801 back until the daemon restarted.
                             // Measured: 40 writes into a moved-in `target/`
                             // produced 160 raw events with the narrow gate.
+                            // FSEvents reports both halves of a rename as
+                            // `Name(Any)`; `is_dir` below tells them apart.
                             let appeared = matches!(
                                 event.kind,
                                 EventKind::Create(_)
-                                    | EventKind::Modify(ModifyKind::Name(RenameMode::To))
+                                    | EventKind::Modify(ModifyKind::Name(
+                                        RenameMode::To | RenameMode::Any
+                                    ))
                             );
                             if appeared {
                                 // `CreateKind::Folder` answers "is this a
@@ -449,6 +453,20 @@ pub fn spawn(
                                         &repo_root,
                                         &gitignore,
                                     );
+                                    // The same single event is all a moved-in or
+                                    // renamed directory gives for its files, so
+                                    // queue them, or they stay unindexed.
+                                    let deadline =
+                                        Instant::now() + Duration::from_millis(DEBOUNCE_MS);
+                                    let mut guard =
+                                        pending.lock().unwrap_or_else(|e| e.into_inner());
+                                    for file in files_under(path, &repo_root, &gitignore) {
+                                        if guard.len() < MAX_PENDING || guard.contains_key(&file) {
+                                            guard.insert(file, (PendingKind::Upsert, deadline));
+                                        } else {
+                                            dropped_total += 1;
+                                        }
+                                    }
                                 }
                             }
 
@@ -463,7 +481,12 @@ pub fn spawn(
                             }
 
                             // Drop events predating daemon start (FSEvents replay guard).
-                            if let Ok(meta) = std::fs::metadata(path) {
+                            // Not a rename: `mv` keeps the mtime, so a renamed old
+                            // file would never be indexed under its new name. A
+                            // replayed rename of an indexed file reindexes to a no-op.
+                            let renamed =
+                                matches!(event.kind, EventKind::Modify(ModifyKind::Name(_)));
+                            if let (false, Ok(meta)) = (renamed, std::fs::metadata(path)) {
                                 if let Ok(modified) = meta.modified() {
                                     if modified
                                         .elapsed()
@@ -486,6 +509,9 @@ pub fn spawn(
                                 | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
                                     PendingKind::Remove
                                 }
+                                // Gone by now: FSEvents names a rename's old path
+                                // `Name(Any)`, and dropping it left a ghost.
+                                _ if !path.exists() => PendingKind::Remove,
                                 _ => {
                                     if should_skip_upsert(path) {
                                         continue;
@@ -736,6 +762,36 @@ fn skipped_subtree_roots_under(
     roots
 }
 
+/// The files under `scan_root` the watcher would index, for a directory that
+/// appeared in one event (moved in or renamed). Same skip rules as single
+/// events; symlinks are not followed, as in init.
+fn files_under(scan_root: &Path, repo_root: &Path, gitignore: &Gitignore) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut stack = vec![scan_root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(t) if t.is_dir() && !should_skip_dir(&path, repo_root, gitignore) => {
+                    stack.push(path)
+                }
+                Ok(t)
+                    if t.is_file()
+                        && !should_skip_all(&path, repo_root, gitignore)
+                        && !should_skip_upsert(&path) =>
+                {
+                    files.push(path)
+                }
+                _ => {}
+            }
+        }
+    }
+    files
+}
+
 /// Additional filter applied only to Upsert events.
 /// Skips non-regular files and files with no indexable language extension.
 /// NOT applied to Remove events: the file no longer exists on disk when the
@@ -824,6 +880,34 @@ mod tests {
     /// The case that motivated splitting it out: the first version of the fix
     /// walked `SKIP_DIRS` alone and missed the other half of `should_skip_all`,
     /// so an ignored `build/` with tens of thousands of files stayed watched.
+    /// A directory moved or renamed in gives one event; `files_under` must
+    /// list what single events would have indexed, and nothing they skip.
+    #[test]
+    fn files_under_keeps_the_single_event_skip_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join(".gitignore"), "gen/\n").unwrap();
+        for d in ["moved/in", "moved/node_modules/x", "moved/gen"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        for f in [
+            "moved/a.ts",
+            "moved/in/b.ts",
+            "moved/node_modules/x/c.ts",
+            "moved/gen/d.ts",
+            "moved/image.png",
+        ] {
+            std::fs::write(root.join(f), "export const x = 1;").unwrap();
+        }
+        let gi = build_ignore_matcher(root);
+        let mut got = files_under(&root.join("moved"), root, &gi);
+        got.sort();
+        assert_eq!(
+            got,
+            vec![root.join("moved/a.ts"), root.join("moved/in/b.ts")]
+        );
+    }
+
     #[test]
     fn skipped_subtree_roots_follow_the_filter_not_a_second_list() {
         let tmp = tempfile::tempdir().unwrap();

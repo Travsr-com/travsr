@@ -13559,6 +13559,40 @@ mod tests {
         );
     }
 
+    /// A directory removed or renamed away arrives as one Remove for the
+    /// directory itself: every indexed file under it must go, and nothing else.
+    #[test]
+    fn removing_a_directory_removes_the_files_indexed_under_it() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        git_init(tmp.path());
+        std::fs::create_dir_all(tmp.path().join("mv1/in")).unwrap();
+        std::fs::write(tmp.path().join("mv1/a.ts"), "export function a() {}\n").unwrap();
+        std::fs::write(tmp.path().join("mv1/in/b.ts"), "export function b() {}\n").unwrap();
+        std::fs::write(tmp.path().join("mv10.ts"), "export function c() {}\n").unwrap();
+        std::env::set_var("TRAVSR_DISABLE_REGISTRY", "1");
+        init_repo(tmp.path()).unwrap();
+
+        let store = std::sync::Mutex::new(
+            travsr_store::SqliteStore::open(&tmp.path().join(".travsr/graph.db")).unwrap(),
+        );
+        let (index_tx, _index_rx) =
+            std::sync::mpsc::sync_channel::<watcher::WatchEvent>(INDEX_QUEUE_CAP);
+        let sessions = std::sync::Mutex::new(EditorPlane::default());
+        std::fs::remove_dir_all(tmp.path().join("mv1")).unwrap();
+        let ev = watcher::WatchEvent::Remove(tmp.path().join("mv1"));
+        handle_watch_event(ev, tmp.path(), &store, &index_tx, &sessions);
+
+        let hashes = store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_all_file_hashes()
+            .unwrap();
+        assert!(!hashes.contains_key("mv1/a.ts"), "{hashes:?}");
+        assert!(!hashes.contains_key("mv1/in/b.ts"), "{hashes:?}");
+        assert!(hashes.contains_key("mv10.ts"), "{hashes:?}");
+    }
+
     #[test]
     fn saving_a_definition_names_its_pending_dependents_as_targets() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -17258,10 +17292,18 @@ fn handle_watch_event(
             let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
             // Read corpus from meta so delete_file uses the correct VName scope.
             let corpus = s.get_meta("corpus").ok().flatten().unwrap_or_default();
-            match s.delete_file(&corpus, &vname_path) {
-                Ok(callers) => enqueue_dirty_callers(callers, repo_root, index_tx),
-                Err(e) => {
-                    tracing::warn!(path=%path.display(), err=%e, "watcher delete_file failed")
+            // A directory removed or renamed away arrives as one event for
+            // itself, none for its files: remove the indexed files under it.
+            let mut gone = vec![vname_path.clone()];
+            if s.get_file_hash(&vname_path).ok().flatten().is_none() {
+                gone.extend(s.file_paths_under(&vname_path).unwrap_or_default());
+            }
+            for p in gone {
+                match s.delete_file(&corpus, &p) {
+                    Ok(callers) => enqueue_dirty_callers(callers, repo_root, index_tx),
+                    Err(e) => {
+                        tracing::warn!(path=%p, err=%e, "watcher delete_file failed")
+                    }
                 }
             }
         }

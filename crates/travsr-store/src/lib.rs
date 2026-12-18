@@ -2367,6 +2367,27 @@ impl SqliteStore {
             .map_err(|e| StoreError::Database(e.to_string()))
     }
 
+    /// The indexed file paths under directory `dir` (repo-relative, `/`
+    /// separated). A range over the `path` key, so it reads only those rows.
+    pub fn file_paths_under(&self, dir: &str) -> Result<Vec<String>, StoreError> {
+        (|| -> AnyResult<Vec<String>> {
+            let dir = dir.trim_end_matches('/');
+            // `0` sorts right after `/`, so the range is exactly `dir/...`.
+            let mut stmt = self
+                .conn
+                .prepare("SELECT path FROM files WHERE path > ?1 AND path < ?2")
+                .context("preparing file_paths_under")?;
+            let rows = stmt
+                .query_map(params![format!("{dir}/"), format!("{dir}0")], |row| {
+                    row.get::<_, String>(0)
+                })
+                .context("executing file_paths_under")?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .context("collecting file_paths_under")
+        })()
+        .map_err(|e| StoreError::Database(e.to_string()))
+    }
+
     pub fn put_file_hash(&mut self, path: &str, hex: &str) -> Result<(), StoreError> {
         self.conn
             .execute(
@@ -15599,6 +15620,24 @@ mod tests {
         let got = store.get_file_hash("src/foo.ts").unwrap();
         assert_eq!(got, Some("abc123".to_string()));
         assert!(store.get_file_hash("nonexistent.ts").unwrap().is_none());
+    }
+
+    #[test]
+    fn file_paths_under_lists_only_that_directory() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        for p in [
+            "mv1/a.ts",
+            "mv1/in/b.ts",
+            "mv10/c.ts",
+            "mv1.ts",
+            "mv1-x/d.ts",
+        ] {
+            store.put_file_hash(p, "h").unwrap();
+        }
+        let mut got = store.file_paths_under("mv1").unwrap();
+        got.sort();
+        assert_eq!(got, vec!["mv1/a.ts", "mv1/in/b.ts"]);
+        assert!(store.file_paths_under("").unwrap().is_empty());
     }
 
     #[test]
