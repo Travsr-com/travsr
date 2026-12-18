@@ -42,7 +42,8 @@ pub struct WatcherHandle {
     /// queued and stat'd first. That indistinguishability is precisely why the
     /// existing filter tests passed while the daemon grew 13 MB/s.
     raw_events: Arc<AtomicU64>,
-    /// Raw events dropped because the bounded queue was full (#801).
+    /// Events lost: raw events shed by the full bounded queue (#801), and new
+    /// paths dropped by the full debounce table.
     raw_dropped: Arc<AtomicU64>,
     _event_thread: std::thread::JoinHandle<()>,
     _flush_thread: std::thread::JoinHandle<()>,
@@ -54,7 +55,8 @@ impl WatcherHandle {
         self.raw_events.load(Ordering::Relaxed)
     }
 
-    /// Raw OS events shed because the bounded queue was full.
+    /// Events lost: shed by the full raw queue, or dropped by the full
+    /// debounce table. A plain-mode folder re-scans when it moves (RFC-031).
     ///
     /// #802 review, deferred: read only by tests today, so a shed episode leaves
     /// nothing behind but a throttled `tracing::warn!` that is easy to miss when
@@ -230,6 +232,9 @@ pub fn spawn(
     // Owns the `RecommendedWatcher` so it lives on a stable OS thread.
     let raw_events_cb = Arc::clone(&raw_events);
     let raw_dropped_cb = Arc::clone(&raw_dropped);
+    // The debounce table's drops count too: a plain-mode folder re-scans on
+    // any loss (RFC-031), and nothing else recovers these there.
+    let table_dropped = Arc::clone(&raw_dropped);
     let stop_event = Arc::clone(&stop);
     let event_thread = std::thread::Builder::new()
         .name("travsr-watcher-event".into())
@@ -456,15 +461,17 @@ pub fn spawn(
                                     // The same single event is all a moved-in or
                                     // renamed directory gives for its files, so
                                     // queue them, or they stay unindexed.
+                                    let files = files_under(path, &repo_root, &gitignore);
                                     let deadline =
                                         Instant::now() + Duration::from_millis(DEBOUNCE_MS);
                                     let mut guard =
                                         pending.lock().unwrap_or_else(|e| e.into_inner());
-                                    for file in files_under(path, &repo_root, &gitignore) {
+                                    for file in files {
                                         if guard.len() < MAX_PENDING || guard.contains_key(&file) {
                                             guard.insert(file, (PendingKind::Upsert, deadline));
                                         } else {
                                             dropped_total += 1;
+                                            table_dropped.fetch_add(1, Ordering::Relaxed);
                                         }
                                     }
                                 }
@@ -540,6 +547,7 @@ pub fn spawn(
                                         guard.insert(path.clone(), (kind, deadline));
                                     } else {
                                         dropped_total += 1;
+                                        table_dropped.fetch_add(1, Ordering::Relaxed);
                                         if dropped_total == 1 || dropped_total % 10_000 == 0 {
                                             tracing::warn!(
                                                 dropped = dropped_total,
