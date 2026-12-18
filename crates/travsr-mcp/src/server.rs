@@ -140,11 +140,12 @@ fn place_note_in_envelope(text: String, note: &str) -> String {
 /// own `git rev-parse --short HEAD`. `None` when the index has no commit yet.
 fn index_source_note(db_path: &std::path::Path) -> Option<String> {
     let root = db_path.parent()?.parent()?;
-    let commit = SqliteStore::open_read_only(db_path)
-        .ok()?
-        .get_meta("last_commit")
-        .ok()
-        .flatten()?;
+    let store = SqliteStore::open_read_only(db_path).ok()?;
+    // RFC-031 plain mode: no git, so no commit or other checkout to compare.
+    if store.get_meta("vcs").ok().flatten().as_deref() == Some("none") {
+        return None;
+    }
+    let commit = store.get_meta("last_commit").ok().flatten()?;
     let root = registry::strip_verbatim_prefix(&root.to_string_lossy()).into_owned();
     Some(format!(
         "[note: answered from {} at commit {}; a linked worktree or other checkout may differ, compare with your `git rev-parse --short HEAD`.]",
@@ -1980,6 +1981,11 @@ mod tests {
         // temp dir under the home directory (Windows CI) reads as `~\...`.
         let root = crate::sanitize::sanitize_log_value(&tmp.path().to_string_lossy(), 512);
         assert!(note.contains(&format!("answered from {root} at commit abc1234")));
+        // RFC-031: a folder without git has no commit or other checkout.
+        let mut store = SqliteStore::open(&db).unwrap();
+        store.set_meta("vcs", "none").unwrap();
+        drop(store);
+        assert_eq!(index_source_note(&db), None);
     }
 
     const ALL_TOOLS: &[&str] = &[
