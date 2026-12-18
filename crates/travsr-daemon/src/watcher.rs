@@ -42,7 +42,9 @@ pub struct WatcherHandle {
     /// queued and stat'd first. That indistinguishability is precisely why the
     /// existing filter tests passed while the daemon grew 13 MB/s.
     raw_events: Arc<AtomicU64>,
-    /// Raw events dropped because the bounded queue was full (#801).
+    /// Events lost: raw events shed by the full bounded queue (#801), and new
+    /// paths dropped by the full debounce table. An ignore file change counts
+    /// too, so a plain folder re-scans and drops what is now ignored.
     raw_dropped: Arc<AtomicU64>,
     _event_thread: std::thread::JoinHandle<()>,
     _flush_thread: std::thread::JoinHandle<()>,
@@ -54,7 +56,7 @@ impl WatcherHandle {
         self.raw_events.load(Ordering::Relaxed)
     }
 
-    /// Raw OS events shed because the bounded queue was full.
+    /// Events lost: shed by the full raw queue, or dropped by the full debounce table.
     ///
     /// #802 review, deferred: read only by tests today, so a shed episode leaves
     /// nothing behind but a throttled `tracing::warn!` that is easy to miss when
@@ -128,7 +130,7 @@ fn raw_event_cap() -> usize {
 /// same file universe the graph is built from (#448). The dependency rules run
 /// `travsr-daemon → travsr-mcp`, so the constant cannot be shared; keep the two
 /// lists identical.
-pub(crate) const SKIP_DIRS: &[&str] = &[
+pub const SKIP_DIRS: &[&str] = &[
     ".claude",
     ".git",
     ".travsr",
@@ -230,6 +232,7 @@ pub fn spawn(
     // Owns the `RecommendedWatcher` so it lives on a stable OS thread.
     let raw_events_cb = Arc::clone(&raw_events);
     let raw_dropped_cb = Arc::clone(&raw_dropped);
+    let table_dropped = Arc::clone(&raw_dropped);
     let stop_event = Arc::clone(&stop);
     let event_thread = std::thread::Builder::new()
         .name("travsr-watcher-event".into())
@@ -290,8 +293,8 @@ pub fn spawn(
                             let n = raw_dropped_cb.fetch_add(1, Ordering::Relaxed) + 1;
                             if n == 1 || n % 10_000 == 0 {
                                 // #802 review: the old text promised "the periodic
-                                // reconcile still catches missed paths". There is
-                                // no periodic filesystem reconcile.
+                                // reconcile still catches missed paths". In a git
+                                // repo there is no periodic filesystem reconcile.
                                 // `reconcile_tracked_tree` runs only from
                                 // `reconcile_head_drift`, which returns early
                                 // unless `last_commit != HEAD`, and the only
@@ -299,13 +302,16 @@ pub fn spawn(
                                 // uncommitted file is recovered by nothing until a
                                 // commit, a checkout, or `travsr init`, while
                                 // `travsr status` still reports the index healthy
-                                // because `last_commit` matches HEAD.
+                                // because `last_commit` matches HEAD. A folder
+                                // without git (RFC-031) is re-scanned on the next
+                                // GC tick after a shed (`reconcile_on_tick`).
                                 tracing::warn!(
                                     dropped = n,
                                     cap = raw_event_cap(),
                                     "watcher event queue full; shedding events. \
-                                     Nothing recovers these until the next commit, \
-                                     checkout, or `travsr init`."
+                                     In a git repo nothing recovers these until the \
+                                     next commit, checkout, or `travsr init`; a folder \
+                                     without git is re-scanned within 5 minutes."
                                 );
                             }
                         }
@@ -375,6 +381,7 @@ pub fn spawn(
                         // filtered so the new rules apply to this batch too.
                         if event.paths.iter().any(|p| is_ignore_file(p)) {
                             gitignore = build_ignore_matcher(&repo_root);
+                            table_dropped.fetch_add(1, Ordering::Relaxed);
                         }
                         for path in &event.paths {
                             // #801 review: the startup unwatch is a one-shot
@@ -399,10 +406,14 @@ pub fn spawn(
                             // brought #801 back until the daemon restarted.
                             // Measured: 40 writes into a moved-in `target/`
                             // produced 160 raw events with the narrow gate.
+                            // FSEvents reports both halves of a rename as
+                            // `Name(Any)`; `is_dir` below tells them apart.
                             let appeared = matches!(
                                 event.kind,
                                 EventKind::Create(_)
-                                    | EventKind::Modify(ModifyKind::Name(RenameMode::To))
+                                    | EventKind::Modify(ModifyKind::Name(
+                                        RenameMode::To | RenameMode::Any
+                                    ))
                             );
                             if appeared {
                                 // `CreateKind::Folder` answers "is this a
@@ -446,6 +457,22 @@ pub fn spawn(
                                         &repo_root,
                                         &gitignore,
                                     );
+                                    // The same single event is all a moved-in or
+                                    // renamed directory gives for its files, so
+                                    // queue them, or they stay unindexed.
+                                    let files = files_under(path, &repo_root, &gitignore);
+                                    let deadline =
+                                        Instant::now() + Duration::from_millis(DEBOUNCE_MS);
+                                    let mut guard =
+                                        pending.lock().unwrap_or_else(|e| e.into_inner());
+                                    for file in files {
+                                        if guard.len() < MAX_PENDING || guard.contains_key(&file) {
+                                            guard.insert(file, (PendingKind::Upsert, deadline));
+                                        } else {
+                                            dropped_total += 1;
+                                            table_dropped.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                    }
                                 }
                             }
 
@@ -460,7 +487,12 @@ pub fn spawn(
                             }
 
                             // Drop events predating daemon start (FSEvents replay guard).
-                            if let Ok(meta) = std::fs::metadata(path) {
+                            // Not a rename: `mv` keeps the mtime, so a renamed old
+                            // file would never be indexed under its new name. A
+                            // replayed rename of an indexed file reindexes to a no-op.
+                            let renamed =
+                                matches!(event.kind, EventKind::Modify(ModifyKind::Name(_)));
+                            if let (false, Ok(meta)) = (renamed, std::fs::metadata(path)) {
                                 if let Ok(modified) = meta.modified() {
                                     if modified
                                         .elapsed()
@@ -483,6 +515,9 @@ pub fn spawn(
                                 | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => {
                                     PendingKind::Remove
                                 }
+                                // Gone by now: FSEvents names a rename's old path
+                                // `Name(Any)`, and dropping it left a ghost.
+                                _ if !path.exists() => PendingKind::Remove,
                                 _ => {
                                     if should_skip_upsert(path) {
                                         continue;
@@ -511,6 +546,7 @@ pub fn spawn(
                                         guard.insert(path.clone(), (kind, deadline));
                                     } else {
                                         dropped_total += 1;
+                                        table_dropped.fetch_add(1, Ordering::Relaxed);
                                         if dropped_total == 1 || dropped_total % 10_000 == 0 {
                                             tracing::warn!(
                                                 dropped = dropped_total,
@@ -733,6 +769,36 @@ fn skipped_subtree_roots_under(
     roots
 }
 
+/// The files under `scan_root` the watcher would index, for a directory that
+/// appeared in one event (moved in or renamed). Same skip rules as single
+/// events; symlinks are not followed, as in init.
+fn files_under(scan_root: &Path, repo_root: &Path, gitignore: &Gitignore) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut stack = vec![scan_root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(t) if t.is_dir() && !should_skip_dir(&path, repo_root, gitignore) => {
+                    stack.push(path)
+                }
+                Ok(t)
+                    if t.is_file()
+                        && !should_skip_all(&path, repo_root, gitignore)
+                        && !should_skip_upsert(&path) =>
+                {
+                    files.push(path)
+                }
+                _ => {}
+            }
+        }
+    }
+    files
+}
+
 /// Additional filter applied only to Upsert events.
 /// Skips non-regular files and files with no indexable language extension.
 /// NOT applied to Remove events: the file no longer exists on disk when the
@@ -821,6 +887,34 @@ mod tests {
     /// The case that motivated splitting it out: the first version of the fix
     /// walked `SKIP_DIRS` alone and missed the other half of `should_skip_all`,
     /// so an ignored `build/` with tens of thousands of files stayed watched.
+    /// A directory moved or renamed in gives one event; `files_under` must
+    /// list what single events would have indexed, and nothing they skip.
+    #[test]
+    fn files_under_keeps_the_single_event_skip_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join(".gitignore"), "gen/\n").unwrap();
+        for d in ["moved/in", "moved/node_modules/x", "moved/gen"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        for f in [
+            "moved/a.ts",
+            "moved/in/b.ts",
+            "moved/node_modules/x/c.ts",
+            "moved/gen/d.ts",
+            "moved/image.png",
+        ] {
+            std::fs::write(root.join(f), "export const x = 1;").unwrap();
+        }
+        let gi = build_ignore_matcher(root);
+        let mut got = files_under(&root.join("moved"), root, &gi);
+        got.sort();
+        assert_eq!(
+            got,
+            vec![root.join("moved/a.ts"), root.join("moved/in/b.ts")]
+        );
+    }
+
     #[test]
     fn skipped_subtree_roots_follow_the_filter_not_a_second_list() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1136,6 +1230,21 @@ mod tests {
     ///
     /// Linux only. It needs inotify's per-file event volume to overflow a small
     /// cap faster than a 200 ms consumer timeout drains it.
+    #[test]
+    fn an_ignore_file_change_asks_for_a_rescan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (tx, _rx) = mpsc::channel::<WatchEvent>(64);
+        let handle = spawn(&root, tx, Instant::now()).expect("watcher spawns");
+        std::thread::sleep(Duration::from_millis(500));
+        std::fs::write(root.join(".gitignore"), "gen/\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while handle.raw_dropped() == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(handle.raw_dropped() > 0);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_full_raw_queue_sheds_instead_of_blocking() {

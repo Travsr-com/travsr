@@ -234,6 +234,11 @@ pub struct AskPayload {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct StatusPayload {
+    /// RFC-031: `none` for a plain-mode folder (kept fresh by the watcher, not
+    /// git hooks), `git` otherwise. Absent from indexes made before it and from
+    /// old daemons, which are git repos.
+    #[serde(default)]
+    pub vcs: Option<String>,
     pub nodes: u64,
     /// L11: number of FTS rows — should equal `nodes`. A mismatch indicates a
     /// partial write or corrupt FTS index; user should re-run `travsr init`.
@@ -426,6 +431,7 @@ pub fn status_query(store: &SqliteStore) -> anyhow::Result<StatusPayload> {
         .map(|(_, n)| n)
         .sum();
     Ok(StatusPayload {
+        vcs: store.get_meta("vcs")?,
         nodes,
         fts_nodes: fts_count,
         edges: store.edge_count()?,

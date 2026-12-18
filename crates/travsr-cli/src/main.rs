@@ -33,6 +33,7 @@ mod sidecar_health;
 mod status;
 mod synonym;
 mod ui;
+mod workspace;
 
 use anyhow::{Context as _, Result};
 use clap::{CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
@@ -118,6 +119,14 @@ enum Command {
         /// `repo` to MCP tools later.
         #[arg(long, value_name = "DIR")]
         path: Option<PathBuf>,
+        /// In a folder of git repos (a workspace), initialize them without
+        /// asking first.
+        #[arg(long)]
+        yes: bool,
+        /// In a folder of git repos (a workspace), list the repos that would be
+        /// initialized and stop.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Detect AI coding tools and wire them to the Travsr MCP server + rules.
     Connect {
@@ -204,6 +213,10 @@ enum Command {
         /// Serve all globally registered repos from ~/.travsr/registry.json.
         #[arg(long)]
         global: bool,
+        /// Serve the repos of the workspace `travsr init` made in this folder,
+        /// like --global but limited to them.
+        #[arg(long, value_name = "DIR", conflicts_with_all = ["global", "db"])]
+        workspace: Option<std::path::PathBuf>,
         /// Path to a specific graph.db file. Overrides automatic discovery from cwd.
         #[arg(long)]
         db: Option<std::path::PathBuf>,
@@ -692,9 +705,10 @@ async fn async_main() {
     // daemon, in the global home next to registry.json, so `travsr daemon logs`
     // can read it with the same reader.
     let global_log_dir = match &cli.command {
-        Command::Mcp { global: true, .. } => {
-            dirs::home_dir().map(|h| travsr_daemon::logfile::log_dir(&h))
-        }
+        Command::Mcp { global: true, .. }
+        | Command::Mcp {
+            workspace: Some(_), ..
+        } => dirs::home_dir().map(|h| travsr_daemon::logfile::log_dir(&h)),
         _ => None,
     };
     // Held for the process lifetime: dropping the guard closes the log.
@@ -934,6 +948,8 @@ async fn run(cli: Cli) -> Result<()> {
             no_connect,
             guard,
             path,
+            yes,
+            dry_run,
         } => {
             if let Some(dir) = path {
                 std::env::set_current_dir(&dir)
@@ -947,6 +963,8 @@ async fn run(cli: Cli) -> Result<()> {
                 allow_unsandboxed_lsif,
                 no_connect,
                 guard,
+                yes,
+                dry_run,
             )?
         }
         // Before anything that prints: stdout is the hook's decision channel,
@@ -967,7 +985,10 @@ async fn run(cli: Cli) -> Result<()> {
             // redirects a linked worktree to the main worktree (issue #302),
             // which would drop this checkout's AI config into a different one.
             // `travsr init` already wires connect through the write resolver.
-            let repo_root = repo::find_git_root_for_write(&cwd)?;
+            // A workspace root (RFC-031 D4) is wired too: its one server
+            // covers every member.
+            let repo_root = repo::find_git_root_for_write(&cwd)
+                .or_else(|e| travsr_store::workspace::find_workspace_root(&cwd).ok_or(e))?;
             if json {
                 println!("{}", connect::found_tools_json(&repo_root));
                 return Ok(());
@@ -1373,6 +1394,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Mcp {
             stdio: _,
             global,
+            workspace,
             db,
         } => {
             // #777: `travsr mcp` speaks JSON-RPC over stdin, so on a terminal it
@@ -1394,7 +1416,16 @@ async fn run(cli: Cli) -> Result<()> {
             {
                 anyhow::bail!(mcp_tty_message());
             }
-            if global {
+            // RFC-031: an editor opened at a workspace root runs plain `mcp --stdio`.
+            let workspace = workspace.or_else(|| {
+                let cwd = std::env::current_dir().ok()?;
+                (!global && db.is_none() && repo::find_git_root(&cwd).is_err())
+                    .then(|| travsr_store::workspace::find_workspace_root(&cwd))
+                    .flatten()
+            });
+            if let Some(root) = workspace {
+                travsr_mcp::serve_stdio_workspace(root)?;
+            } else if global {
                 travsr_mcp::serve_stdio_global()?;
             } else {
                 let db_path = if let Some(p) = db {
@@ -1603,7 +1634,10 @@ async fn run(cli: Cli) -> Result<()> {
                             .unwrap_or_default(),
                     ));
             let dirty = if whole_tree {
-                let (dirty, files) = travsr_daemon::reconcile_tracked_tree(&repo_root, &mut store)?;
+                let tracked = travsr_daemon::tracked_files_from_git(&repo_root)
+                    .context("enumerating tracked files for a whole-tree reconcile")?;
+                let (dirty, files) =
+                    travsr_daemon::reconcile_tracked_tree(&repo_root, &mut store, tracked)?;
                 tracing::debug!(
                     event = event.as_deref().unwrap_or(""),
                     files,

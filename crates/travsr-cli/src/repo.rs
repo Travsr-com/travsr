@@ -47,6 +47,54 @@ pub fn find_git_root_for_write(start: &Path) -> anyhow::Result<PathBuf> {
     resolve_repo_root(start, WorktreeMode::StayInWorktree)
 }
 
+/// Resolve the root `travsr init` indexes (RFC-031 D1).
+///
+/// Inside a git repo, or under a registered root, this is
+/// [`find_git_root_for_write`]. With neither, the starting folder becomes a
+/// plain-mode root instead of an error. Every other command keeps the plain
+/// resolvers, which find a plain-mode root through the registry once this
+/// init has registered it.
+///
+/// A plain root has no natural boundary, so a plain `$HOME` and the filesystem
+/// root are refused. So is a folder below a git repo at `$HOME` (a dotfiles
+/// repo), which would otherwise resolve to all of `$HOME`. Running init in a
+/// git repo at `$HOME` itself is an explicit choice and is left alone.
+pub fn find_root_for_init(start: &Path) -> anyhow::Result<PathBuf> {
+    let root = find_git_root_for_write(start).unwrap_or_else(|_| start.to_path_buf());
+    refuse_unbounded_root(&root, start, dirs::home_dir().as_deref())?;
+    Ok(root)
+}
+
+fn refuse_unbounded_root(root: &Path, start: &Path, home: Option<&Path>) -> anyhow::Result<()> {
+    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let root_c = canon(root);
+    if root_c.parent().is_none() {
+        anyhow::bail!(
+            "refusing to index the filesystem root {}; run `travsr init` inside a project folder",
+            root.display()
+        );
+    }
+    if !home.is_some_and(|h| canon(h) == root_c) {
+        return Ok(());
+    }
+    if canon(start) != root_c {
+        anyhow::bail!(
+            "{} is inside the git repository at your home directory {}, so `travsr init` \
+             would index all of it; run it inside a project folder that has its own `.git`",
+            start.display(),
+            root.display()
+        );
+    }
+    if !root.join(".git").exists() {
+        anyhow::bail!(
+            "refusing to index your home directory {}; run `travsr init` inside a project folder \
+             below it",
+            root.display()
+        );
+    }
+    Ok(())
+}
+
 fn resolve_repo_root(start: &Path, mode: WorktreeMode) -> anyhow::Result<PathBuf> {
     let mut current = start.to_path_buf();
     loop {
@@ -71,12 +119,49 @@ fn resolve_repo_root(start: &Path, mode: WorktreeMode) -> anyhow::Result<PathBuf
         if !current.pop() {
             // Not inside a git repository — last resort, consult the registry
             // in case `start` sits under a repo that was initialized elsewhere.
-            if let Some(root) = registered_ancestor(start) {
+            // A workspace root (RFC-031 D4) holds no index of its own: name its
+            // members, unless a registered root sits below it.
+            // Both are ancestors of `start`, so they compare as spelled:
+            // canonicalizing one side alone breaks the match on Windows (`\\?\`).
+            let registered = registered_ancestor(start);
+            if let Some(ws) = travsr_store::workspace::find_workspace_root(start) {
+                if !registered
+                    .as_ref()
+                    .is_some_and(|r| r != &ws && r.starts_with(&ws))
+                {
+                    anyhow::bail!(workspace_member_hint(&ws));
+                }
+            }
+            if let Some(root) = registered {
                 return Ok(root);
             }
-            anyhow::bail!("not inside a git repository; run `git init` first, then `travsr init`");
+            // RFC-031 D1: init no longer needs git, so do not send the user to `git init`.
+            anyhow::bail!(
+                "not inside a git repository or a folder `travsr init` has indexed; run \
+                 `travsr init` here first"
+            );
         }
     }
+}
+
+/// The error a command that acts on one index gets at a workspace root.
+fn workspace_member_hint(ws: &Path) -> String {
+    let members = travsr_store::workspace::read_members(ws)
+        .unwrap_or_default()
+        .iter()
+        .map(|m| {
+            m.strip_prefix(ws)
+                .unwrap_or(m)
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{} is a travsr workspace ({members}); run this inside one of its repos. \
+         `travsr status` here reports all of them",
+        ws.display()
+    )
 }
 
 /// Resolve the main-worktree root from inside a linked worktree.
@@ -320,6 +405,43 @@ mod tests {
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false)
+    }
+
+    #[test]
+    fn init_root_refuses_home_and_filesystem_root() {
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join("code");
+        std::fs::create_dir(&project).unwrap();
+
+        // A plain folder below $HOME is allowed.
+        refuse_unbounded_root(&project, &project, Some(home.path())).unwrap();
+        // A plain $HOME, and `/`, are not.
+        let err = refuse_unbounded_root(home.path(), home.path(), Some(home.path())).unwrap_err();
+        assert!(err.to_string().contains("home directory"), "{err}");
+        let fs_root = Path::new("/");
+        let err = refuse_unbounded_root(fs_root, fs_root, None).unwrap_err();
+        assert!(err.to_string().contains("filesystem root"), "{err}");
+        // A dotfiles `.git` at $HOME resolves `~/code` to `~`: refused, naming
+        // the folder the user ran in.
+        std::fs::create_dir(home.path().join(".git")).unwrap();
+        let err = refuse_unbounded_root(home.path(), &project, Some(home.path())).unwrap_err();
+        assert!(
+            err.to_string().contains(&project.display().to_string()),
+            "{err}"
+        );
+        // Init run in that git repo at $HOME itself is the user's explicit call.
+        refuse_unbounded_root(home.path(), home.path(), Some(home.path())).unwrap();
+    }
+
+    #[test]
+    fn init_root_falls_back_to_the_start_dir_without_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A temp dir under an enclosing repo or a registered root on this
+        // machine never reaches the fallback; nothing to assert then.
+        if find_git_root_for_write(tmp.path()).is_ok() {
+            return;
+        }
+        assert_eq!(find_root_for_init(tmp.path()).unwrap(), tmp.path());
     }
 
     #[test]

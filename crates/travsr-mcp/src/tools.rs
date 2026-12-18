@@ -237,6 +237,41 @@ fn phase_b_pending(store: &SqliteStore) -> bool {
 /// never disagree about completeness. Returns the note to append, or `None`
 /// when Phase B is complete for the current commit.
 pub fn phase_b_degraded_note(store: &SqliteStore) -> Option<String> {
+    phase_b_degraded_note_git(store).map(|note| for_vcs(store, note))
+}
+
+/// `text` as is in a git repo; [`plain_wording`] of it in a folder without git
+/// (RFC-031 plain mode, `vcs = none`).
+pub fn for_vcs(store: &SqliteStore, text: String) -> String {
+    if store.get_meta("vcs").ok().flatten().as_deref() == Some("none") {
+        plain_wording(&text)
+    } else {
+        text
+    }
+}
+
+/// The freshness notes for a folder without git: it has no commits, so name
+/// the remedy it does have, `travsr init`, instead of the next commit.
+pub fn plain_wording(text: &str) -> String {
+    text.replace(" for this commit", "")
+        .replace("edits not yet committed", "recent edits")
+        .replace(
+            "changed since the last commit",
+            "changed since they were last traced",
+        )
+        .replace("until the next commit", "until the next `travsr init`")
+        .replace(
+            "The next commit confirms them.",
+            "`travsr init` confirms them.",
+        )
+        .replace(
+            "commit for a full refresh",
+            "run `travsr init` for a full refresh",
+        )
+        .replace("new commits since last run", "files changed since last run")
+}
+
+fn phase_b_degraded_note_git(store: &SqliteStore) -> Option<String> {
     // Plan 3.0/3.4: plain words and the one remedy, `travsr init`.
     const PENDING: &str = "[note: calls are still being traced for this commit, so some may be missing and an empty result is not final. Run `travsr init` to finish now.]";
     const STALE: &str = "[note: a background update dropped some calls since they were last traced, so an empty result is not final. Run `travsr init` to trace them again.]";
@@ -366,9 +401,12 @@ fn live_overlay_note(store: &SqliteStore, answer: &str, has_live_row: bool) -> O
             if pending == 1 { "is" } else { "are" }
         ));
     }
-    Some(format!(
-        "[note: {}. The next commit confirms them.]",
-        parts.join("; ")
+    Some(for_vcs(
+        store,
+        format!(
+            "[note: {}. The next commit confirms them.]",
+            parts.join("; ")
+        ),
     ))
 }
 
@@ -711,7 +749,7 @@ pub fn get_callers(store: &SqliteStore, symbol: &str, path: Option<&str>) -> Str
     // No-commit repos (both keys absent) and fully-indexed repos (both keys
     // present) fall through to the normal path.
     if phase_b_pending(store) {
-        return phase_b_pending_json();
+        return for_vcs(store, phase_b_pending_json());
     }
     // SEC-001: sanitize raw result before returning to MCP client / LLM.
     // Use the larger find-output limit, not the 4 KiB scalar cap: this tool
@@ -2120,7 +2158,7 @@ pub fn find_references(store: &SqliteStore, symbol: &str, path: Option<&str>) ->
         }
     }
     if phase_b_pending(store) {
-        return phase_b_pending_json();
+        return for_vcs(store, phase_b_pending_json());
     }
     // SEC-001: sanitize before returning. Use the larger find-output limit (not
     // the 4 KiB scalar cap) so a capped 500-site list and its truncation notice
@@ -2301,11 +2339,12 @@ fn references_resolution(
     }
     if phase_b_pending(store) {
         out.status = "pending";
-        out.note = Some(
+        out.note = Some(for_vcs(
+            store,
             "Calls are still being traced for this commit, so results are not final \
              yet. Run `travsr init` to finish now."
                 .to_string(),
-        );
+        ));
         return (out, None);
     }
 
@@ -6642,6 +6681,19 @@ fn search_symbol_raw(
     (nodes.len(), body)
 }
 
+/// Whether a `search_symbol` result line (`kind:Owner.name (kind) @ path`)
+/// names `term` exactly, as its whole name or its last segment.
+fn names_exactly(line: &str, term: &str) -> bool {
+    let sig = line.split(" (").next().unwrap_or("");
+    let name = sig.split_once(':').map_or(sig, |(_, n)| n);
+    name.eq_ignore_ascii_case(term)
+        || name
+            .rsplit('.')
+            .next()
+            .unwrap_or(name)
+            .eq_ignore_ascii_case(term)
+}
+
 /// Global variant of `search_symbol`.
 ///
 /// Infers a language filter from the query (e.g. `"PaymentService in Kotlin"` →
@@ -6693,13 +6745,14 @@ pub fn search_symbol_global(
         candidates.retain(|(_, db)| db.exists());
         let single = candidates.len() == 1;
 
-        let mut parts: Vec<(usize, &str, String)> = Vec::new();
+        let mut parts: Vec<(bool, usize, &str, String)> = Vec::new();
         for (repo_name, db_path) in &candidates {
             match SqliteStore::open_read_only(db_path) {
                 Ok(store) => {
                     let (count, result) =
                         search_symbol_raw(&store, search_term, lang_filter, exact);
                     if !result.is_empty() {
+                        let exact_hit = result.lines().any(|l| names_exactly(l, search_term));
                         let text = if single {
                             result
                         } else {
@@ -6709,7 +6762,7 @@ pub fn search_symbol_global(
                                 .collect::<Vec<_>>()
                                 .join("\n")
                         };
-                        parts.push((count, repo_name, text));
+                        parts.push((exact_hit, count, repo_name, text));
                     }
                 }
                 Err(e) => {
@@ -6718,15 +6771,21 @@ pub fn search_symbol_global(
                 }
             }
         }
-        // Most matches first — most relevant repo surfaces at the top, and
-        // survives the output cap, which truncates from the end. Repo name
-        // breaks ties: without it equal counts keep `HashMap` iteration order,
-        // so the same registry answered differently on each run (#893 B3).
-        parts.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        // A repo defining the exact name first (#1002: one exact definition
+        // sat below another repo's dozens of fuzzy hits), then most matches
+        // first, so the most relevant repo surfaces at the top and survives
+        // the output cap, which truncates from the end. Repo name breaks ties:
+        // without it equal counts keep `HashMap` iteration order, so the same
+        // registry answered differently on each run (#893 B3).
+        parts.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(b.2))
+        });
         skipped.sort();
         parts
             .into_iter()
-            .map(|(_, _, text)| text)
+            .map(|(_, _, _, text)| text)
             .collect::<Vec<_>>()
             .join("\n")
     };
@@ -7360,6 +7419,12 @@ pub fn synonym_list(store: &SqliteStore) -> String {
 /// keeps its position so an older VS Code extension build still parses the rows.
 /// Empty string when the registry is empty.
 pub fn repos_list() -> String {
+    repos_list_where(|_| true)
+}
+
+/// [`repos_list`] restricted to the registry keys `keep` accepts: a workspace
+/// server lists its members only (RFC-031 D6).
+pub fn repos_list_where(keep: impl Fn(&str) -> bool) -> String {
     let repos = match travsr_store::registry::all_entries() {
         Ok(r) => r,
         Err(e) => {
@@ -7367,7 +7432,8 @@ pub fn repos_list() -> String {
             return String::new();
         }
     };
-    let mut rows: Vec<(String, travsr_store::registry::RepoEntry)> = repos.into_iter().collect();
+    let mut rows: Vec<(String, travsr_store::registry::RepoEntry)> =
+        repos.into_iter().filter(|(k, _)| keep(k)).collect();
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     rows.iter()
         .map(|(name, entry)| {
@@ -7450,7 +7516,7 @@ pub fn repos_remove(name: &str) -> String {
 pub fn get_execution_path(store: &SqliteStore, source: &str, sink: &str) -> String {
     // Phase B deferred: execution paths require call edges which are not yet indexed.
     if phase_b_pending(store) {
-        return phase_b_pending_json();
+        return for_vcs(store, phase_b_pending_json());
     }
     get_execution_path_with_filter(store, source, sink, &OpenFilter)
 }
@@ -8353,7 +8419,7 @@ pub(crate) fn build_context_signals(
     overflow_msg: Option<&str>,
     seed_cap_msg: Option<&str>,
 ) -> String {
-    build_context_signals_with_r2(
+    let signals = build_context_signals_with_r2(
         phase_b_pending(store),
         has_embed,
         embed_warming,
@@ -8364,7 +8430,8 @@ pub(crate) fn build_context_signals(
         seed_cap_msg,
         None,
         None,
-    )
+    );
+    for_vcs(store, signals)
 }
 
 /// PF-M4: accepts `phase_b_pending` as a pre-computed bool so callers can
@@ -9886,17 +9953,20 @@ fn get_context_body(
             &assemble_context_body(blocks, "\n\n", group_output),
             char_cap,
         );
-        let signals = build_context_signals_with_r2(
-            phase_b,
-            has_embed,
-            embed_warming,
-            embed_disabled,
-            embed_initialized,
-            knn_degraded,
-            overflow_msg.as_deref(),
-            seed_cap_msg,
-            multi_concept_note,
-            weak_match_note,
+        let signals = for_vcs(
+            store,
+            build_context_signals_with_r2(
+                phase_b,
+                has_embed,
+                embed_warming,
+                embed_disabled,
+                embed_initialized,
+                knn_degraded,
+                overflow_msg.as_deref(),
+                seed_cap_msg,
+                multi_concept_note,
+                weak_match_note,
+            ),
         );
         let footer = format!(
             "[{n_nodes} nodes, {n_with_snippet} with snippets, ~{total_tokens} metadata-tokens + ~{snip_tokens} snippet-tokens ({mode_label} budget)]"
@@ -9936,17 +10006,20 @@ fn get_context_body(
             &assemble_context_body(entries, "\n", group_output),
             char_cap,
         );
-        let signals = build_context_signals_with_r2(
-            phase_b,
-            has_embed,
-            embed_warming,
-            embed_disabled,
-            embed_initialized,
-            knn_degraded,
-            overflow_msg.as_deref(),
-            seed_cap_msg,
-            multi_concept_note,
-            weak_match_note,
+        let signals = for_vcs(
+            store,
+            build_context_signals_with_r2(
+                phase_b,
+                has_embed,
+                embed_warming,
+                embed_disabled,
+                embed_initialized,
+                knn_degraded,
+                overflow_msg.as_deref(),
+                seed_cap_msg,
+                multi_concept_note,
+                weak_match_note,
+            ),
         );
         let footer = format!("[{n_nodes} nodes, ~{total_tokens} tokens]");
         if signals.is_empty() {
@@ -12199,6 +12272,42 @@ mod tests {
             }
         }
         db_path
+    }
+
+    /// #1002: a repo with the one exact definition ranks above a repo with
+    /// more, fuzzier matches.
+    #[test]
+    fn search_symbol_global_fanout_ranks_an_exact_definition_first() {
+        use travsr_core::{Node, VName};
+        let fuzzy_dir = tempfile::tempdir().unwrap();
+        let exact_dir = tempfile::tempdir().unwrap();
+        let fuzzy = seed_fanout_repo(fuzzy_dir.path(), 9);
+        let exact = exact_dir.path().join("graph.db");
+        travsr_store::SqliteStore::open(&exact)
+            .unwrap()
+            .put_node(&Node::new(
+                VName::new("", "", "src/widget.rs", "rust", "struct:Widget"),
+                "struct",
+            ))
+            .unwrap();
+        let repos: HashMap<String, PathBuf> = [
+            ("a-fuzzy".to_string(), fuzzy),
+            ("b-exact".to_string(), exact),
+        ]
+        .into();
+        let out = search_symbol_global(&repos, "Widget", None, false);
+        let pos = |repo: &str| out.find(&format!("[{repo}]")).unwrap_or(usize::MAX);
+        assert!(pos("b-exact") < pos("a-fuzzy"), "{out}");
+    }
+
+    /// A qualified query (`Owner.name`) is exact on the whole name, not only on
+    /// the last segment.
+    #[test]
+    fn names_exactly_matches_a_qualified_name() {
+        let line = "method:SqliteStore.open (method) @ src/lib.rs:10";
+        assert!(names_exactly(line, "open"));
+        assert!(names_exactly(line, "SqliteStore.open"));
+        assert!(!names_exactly(line, "SqliteStore"));
     }
 
     #[test]
@@ -24880,6 +24989,38 @@ mod snippet_tests {
     /// is false. Asserts over the real helper, and over this file's whole source,
     /// so a fourth caller cannot quietly reintroduce its own literal the way the
     /// first three each did.
+    /// RFC-031: a folder without git has no commits, so no freshness note may
+    /// tell its user to commit. Run over the real note builders, so rewording
+    /// one note cannot slip past the plain-mode table unnoticed.
+    #[test]
+    fn plain_mode_notes_never_mention_a_commit() {
+        let mut store = travsr_store::SqliteStore::open_in_memory().unwrap();
+        store.set_meta("vcs", "none").unwrap();
+        store.set_meta("last_commit", "plain-2").unwrap();
+        store.set_meta("phase_b_commit", "plain-1").unwrap();
+        let mut notes = vec![
+            phase_b_degraded_note(&store).unwrap_or_default(),
+            for_vcs(&store, phase_b_pending_json()),
+            plain_wording(&crate::query::dirty_semantic_state(1, 0)),
+            plain_wording(&crate::query::dirty_semantic_state(0, 3)),
+        ];
+        // Phase B never ran: the context signals carry the pending note.
+        let mut never_ran = travsr_store::SqliteStore::open_in_memory().unwrap();
+        never_ran.set_meta("vcs", "none").unwrap();
+        never_ran.set_meta("last_commit", "plain-1").unwrap();
+        notes.push(build_context_signals(
+            &never_ran, true, false, false, None, None,
+        ));
+        for note in &notes {
+            assert!(note.contains("traced"), "{note}");
+            assert!(!note.contains("commit"), "{note}");
+        }
+        store.set_meta("vcs", "git").unwrap();
+        assert!(phase_b_degraded_note(&store)
+            .unwrap_or_default()
+            .contains("this commit"));
+    }
+
     #[test]
     fn the_phase_b_pending_answer_never_promises_a_time() {
         let msg = super::phase_b_pending_json();
