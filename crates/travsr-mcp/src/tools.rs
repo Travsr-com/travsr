@@ -6686,10 +6686,12 @@ fn search_symbol_raw(
 fn names_exactly(line: &str, term: &str) -> bool {
     let sig = line.split(" (").next().unwrap_or("");
     let name = sig.split_once(':').map_or(sig, |(_, n)| n);
-    name.rsplit('.')
-        .next()
-        .unwrap_or(name)
-        .eq_ignore_ascii_case(term)
+    name.eq_ignore_ascii_case(term)
+        || name
+            .rsplit('.')
+            .next()
+            .unwrap_or(name)
+            .eq_ignore_ascii_case(term)
 }
 
 /// Global variant of `search_symbol`.
@@ -12296,6 +12298,16 @@ mod tests {
         let out = search_symbol_global(&repos, "Widget", None, false);
         let pos = |repo: &str| out.find(&format!("[{repo}]")).unwrap_or(usize::MAX);
         assert!(pos("b-exact") < pos("a-fuzzy"), "{out}");
+    }
+
+    /// A qualified query (`Owner.name`) is exact on the whole name, not only on
+    /// the last segment.
+    #[test]
+    fn names_exactly_matches_a_qualified_name() {
+        let line = "method:SqliteStore.open (method) @ src/lib.rs:10";
+        assert!(names_exactly(line, "open"));
+        assert!(names_exactly(line, "SqliteStore.open"));
+        assert!(!names_exactly(line, "SqliteStore"));
     }
 
     #[test]
