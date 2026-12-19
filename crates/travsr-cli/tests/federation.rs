@@ -137,8 +137,9 @@ fn workspace_connects_arbitrary_local_repositories_and_preserves_graph_identity(
         &["workspace", "remove", moved.to_str().unwrap()],
     );
     let list = run(&home, &workspace, &["workspace", "list"]);
-    assert!(list.contains("apps/app"));
-    assert!(!list.contains("libraries/sdk"));
+    let native = |path: &str| path.replace('/', std::path::MAIN_SEPARATOR_STR);
+    assert!(list.contains(&native("apps/app")));
+    assert!(!list.contains(&native("libraries/sdk")));
     assert!(!list.contains("relocated-sdk"));
     let graph: serde_json::Value = serde_json::from_str(&run(
         &home,
