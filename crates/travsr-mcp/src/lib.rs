@@ -10,6 +10,8 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+mod federation;
+pub use federation::repository_connection;
 mod observability;
 mod protocol;
 pub mod query;
@@ -17,7 +19,7 @@ mod rerank;
 mod sanitize;
 mod seed;
 mod server;
-pub use server::{browse_tool_call, BROWSE_TOOLS, DIRECT_ONLY_TOOLS};
+pub use server::{browse_global_tool_call, browse_tool_call, BROWSE_TOOLS, DIRECT_ONLY_TOOLS};
 pub use server::{tools_list as stdio_tools_list, tools_list_global as global_tools_list};
 pub mod session;
 pub mod sse;
@@ -40,7 +42,10 @@ pub use query::AMBIGUOUS_DISPLAY_LIMIT;
 // #645 WS-B: the CLI `status` surface reuses this exact classifier so the CLI
 // and MCP notes never disagree about an index/HEAD mismatch.
 pub use tools::head_index_mismatch_note;
-pub use tools::{check_architecture_invariants, InvariantReport, PROVENANCE_FILTERS};
+pub use tools::{
+    check_architecture_invariants, get_graph_json_global, GraphJsonParams, InvariantReport,
+    PROVENANCE_FILTERS,
+};
 // The CLI surfaces the same call-graph completeness note as the MCP tools.
 // Shared rather than reimplemented: the doc on `phase_b_degraded_note` already
 // promised the two would never disagree, and until now only the MCP side used

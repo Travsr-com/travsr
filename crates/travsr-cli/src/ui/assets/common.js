@@ -6,6 +6,7 @@
 
 window.TravsrUi = (function () {
   const PAGES = [
+    ["/system", "Explorer"],
     ["/health", "Health"],
     ["/architecture", "Architecture"],
     ["/changes", "Changes"],
@@ -48,6 +49,7 @@ window.TravsrUi = (function () {
   // ── Repo selection: ?repo= wins, then the last one picked, then the one
   // `travsr ui` was started in. ───────────────────────────────────────────
   let repos = [];
+  let workspace = null;
   let repo = null;
   function repoRow() { return repos.find((r) => r.name === repo) || null; }
   function withRepo(path, extra) {
@@ -208,6 +210,7 @@ window.TravsrUi = (function () {
       pref("repo", repoSel.value);
       const u = new URL(location.href);
       u.searchParams.set("repo", repoSel.value);
+      u.searchParams.delete("selection");
       location.href = u.toString();
     });
     const themeSel = el("select", { id: "tsr-theme", "aria-label": "Theme" },
@@ -222,16 +225,28 @@ window.TravsrUi = (function () {
     searchBtn.addEventListener("click", () => openPalette());
     const conn = el("span", { class: "tsr-conn", id: "tsr-conn" }, [el("span", { class: "tsr-dot" })]);
     const nav = el("header", { class: "tsr-nav" }, [
-      el("a", { class: "tsr-brand", href: withRepo("/health") },
+      el("a", { class: "tsr-brand", href: withRepo("/system") },
         [el("img", { src: "/assets/icon.png", alt: "" }), el("span", { text: "travsr" })]),
-      tabs,
+      el("span", { class: "tsr-scope", text: workspace ? "Workspace" : "Local system", title: workspace || "Registered repositories" }),
       el("span", { class: "tsr-spacer" }),
       searchBtn,
       conn,
       el("label", null, [document.createTextNode("Repo"), repoSel]),
       el("label", null, [document.createTextNode("Theme"), themeSel]),
+      tabs,
     ]);
     document.body.prepend(nav);
+  }
+
+  function selectRepo(name) {
+    if (!repos.some(row => row.name === name)) return;
+    repo = name;
+    pref("repo", name);
+    const picker = document.getElementById("tsr-repo");
+    if (picker) picker.value = name;
+    for (const anchor of document.querySelectorAll(".tsr-nav .tsr-tab, .tsr-nav .tsr-brand")) {
+      anchor.href = withRepo(new URL(anchor.href).pathname);
+    }
   }
 
   /** Reflect where answers come from: the repo's daemon, or the index file. */
@@ -316,7 +331,9 @@ window.TravsrUi = (function () {
   async function init(active) {
     applyTheme();
     try {
-      repos = (await api("/api/repos")).repos;
+      const catalog = await api("/api/repos");
+      repos = catalog.repos;
+      workspace = catalog.workspace;
     } catch (_) {
       repos = [];
     }
@@ -918,7 +935,7 @@ window.TravsrUi = (function () {
 
   return {
     openPalette,
-    esc, api, tool, cli, holdCliUntil, init, setConnection, withRepo, editorLink, watch,
+    esc, api, tool, cli, holdCliUntil, init, selectRepo, setConnection, withRepo, editorLink, watch,
     stripEnvelope, envelopeBody, trailingNotes, parseEnvelope, timeAgo, formatLogSize, pref,
     suggest, suggestSymbols, suggestFiles, parseExecutionPath, canRun, runCommand,
     get repo() { return repo; }, get repoRow() { return repoRow(); }, get repos() { return repos; },

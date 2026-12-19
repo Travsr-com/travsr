@@ -969,6 +969,314 @@ fn parse_csproj(path: &Path, file_id: NodeId, out: &mut ParseOutput) {
     }
 }
 
+/// Package facts used to resolve explicit dependencies between registered repositories.
+#[derive(Debug, Default)]
+pub struct ManifestFacts {
+    /// Declared package name, when present.
+    pub package: Option<String>,
+    /// Declared package version, when present.
+    pub version: Option<String>,
+    /// Explicit local package dependencies.
+    pub dependencies: Vec<LocalDependency>,
+    /// Go module requirements without a replacement directive.
+    pub go_requirements: Vec<GoRequirement>,
+    /// Cargo `version.workspace = true`: the version comes from the workspace root.
+    pub version_inherited: bool,
+    /// Cargo `[workspace.package].version`, for members that inherit it.
+    pub workspace_version: Option<String>,
+}
+
+/// A Go module pinned to a released version.
+#[derive(Debug)]
+pub struct GoRequirement {
+    /// Exact module path declared by the consumer.
+    pub module: String,
+    /// Exact required version.
+    pub version: String,
+}
+
+/// A dependency with a manifest-relative source locator.
+#[derive(Debug)]
+pub struct LocalDependency {
+    /// Expected provider package name.
+    pub package: String,
+    /// Directory or manifest path relative to the consumer manifest.
+    pub path: PathBuf,
+    /// Cargo version constraint, if declared.
+    pub version: Option<String>,
+}
+
+impl LocalDependency {
+    /// Check the identity and version of a candidate provider.
+    pub fn matches(&self, provider: &ManifestFacts) -> bool {
+        if provider.package.as_deref() != Some(self.package.as_str()) {
+            return false;
+        }
+        match &self.version {
+            None => true,
+            Some(requirement) => semver::VersionReq::parse(requirement)
+                .ok()
+                .zip(
+                    provider
+                        .version
+                        .as_deref()
+                        .and_then(|v| semver::Version::parse(v).ok()),
+                )
+                .is_some_and(|(req, version)| req.matches(&version)),
+        }
+    }
+}
+
+/// Extract explicit Cargo, npm, Go and Python package locators from indexed manifest contents.
+pub fn manifest_facts(name: &str, text: &str) -> anyhow::Result<ManifestFacts> {
+    match name {
+        "Cargo.toml" => {
+            let doc: toml::Value = toml::from_str(text)?;
+            let package = doc.get("package");
+            let mut facts = ManifestFacts {
+                package: package
+                    .and_then(|p| p.get("name"))
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_owned),
+                version: package
+                    .and_then(|p| p.get("version"))
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_owned),
+                version_inherited: package
+                    .and_then(|p| p.get("version"))
+                    .and_then(|v| v.get("workspace"))
+                    .and_then(toml::Value::as_bool)
+                    .unwrap_or(false),
+                workspace_version: doc
+                    .get("workspace")
+                    .and_then(|w| w.get("package"))
+                    .and_then(|p| p.get("version"))
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_owned),
+                ..Default::default()
+            };
+            let mut sections = vec![&doc];
+            if let Some(targets) = doc.get("target").and_then(toml::Value::as_table) {
+                sections.extend(targets.values());
+            }
+            if let Some(workspace) = doc.get("workspace") {
+                sections.push(workspace);
+            }
+            for section in sections {
+                for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                    if let Some(deps) = section.get(kind).and_then(toml::Value::as_table) {
+                        for (alias, spec) in deps {
+                            let Some(path) = spec.get("path").and_then(toml::Value::as_str) else {
+                                continue;
+                            };
+                            facts.dependencies.push(LocalDependency {
+                                package: spec
+                                    .get("package")
+                                    .and_then(toml::Value::as_str)
+                                    .unwrap_or(alias)
+                                    .to_owned(),
+                                path: PathBuf::from(path),
+                                version: spec
+                                    .get("version")
+                                    .and_then(toml::Value::as_str)
+                                    .map(str::to_owned),
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(facts)
+        }
+        "package.json" => {
+            let doc: serde_json::Value = serde_json::from_str(text)?;
+            let mut facts = ManifestFacts {
+                package: doc
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                version: doc
+                    .get("version")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                ..Default::default()
+            };
+            for kind in [
+                "dependencies",
+                "devDependencies",
+                "peerDependencies",
+                "optionalDependencies",
+            ] {
+                if let Some(deps) = doc.get(kind).and_then(serde_json::Value::as_object) {
+                    for (package, spec) in deps {
+                        let Some(path) = spec.as_str().and_then(|s| {
+                            s.strip_prefix("file:").or_else(|| s.strip_prefix("link:"))
+                        }) else {
+                            continue;
+                        };
+                        facts.dependencies.push(LocalDependency {
+                            package: package.clone(),
+                            path: PathBuf::from(path),
+                            version: None,
+                        });
+                    }
+                }
+            }
+            Ok(facts)
+        }
+        "go.mod" => {
+            let mut facts = ManifestFacts::default();
+            let mut requirements = std::collections::BTreeMap::new();
+            let mut replaced = std::collections::HashSet::new();
+            let mut replacements = Vec::new();
+            let mut block = "";
+            for raw in text.lines() {
+                let line = raw.split("//").next().unwrap_or("").trim();
+                if line == ")" {
+                    block = "";
+                    continue;
+                }
+                let (directive, value) = if block.is_empty() {
+                    let Some((directive, value)) = line.split_once(char::is_whitespace) else {
+                        continue;
+                    };
+                    if value.trim() == "(" {
+                        block = directive;
+                        continue;
+                    }
+                    (directive, value.trim())
+                } else {
+                    (block, line)
+                };
+                match directive {
+                    "module" => facts.package = Some(value.trim_matches('"').to_owned()),
+                    "require" => {
+                        let mut fields = value.split_whitespace();
+                        if let (Some(module), Some(version)) = (fields.next(), fields.next()) {
+                            requirements.insert(module.to_owned(), version.to_owned());
+                        }
+                    }
+                    "replace" => {
+                        let Some((module, target)) = value.split_once("=>") else {
+                            continue;
+                        };
+                        let Some(module) = module.split_whitespace().next() else {
+                            continue;
+                        };
+                        replaced.insert(module.to_owned());
+                        let target = target.trim().trim_matches('"');
+                        let path = PathBuf::from(target);
+                        if path.is_absolute()
+                            || target.starts_with("./")
+                            || target.starts_with("../")
+                        {
+                            replacements.push(LocalDependency {
+                                package: module.to_owned(),
+                                path,
+                                version: None,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            facts.dependencies.extend(
+                replacements
+                    .into_iter()
+                    .filter(|dependency| requirements.contains_key(&dependency.package)),
+            );
+            facts.go_requirements = requirements
+                .into_iter()
+                .filter(|(module, version)| {
+                    !replaced.contains(module)
+                        && version
+                            .strip_prefix('v')
+                            .is_some_and(|version| semver::Version::parse(version).is_ok())
+                })
+                .map(|(module, version)| GoRequirement { module, version })
+                .collect();
+            Ok(facts)
+        }
+        "pyproject.toml" => {
+            let doc: toml::Value = toml::from_str(text)?;
+            let project = doc.get("project");
+            let poetry = doc.get("tool").and_then(|t| t.get("poetry"));
+            let package = project
+                .and_then(|p| p.get("name"))
+                .or_else(|| poetry.and_then(|p| p.get("name")));
+            let normalize = |name: &str| name.to_ascii_lowercase().replace(['_', '.'], "-");
+            let mut facts = ManifestFacts {
+                package: package.and_then(toml::Value::as_str).map(normalize),
+                ..Default::default()
+            };
+            let mut tables = Vec::new();
+            if let Some(poetry) = poetry {
+                if let Some(table) = poetry.get("dependencies").and_then(toml::Value::as_table) {
+                    tables.push(table);
+                }
+                if let Some(groups) = poetry.get("group").and_then(toml::Value::as_table) {
+                    tables.extend(groups.values().filter_map(|group| {
+                        group.get("dependencies").and_then(toml::Value::as_table)
+                    }));
+                }
+            }
+            if let Some(sources) = doc
+                .get("tool")
+                .and_then(|t| t.get("uv"))
+                .and_then(|u| u.get("sources"))
+                .and_then(toml::Value::as_table)
+            {
+                tables.push(sources);
+            }
+            for table in tables {
+                for (name, value) in table {
+                    if let Some(path) = value.get("path").and_then(toml::Value::as_str) {
+                        facts.dependencies.push(LocalDependency {
+                            package: normalize(name),
+                            path: PathBuf::from(path),
+                            version: None,
+                        });
+                    }
+                }
+            }
+            let mut requirements = Vec::new();
+            if let Some(project) = project {
+                if let Some(deps) = project.get("dependencies").and_then(toml::Value::as_array) {
+                    requirements.extend(deps);
+                }
+                if let Some(groups) = project
+                    .get("optional-dependencies")
+                    .and_then(toml::Value::as_table)
+                {
+                    for deps in groups.values().filter_map(toml::Value::as_array) {
+                        requirements.extend(deps);
+                    }
+                }
+            }
+            for spec in requirements.into_iter().filter_map(toml::Value::as_str) {
+                let Some((name, locator)) = pep508_split(spec) else {
+                    continue;
+                };
+                let Some(path) = locator
+                    .strip_prefix('@')
+                    .map(str::trim)
+                    .and_then(|s| s.strip_prefix("file://"))
+                else {
+                    continue;
+                };
+                if path.starts_with('/') && !path.contains('%') {
+                    facts.dependencies.push(LocalDependency {
+                        package: normalize(&name),
+                        path: PathBuf::from(path),
+                        version: None,
+                    });
+                }
+            }
+            Ok(facts)
+        }
+        _ => anyhow::bail!("unsupported package manifest {name}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1663,5 +1971,79 @@ require github.com/single/dep v1.2.3
         let f = write_tmp("<not valid xml ><<", "x");
         let out = parse("c", f.path(), "App.csproj").unwrap();
         assert_eq!(out.nodes[0].kind, "file");
+    }
+}
+
+#[cfg(test)]
+mod federation_tests {
+    use super::*;
+
+    #[test]
+    fn inherited_cargo_version_and_uv_sources_are_read() {
+        let member = manifest_facts(
+            "Cargo.toml",
+            "[package]\nname='sdk'\nversion.workspace=true",
+        )
+        .unwrap();
+        assert!(member.version_inherited);
+        assert_eq!(member.version, None);
+        let root = manifest_facts(
+            "Cargo.toml",
+            "[workspace]\nmembers=['crates/sdk']\n[workspace.package]\nversion='0.1.0'",
+        )
+        .unwrap();
+        assert_eq!(root.workspace_version.as_deref(), Some("0.1.0"));
+        let uv = manifest_facts(
+            "pyproject.toml",
+            "[project]\nname='app'\ndependencies=['My_Sdk','other']\n[tool.uv.sources]\nMy_Sdk={path='../sdk'}\nother={git='https://example.invalid/o'}",
+        )
+        .unwrap();
+        assert_eq!(uv.dependencies.len(), 1);
+        assert_eq!(uv.dependencies[0].package, "my-sdk");
+        assert_eq!(uv.dependencies[0].path, PathBuf::from("../sdk"));
+    }
+
+    #[test]
+    fn explicit_dependency_facts_validate_package_and_version() {
+        let app = manifest_facts(
+            "Cargo.toml",
+            "[dependencies]\nclient={package='sdk',path='../sdk',version='^1.2'}",
+        )
+        .unwrap();
+        let dep = &app.dependencies[0];
+        assert_eq!(dep.package, "sdk");
+        assert!(dep.matches(
+            &manifest_facts("Cargo.toml", "[package]\nname='sdk'\nversion='1.3.0'").unwrap()
+        ));
+        assert!(!dep.matches(
+            &manifest_facts("Cargo.toml", "[package]\nname='sdk'\nversion='2.0.0'").unwrap()
+        ));
+        let npm = manifest_facts(
+            "package.json",
+            r#"{"dependencies":{"sdk":"file:../sdk","other":"^1"}}"#,
+        )
+        .unwrap();
+        assert_eq!(npm.dependencies.len(), 1);
+        let go = manifest_facts("go.mod", "module app\nrequire example.com/sdk v1.0.0\nreplace (\nexample.com/sdk => ../sdk\nexample.com/unrelated => ../other\n)\n").unwrap();
+        assert_eq!(go.dependencies.len(), 1);
+        assert!(go.go_requirements.is_empty());
+        let go = manifest_facts("go.mod", "module app\nrequire (\nexample.com/sdk v1.1.0\nexample.com/other v1.2.0\n)\nreplace example.com/other => example.com/fork v1.2.0\n").unwrap();
+        assert_eq!(go.go_requirements.len(), 1);
+        assert_eq!(go.go_requirements[0].module, "example.com/sdk");
+        assert_eq!(go.go_requirements[0].version, "v1.1.0");
+        let go = manifest_facts(
+            "go.mod",
+            "module app\nrequire example.com/sdk v1.0.0\nreplace example.com/sdk => ../sdk\n",
+        )
+        .unwrap();
+        assert!(go.dependencies[0]
+            .matches(&manifest_facts("go.mod", "module example.com/sdk").unwrap()));
+        let python = manifest_facts(
+            "pyproject.toml",
+            "[tool.poetry.dependencies]\nmy_sdk={path='../sdk'}",
+        )
+        .unwrap();
+        assert!(python.dependencies[0]
+            .matches(&manifest_facts("pyproject.toml", "[project]\nname='my-sdk'").unwrap()));
     }
 }

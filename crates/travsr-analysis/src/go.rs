@@ -447,6 +447,157 @@ pub fn parse(corpus: &str, abs_path: &Path, vname_path: &str) -> anyhow::Result<
     Ok(output)
 }
 
+/// Source use of an explicitly imported Go package.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PackageUse {
+    /// One-based source line.
+    pub line: u32,
+    /// Selector member, absent for the import declaration.
+    pub member: Option<String>,
+    /// Whether the selector is syntactically a call.
+    pub is_call: bool,
+}
+
+/// Locate imports, qualified selectors, and selectors on explicitly typed file-scope variables.
+pub fn package_uses(
+    source: &[u8],
+    module: &str,
+    package_name: &str,
+) -> anyhow::Result<Vec<PackageUse>> {
+    anyhow::ensure!(
+        source.len() <= MAX_FILE_BYTES as usize,
+        "Go source exceeds size limit"
+    );
+    let language = tree_sitter::Language::new(tree_sitter_go::LANGUAGE);
+    let mut parser = Parser::new();
+    parser.set_language(&language)?;
+    let tree = parser.parse(source, None).context("parsing Go source")?;
+    let imports = Query::new(&language, "(import_spec) @import")?;
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(&imports, tree.root_node(), source);
+    let mut aliases = std::collections::HashSet::new();
+    let mut uses = Vec::new();
+    while let Some(found) = matches.next() {
+        let import = found.captures[0].node;
+        if extract_import_path(import, source).as_deref() != Some(module) {
+            continue;
+        }
+        let alias = import
+            .child_by_field_name("name")
+            .and_then(|node| node.utf8_text(source).ok())
+            .unwrap_or(package_name);
+        if !matches!(alias, "_" | "." | "") {
+            aliases.insert(alias);
+        }
+        uses.push(PackageUse {
+            line: import.start_position().row as u32 + 1,
+            member: None,
+            is_call: false,
+        });
+    }
+    let declarations = Query::new(&language, "(var_spec) @declaration")?;
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(&declarations, tree.root_node(), source);
+    let mut receiver_types = std::collections::HashMap::new();
+    while let Some(found) = matches.next() {
+        let declaration = found.captures[0].node;
+        let mut parent = declaration.parent();
+        if parent.is_some_and(|node| node.kind() == "var_spec_list") {
+            parent = parent.and_then(|node| node.parent());
+        }
+        if !parent
+            .and_then(|node| node.parent())
+            .is_some_and(|node| node.kind() == "source_file")
+        {
+            continue;
+        }
+        let mut cursor = declaration.walk();
+        let names: Vec<_> = declaration
+            .children_by_field_name("name", &mut cursor)
+            .collect();
+        let [name] = names.as_slice() else { continue };
+        let qualified_type = declaration
+            .child_by_field_name("type")
+            .and_then(|node| {
+                if node.kind() == "pointer_type" {
+                    node.named_child(0)
+                } else {
+                    Some(node)
+                }
+            })
+            .or_else(|| {
+                let list = declaration.child_by_field_name("value")?;
+                let mut value = list.named_child(0)?;
+                if value.kind() == "unary_expression" {
+                    if value
+                        .child_by_field_name("operator")?
+                        .utf8_text(source)
+                        .ok()?
+                        != "&"
+                    {
+                        return None;
+                    }
+                    value = value.child_by_field_name("operand")?;
+                }
+                (value.kind() == "composite_literal")
+                    .then(|| value.child_by_field_name("type"))
+                    .flatten()
+            });
+        let Some(ty) = qualified_type.filter(|node| node.kind() == "qualified_type") else {
+            continue;
+        };
+        let Some(package) = ty.child_by_field_name("package") else {
+            continue;
+        };
+        let Some(member) = ty.child_by_field_name("name") else {
+            continue;
+        };
+        if package
+            .utf8_text(source)
+            .is_ok_and(|name| aliases.contains(name))
+        {
+            receiver_types.insert(name.utf8_text(source)?, member.utf8_text(source)?);
+        }
+    }
+    let selectors = Query::new(
+        &language,
+        r#"
+        (selector_expression operand: (identifier) @receiver field: (field_identifier) @member)
+        (qualified_type package: (package_identifier) @receiver name: (type_identifier) @member)
+    "#,
+    )?;
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(&selectors, tree.root_node(), source);
+    while let Some(found) = matches.next() {
+        let receiver = found.captures[0].node;
+        let member = found.captures[1].node;
+        let receiver = receiver.utf8_text(source)?;
+        let name = member.utf8_text(source)?;
+        let member_name = if aliases.contains(receiver) {
+            name.to_owned()
+        } else if let Some(ty) = receiver_types.get(receiver) {
+            format!("{ty}.{name}")
+        } else {
+            continue;
+        };
+        let Some(selector) = member.parent() else {
+            continue;
+        };
+        let is_call = selector.parent().is_some_and(|parent| {
+            parent.kind() == "call_expression"
+                && parent.child_by_field_name("function") == Some(selector)
+        });
+        uses.push(PackageUse {
+            line: member.start_position().row as u32 + 1,
+            member: Some(member_name),
+            is_call,
+        });
+    }
+    uses.sort_by_key(|site| site.line);
+    uses.dedup();
+    Ok(uses)
+}
+
 /// Extract the unquoted import path from an `import_spec` AST node.
 ///
 /// The grammar produces:
@@ -1192,6 +1343,42 @@ mod tests {
         assert!(
             !out.nodes.iter().any(|n| n.kind == "field"),
             "embedded field must not emit a field node"
+        );
+    }
+}
+
+#[cfg(test)]
+mod package_use_tests {
+    use super::*;
+
+    #[test]
+    fn reports_import_and_written_selectors() {
+        let source = b"package main\nimport sdk \"example.com/sdk\"\nvar client *sdk.Client\nfunc run() { sdk.New(); other.New(); client.Execute() }\n";
+        let sites = package_uses(source, "example.com/sdk", "sdk").unwrap();
+        assert_eq!(
+            sites,
+            vec![
+                PackageUse {
+                    line: 2,
+                    member: None,
+                    is_call: false
+                },
+                PackageUse {
+                    line: 3,
+                    member: Some("Client".into()),
+                    is_call: false
+                },
+                PackageUse {
+                    line: 4,
+                    member: Some("New".into()),
+                    is_call: true
+                },
+                PackageUse {
+                    line: 4,
+                    member: Some("Client.Execute".into()),
+                    is_call: true
+                },
+            ]
         );
     }
 }

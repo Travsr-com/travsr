@@ -4,9 +4,13 @@
 //! and writes responses to stdout. All diagnostics go to stderr via tracing
 //! so stdout stays clean for the MCP client.
 
+#[cfg(test)]
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
+use travsr_store::federation::{CatalogView, RepositoryCatalog};
 
 use crate::protocol::{INVALID_PARAMS, METHOD_NOT_FOUND, PARSE_ERROR};
 use crate::tools;
@@ -886,7 +890,7 @@ pub fn tools_list() -> serde_json::Value {
                         "kind_filter": { "type": "string", "enum": ["file", ""], "description": "Restrict nodes to a specific kind. 'file' returns only file nodes and imports edges (project module map). Default: empty (all kinds)." },
                         "provenance": { "type": "string", "enum": ["", "ratified", "tree-sitter", "lsif", "scip", "live"], "description": "Restrict edges by how they were derived. Default empty returns everything, including 'live' edges resolved from uncommitted edits and not yet ratified. Use 'ratified' to exclude those and see only what the commit-gated pipeline has confirmed. Every edge in the response carries its own 'provenance' field." },
                         "token_budget": { "type": "integer", "description": "Cap the payload to roughly this many tokens (0 or omitted = unlimited). Truncation is reported via truncated_by_budget." },
-                        "mode": { "type": "string", "enum": ["", "overview"], "description": "'overview' returns directory-level component tiles (each with file_count and dependents) plus cross-component dependency edges from the resolved graph, ranked by how depended-upon each component is. Combine with path_prefix to drill into a component." },
+                        "mode": { "type": "string", "enum": ["", "overview", "file-symbols"], "description": "'file-symbols' returns indexed definitions and their relationships for an exact repository-relative file query. 'overview' returns directory-level component tiles (each with file_count and dependents) plus cross-component dependency edges from the resolved graph, ranked by how depended-upon each component is. Combine with path_prefix to drill into a component." },
                         "path_prefix": { "type": "string", "description": "When mode='overview', scope to files under this path prefix (e.g. 'src/components/'). Returns file nodes inside the prefix plus external package nodes for cross-boundary dependencies." }
                     },
                     "required": [],
@@ -1132,34 +1136,22 @@ pub(crate) fn set_workspace(root: PathBuf) {
 /// The registry entries the global-mode server answers for: every repo, or a
 /// workspace's members. Read on every call, like the registry, so a member that
 /// re-running `travsr init` added is served without a restart.
-fn served_repos() -> HashMap<String, PathBuf> {
-    let repos = registry::all_repos().unwrap_or_default();
+fn served_repos() -> anyhow::Result<RepositoryCatalog> {
+    let repos = registry::catalog()?;
     match WORKSPACE.get() {
-        Some(root) => workspace_repos(repos, root),
-        None => repos,
+        Some(root) => travsr_store::workspace::scoped_catalog(root, repos),
+        None => Ok(repos),
     }
 }
 
 /// `repos` narrowed to the members listed in `root`'s manifest, matched by the
 /// repo root each entry's graph.db sits in.
+#[cfg(test)]
 fn workspace_repos(repos: HashMap<String, PathBuf>, root: &Path) -> HashMap<String, PathBuf> {
-    let members: std::collections::HashSet<PathBuf> =
-        match travsr_store::workspace::read_members(root) {
-            Ok(m) => m.iter().filter_map(|m| m.canonicalize().ok()).collect(),
-            Err(e) => {
-                tracing::warn!(err = %e, "workspace manifest unreadable, serving no repos");
-                return HashMap::new();
-            }
-        };
-    repos
-        .into_iter()
-        .filter(|(_, db)| {
-            db.parent()
-                .and_then(Path::parent)
-                .and_then(|r| r.canonicalize().ok())
-                .is_some_and(|r| members.contains(&r))
-        })
-        .collect()
+    travsr_store::workspace::scoped_repos(root, repos).unwrap_or_else(|error| {
+        tracing::warn!(%error, "workspace manifest unreadable");
+        HashMap::new()
+    })
 }
 
 fn handle_request_global(req: RpcRequest) -> Option<String> {
@@ -1183,7 +1175,10 @@ fn handle_request_global(req: RpcRequest) -> Option<String> {
         ),
         "tools/list" => ok_response(id, tools_list_global()),
         "tools/call" => {
-            let repos = served_repos();
+            let repos = match served_repos() {
+                Ok(repos) => repos,
+                Err(error) => return Some(ok_response(id, repo_error_result(&error.to_string()))),
+            };
             let params = req.params.unwrap_or(serde_json::Value::Null);
             handle_tool_call_global(&repos, id, params)
         }
@@ -1212,7 +1207,7 @@ fn handle_request_global(req: RpcRequest) -> Option<String> {
 
 /// Map the `repo` argument to the registry key every `*_global` tool looks up
 /// by exact match (#1117). Accepts the key itself, the verbatim-stripped key,
-/// or the basename `repos_list` prints, like `registry::unregister_resolving`.
+/// or a trailing part of its path such as the name `repos_list` prints.
 /// Only live entries count, and entries sharing one graph.db (a legacy
 /// bare-name key next to its path key) count once. A name matching several
 /// distinct checkouts is an error listing them (#1110), never a silent pick.
@@ -1221,9 +1216,10 @@ fn handle_request_global(req: RpcRequest) -> Option<String> {
 /// The repo root an ambiguity error prints is accepted too, so every listed
 /// path selects its checkout even when its key is a legacy bare name.
 pub(crate) fn resolve_repo_arg(
-    repos: &HashMap<String, PathBuf>,
+    catalog: &impl CatalogView,
     repo: Option<&str>,
 ) -> Result<Option<String>, String> {
+    let repos = catalog.paths();
     let Some(name) = repo else {
         return Ok(None);
     };
@@ -1237,7 +1233,14 @@ pub(crate) fn resolve_repo_arg(
             (k.as_str() == name
                 || registry::strip_verbatim_prefix(k) == name
                 || registry::display_name(k) == name
-                || root_of(db) == name)
+                || (!registry::path_parts(name).is_empty()
+                    && registry::path_parts(&root_of(db)).ends_with(&registry::path_parts(name)))
+                || root_of(db) == name
+                || (name.len() == 64
+                    && name.bytes().all(|b| b.is_ascii_hexdigit())
+                    && catalog
+                        .repository_id(k)
+                        .is_some_and(|id| id.as_str() == name)))
                 && db.exists()
         })
         .map(|(k, db)| (db, k))
@@ -1268,10 +1271,49 @@ pub(crate) fn repo_error_result(msg: &str) -> serde_json::Value {
 }
 
 fn handle_tool_call_global(
-    repos: &HashMap<String, PathBuf>,
+    repos: &impl CatalogView,
     id: serde_json::Value,
     params: serde_json::Value,
 ) -> String {
+    dispatch_global_tool(repos, id, params, true)
+}
+
+/// Execute a read-only multi-repository query using the global MCP contract.
+pub fn browse_global_tool_call(
+    repos: &impl CatalogView,
+    tool: &str,
+    args: serde_json::Value,
+) -> Result<String, String> {
+    if !BROWSE_TOOLS.contains(&tool) && tool != "find_references" && tool != "get_snippets" {
+        return Err(format!("unknown tool: {tool}"));
+    }
+    let response = dispatch_global_tool(
+        repos,
+        serde_json::json!(1),
+        serde_json::json!({"name":tool,"arguments":args}),
+        false,
+    );
+    let response: serde_json::Value =
+        serde_json::from_str(&response).map_err(|error| error.to_string())?;
+    let text = response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    if response["result"]["isError"].as_bool() == Some(true) {
+        return Err(text.to_owned());
+    }
+    if let Some(message) = response["error"]["message"].as_str() {
+        return Err(message.to_owned());
+    }
+    Ok(text.to_owned())
+}
+
+pub(crate) fn dispatch_global_tool(
+    catalog: &impl CatalogView,
+    id: serde_json::Value,
+    params: serde_json::Value,
+    local_notes: bool,
+) -> String {
+    let repos = catalog.paths();
     let tool_name = match params["name"].as_str() {
         Some(n) => n,
         None => return error_response(id, INVALID_PARAMS, "missing tool name".into()),
@@ -1280,7 +1322,7 @@ fn handle_tool_call_global(
         Ok(args) => args,
         Err(msg) => return ok_response(id, invalid_args_result(&msg)),
     };
-    let repo_arg = match resolve_repo_arg(repos, args["repo"].as_str()) {
+    let repo_arg = match resolve_repo_arg(catalog, args["repo"].as_str()) {
         Ok(resolved) => resolved,
         Err(msg) => return ok_response(id, repo_error_result(&msg)),
     };
@@ -1298,6 +1340,21 @@ fn handle_tool_call_global(
         global = true
     )
     .entered();
+    if matches!(
+        tool_name,
+        "get_index_status" | "get_daemon_logs" | "get_graph_health"
+    ) && repo_arg.is_none()
+        && repos.values().filter(|db| db.exists()).count() != 1
+    {
+        return ok_response(
+            id,
+            repo_error_result(if repos.values().any(|db| db.exists()) {
+                crate::observability::AMBIGUOUS_REPO_ERR
+            } else {
+                crate::observability::UNKNOWN_REPO_ERR
+            }),
+        );
+    }
     let text = match tool_name {
         "get_dependencies" => {
             tools::get_dependencies_global(repos, args["file"].as_str().unwrap_or(""), repo_arg)
@@ -1348,7 +1405,34 @@ fn handle_tool_call_global(
         "get_execution_path" => {
             let source = args["source"].as_str().unwrap_or("");
             let sink = args["sink"].as_str().unwrap_or("");
-            tools::get_execution_path_global(repos, source, sink, repo_arg, &OpenFilter)
+            let source_repo = match resolve_repo_arg(catalog, args["source_repo"].as_str()) {
+                Ok(repo) => repo,
+                Err(message) => return ok_response(id, repo_error_result(&message)),
+            };
+            let sink_repo = match resolve_repo_arg(catalog, args["sink_repo"].as_str()) {
+                Ok(repo) => repo,
+                Err(message) => return ok_response(id, repo_error_result(&message)),
+            };
+            if source_repo.is_some() || sink_repo.is_some() {
+                if repo_arg.is_some() {
+                    return ok_response(
+                        id,
+                        invalid_args_result("use repo or endpoint repository selectors"),
+                    );
+                }
+                let path = tools::federated_execution_path(
+                    repos,
+                    source,
+                    sink,
+                    source_repo.as_deref(),
+                    sink_repo.as_deref(),
+                    &OpenFilter,
+                )
+                .unwrap_or_else(|| "Invalid execution path query".to_owned());
+                crate::sanitize::sanitize_for_mcp(&path)
+            } else {
+                tools::get_execution_path_global(repos, source, sink, repo_arg, &OpenFilter)
+            }
         }
         "get_context" => {
             let query = args["query"].as_str().unwrap_or("");
@@ -1393,14 +1477,14 @@ fn handle_tool_call_global(
             // existing caller keeps seeing the fresher graph unchanged.
             let provenance = args["provenance"].as_str().unwrap_or("");
             tools::get_graph_json_global(
-                repos,
+                catalog,
                 repo_arg,
                 &tools::GraphJsonParams {
                     query,
                     direction,
                     depth,
                     kind_filter,
-                    token_budget: 0,
+                    token_budget: args["token_budget"].as_u64().unwrap_or(0) as usize,
                     mode,
                     path_prefix,
                     provenance,
@@ -1439,6 +1523,11 @@ fn handle_tool_call_global(
         }
         // repos_list is read-only: safe to expose in global mode so agents can
         // discover which repos are indexed before supplying the `repo` param.
+        "repos_list" if !local_notes => {
+            let mut entries: Vec<_> = repos.iter().map(|(name, db)| serde_json::json!({"repo": name, "repository_id": catalog.repository_id(name).map(|id| id.as_str().to_owned()), "indexed": db.is_file()})).collect();
+            entries.sort_by(|a, b| a["repo"].as_str().cmp(&b["repo"].as_str()));
+            serde_json::json!(entries).to_string()
+        }
         "repos_list" => tools::repos_list_where(|key| repos.contains_key(key)),
         "repos_prune" | "repos_remove" => {
             return error_response(
@@ -1501,7 +1590,7 @@ fn handle_tool_call_global(
         "get_index_status" | "get_daemon_logs" | "get_graph_health"
     );
     let text = match repo_arg.and_then(|key| repos.get(key)) {
-        Some(db) if !observability => match index_source_note(db) {
+        Some(db) if local_notes && !observability => match index_source_note(db) {
             Some(note) => place_note_in_envelope(text, &note),
             None => text,
         },
@@ -1644,6 +1733,8 @@ pub fn tools_list_global() -> serde_json::Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "source_repo": {"type":"string","description":"Repository identity or name of source endpoint"},
+                        "sink_repo": {"type":"string","description":"Repository identity or name of sink endpoint"},
                         "source": { "type": "string", "description": "Source symbol name (partial match supported)" },
                         "sink": { "type": "string", "description": "Sink symbol name (partial match supported)" },
                         "repo": { "type": "string", "description": "Repo name (run repos_list to discover). Always supply to avoid cross-repo noise; omit only when explicitly querying across all repos." }
@@ -1687,11 +1778,12 @@ pub fn tools_list_global() -> serde_json::Value {
                     "properties": {
                         "query": { "type": "string", "description": "Symbol name (1-200 chars). Resolved exact-first: full signature (e.g. 'fn:charge'), then exact bare name; substring matching is only a fallback when neither matches, so prefer the exact name for a precise single-root graph. May be empty when kind_filter is 'file' or mode is 'overview'." },
                         "direction": { "type": "string", "enum": ["deps", "callers", "both"], "description": "Edge direction. Default: both" },
+                        "token_budget": { "type": "integer", "minimum": 0, "description": "Combined graph token budget; 0 uses the node cap." },
                         "depth": { "type": "integer", "minimum": 1, "maximum": 4, "description": "BFS depth. Default: 2" },
                         "kind_filter": { "type": "string", "enum": ["file", ""], "description": "Restrict nodes to a specific kind. 'file' returns only file nodes and imports edges (project module map). Default: empty (all kinds)." },
                         "provenance": { "type": "string", "enum": ["", "ratified", "tree-sitter", "lsif", "scip", "live"], "description": "Restrict edges by how they were derived. Default empty returns everything, including 'live' edges resolved from uncommitted edits and not yet ratified. Use 'ratified' to exclude those and see only what the commit-gated pipeline has confirmed. Every edge in the response carries its own 'provenance' field." },
                         "repo": { "type": "string", "description": "Repo name (run repos_list to discover). Always supply to avoid cross-repo noise; omit only when explicitly querying across all repos." },
-                        "mode": { "type": "string", "enum": ["", "overview"], "description": "'overview' returns directory-level component tiles (each with file_count and dependents) plus cross-component dependency edges from the resolved graph." },
+                        "mode": { "type": "string", "enum": ["", "overview", "repositories", "file-symbols"], "description": "'file-symbols' returns indexed definitions and their relationships for an exact repository-relative file query. 'overview' returns directory-level component tiles (each with file_count and dependents) plus cross-component dependency edges from the resolved graph." },
                         "path_prefix": { "type": "string", "description": "When mode='overview', scope to files under this path prefix. Returns file nodes inside the prefix plus external package nodes for cross-boundary dependencies." }
                     },
                     "required": [],
@@ -1881,6 +1973,18 @@ mod tests {
         assert_eq!(resolve_repo_arg(&repos, Some(&a)), Ok(Some(a.clone())));
         let err = resolve_repo_arg(&repos, Some("demo")).unwrap_err();
         assert!(err.contains(&a) && err.contains(&b), "got: {err}");
+        assert_eq!(
+            resolve_repo_arg(&repos, Some("b/demo")),
+            Ok(Some(b.clone()))
+        );
+        assert_eq!(
+            resolve_repo_arg(&repos, Some("a/demo")),
+            Ok(Some(a.clone()))
+        );
+        assert_eq!(
+            resolve_repo_arg(&repos, Some("/")),
+            Err(crate::observability::UNKNOWN_REPO_ERR.to_string())
+        );
 
         // An orphaned legacy key (bare name, own db): the root the error
         // prints for it must select it.

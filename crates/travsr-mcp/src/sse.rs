@@ -27,7 +27,6 @@ use uuid::Uuid;
 
 use crate::auth::{auth_error_status, verify_token, AuthError, TokenScope, VerifiedToken};
 use crate::session::SessionStore;
-use crate::tools;
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -700,6 +699,9 @@ async fn rpc_handler(
         .map(|r| r.clone())
         .unwrap_or_default();
 
+    let catalog =
+        travsr_store::federation::RepositoryCatalog::managed(&format!("tenant:{tenant_id}"), repos);
+
     // Dispatch tool call (same dispatch as server.rs global mode). Rerank and
     // other blocking work must not run on the async/tokio worker thread (RFC-021
     // §15 G5(a)); move the whole synchronous dispatch to a blocking pool.
@@ -721,7 +723,7 @@ async fn rpc_handler(
         let rpc_id_for_dispatch = rpc_id.clone();
         match tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            dispatch_tool_call(&req_value, &rpc_id_for_dispatch, &repos)
+            dispatch_tool_call(&req_value, &rpc_id_for_dispatch, &catalog)
         })
         .await
         {
@@ -778,6 +780,7 @@ async fn rpc_handler(
 /// `repos_list` and `get_daemon_logs` read the host's own registry and logs,
 /// not the tenant's, and the registry-mutating tools are stdio only.
 const SSE_TOOLS: &[&str] = &[
+    "repos_list",
     "get_dependencies",
     "get_callers",
     "find_references",
@@ -786,6 +789,7 @@ const SSE_TOOLS: &[&str] = &[
     "get_lang_status",
     "search_symbol",
     "get_repo_map",
+    "get_graph_json",
     "get_execution_path",
     "get_context",
     "get_snippets",
@@ -797,10 +801,9 @@ const SSE_TOOLS: &[&str] = &[
 fn dispatch_tool_call(
     req: &serde_json::Value,
     rpc_id: &str,
-    repos: &HashMap<String, PathBuf>,
+    repos: &impl travsr_store::federation::CatalogView,
 ) -> String {
     use crate::protocol::{INVALID_PARAMS, METHOD_NOT_FOUND};
-    use travsr_retrieval::OpenFilter;
 
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let params = req
@@ -832,122 +835,14 @@ fn dispatch_tool_call(
                     return jsonrpc_error(rpc_id, INVALID_PARAMS, "missing tool name");
                 }
             };
-            // SSE serves a subset of the global tools, with the same arguments.
-            let args = &match crate::server::check_tool_args(
-                &crate::server::tools_list_global(),
-                tool_name,
-                &params["arguments"],
-            ) {
-                Ok(args) => args,
-                Err(msg) => return jsonrpc_ok(rpc_id, crate::server::invalid_args_result(&msg)),
-            };
-            let repo_arg = match crate::server::resolve_repo_arg(repos, args["repo"].as_str()) {
-                Ok(resolved) => resolved,
-                Err(msg) => return jsonrpc_ok(rpc_id, crate::server::repo_error_result(&msg)),
-            };
-            let repo_arg = repo_arg.as_deref();
-
-            let _span = tracing::info_span!("mcp.sse.tool_call", tool = tool_name, tenant = "sse")
-                .entered();
-
-            let text = match tool_name {
-                "get_dependencies" => tools::get_dependencies_global(
-                    repos,
-                    args["file"].as_str().unwrap_or(""),
-                    repo_arg,
-                ),
-                "get_callers" => tools::get_callers_global(
-                    repos,
-                    args["symbol"].as_str().unwrap_or(""),
-                    args["path"].as_str().filter(|s| !s.is_empty()),
-                    repo_arg,
-                ),
-                "get_blast_radius" => {
-                    let mode = match args["analysis"].as_str().unwrap_or("tree-sitter") {
-                        "semantic" => tools::AnalysisMode::Semantic,
-                        _ => tools::AnalysisMode::TreeSitter,
-                    };
-                    tools::get_blast_radius_global(
-                        repos,
-                        args["file"].as_str().unwrap_or(""),
-                        repo_arg,
-                        mode,
-                        args["max_files"].as_u64().map(|n| n as usize),
-                    )
-                }
-                "get_lang_status" => tools::get_lang_status_global(
-                    repos,
-                    args["file"].as_str().unwrap_or(""),
-                    repo_arg,
-                ),
-                "search_symbol" => tools::search_symbol_global(
-                    repos,
-                    args["name"].as_str().unwrap_or(""),
-                    repo_arg,
-                    args["exact"].as_bool().unwrap_or(false),
-                ),
-                "get_repo_map" => tools::get_repo_map_global(repos, repo_arg),
-                "find_references" => tools::find_references_global(
-                    repos,
-                    args["symbol"].as_str().unwrap_or(""),
-                    args["path"].as_str().filter(|s| !s.is_empty()),
-                    repo_arg,
-                ),
-                "find_pattern" => tools::find_pattern_global(
-                    repos,
-                    args["pattern"].as_str().unwrap_or(""),
-                    args["scope"].as_str().filter(|s| !s.is_empty()),
-                    repo_arg,
-                    args["fixed"].as_bool().unwrap_or(false),
-                    args["context"].as_u64().unwrap_or(0) as u32,
-                ),
-                "get_context" => tools::get_context_global(
-                    repos,
-                    args["query"].as_str().unwrap_or(""),
-                    args["token_budget"].as_u64().unwrap_or(4096) as usize,
-                    repo_arg,
-                    args["include_snippets"].as_bool().unwrap_or(false),
-                    args["snippet_budget"].as_u64().map(|v| v as usize),
-                ),
-                "get_snippets" => tools::get_snippets_global(
-                    repos,
-                    args["symbols"].as_str().unwrap_or(""),
-                    args["token_budget"]
-                        .as_u64()
-                        .unwrap_or(tools::SNIPPET_DEFAULT_BUDGET as u64)
-                        as usize,
-                    repo_arg,
-                    tools::SnippetMode::from_arg(args["mode"].as_str().unwrap_or("auto")),
-                    args["path"].as_str().filter(|s| !s.is_empty()),
-                ),
-                // TODO(RFC-008 / #197): replace OpenFilter with per-session RbacFilter
-                // once token-scoped RBAC is implemented for the SSE path.
-                "get_execution_path" => tools::get_execution_path_global(
-                    repos,
-                    args["source"].as_str().unwrap_or(""),
-                    args["sink"].as_str().unwrap_or(""),
-                    repo_arg,
-                    &OpenFilter,
-                ),
-                other => {
-                    return jsonrpc_error(
-                        rpc_id,
-                        INVALID_PARAMS,
-                        &format!("unknown tool: {other}"),
-                    );
-                }
-            };
-
-            tracing::info!(
-                tool = tool_name,
-                tool_calls_total = 1u64,
-                "mcp.sse.tool_call complete"
-            );
-
-            jsonrpc_ok(
-                rpc_id,
-                json!({ "content": [{ "type": "text", "text": text }] }),
-            )
+            if !SSE_TOOLS.contains(&tool_name) {
+                return jsonrpc_error(
+                    rpc_id,
+                    INVALID_PARAMS,
+                    &format!("unknown tool: {tool_name}"),
+                );
+            }
+            crate::server::dispatch_global_tool(repos, json!(rpc_id), params, false)
         }
         other => jsonrpc_error(
             rpc_id,
@@ -1118,14 +1013,12 @@ mod tests {
         // Spelled out here, not derived from SSE_TOOLS, so exposing one of these
         // over SSE (or a new stdio tool) fails this test until it is decided.
         const NOT_OVER_SSE: &[&str] = &[
-            "repos_list",
             "repos_remove",
             "repos_prune",
             "get_daemon_logs",
             "get_index_status",
             "get_graph_health",
             "get_graph_stats",
-            "get_graph_json",
             "repo_languages",
             "get_architecture_brief",
             "get_subsystem_brief",

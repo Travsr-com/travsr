@@ -554,3 +554,27 @@ body:not(.ui-page) #brand .word {
 
 /* Changes: the rules card sits in its own slot so it can update alone. */
 .ch-slot { display: contents; }
+
+/* Shared browser application chrome. */
+.tsr-nav { padding:12px 24px 0; gap:12px; background:var(--tsr-surface); }
+.tsr-nav .tsr-brand span { font:700 18px var(--tsr-font-sans); letter-spacing:-.04em; }
+.tsr-nav .tsr-brand img { width:26px; height:26px; }
+.tsr-scope { color:var(--tsr-muted); font-size:12px; border-left:1px solid var(--tsr-border); padding-left:12px; }
+.tsr-nav .tsr-tabs { flex-basis:100%; flex-wrap:nowrap; overflow-x:auto; gap:8px; }
+.tsr-nav .tsr-tab { padding:10px 12px; border:0; border-radius:6px 6px 0 0; font-weight:500; }
+.tsr-nav .tsr-tab[aria-current=page] { box-shadow:inset 0 -2px var(--tsr-accent); }
+.tsr-nav select,.tsr-nav .tsr-search { min-height:32px; }
+body.ui-page { background:var(--tsr-bg); }
+body.ui-page .page { margin:auto; padding:24px; }
+body.ui-page h2,body.ui-page h3 { font-family:var(--tsr-font-sans); }
+body.ui-page .card .v { font-family:var(--tsr-font-sans); font-weight:600; }
+body.ui-page .btn { min-height:30px; }
+body.ui-page .page { min-width:0; overflow-wrap:anywhere; }
+@media(max-width:720px) {
+  .tsr-nav { padding:8px 12px 0; gap:8px; }
+  .tsr-nav .tsr-brand span { display:inline; }
+  .tsr-nav .tsr-tab { padding:9px; }
+  .tsr-nav .tsr-spacer { display:none; }
+  body.ui-page .page { padding:12px; }
+  body.ui-page .page table { display:block; overflow-x:auto; }
+}

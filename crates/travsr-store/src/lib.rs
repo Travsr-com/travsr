@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod federation;
 pub mod fts_tokenize;
 pub mod migration;
 pub mod registry;
@@ -1095,6 +1096,23 @@ pub trait Store {
             out.extend(self.iter_edges_from(src)?);
         }
         Ok(out)
+    }
+}
+
+/// Batched, read-only input to graph ranking algorithms.
+pub trait GraphReader {
+    /// Lookup nodes within the reader's identity space.
+    fn read_nodes(&self, ids: &[NodeId]) -> Result<Vec<Node>, StoreError>;
+    /// Read outgoing edges for a batch of node identities.
+    fn read_outgoing(&self, ids: &[NodeId]) -> Result<Vec<Edge>, StoreError>;
+}
+
+impl<S: Store> GraphReader for S {
+    fn read_nodes(&self, ids: &[NodeId]) -> Result<Vec<Node>, StoreError> {
+        self.get_nodes(ids)
+    }
+    fn read_outgoing(&self, ids: &[NodeId]) -> Result<Vec<Edge>, StoreError> {
+        self.iter_edges_from_batch(ids)
     }
 }
 
@@ -2353,6 +2371,16 @@ impl SqliteStore {
             owned.context("collecting file hashes")
         })()
         .map_err(|e| StoreError::Database(e.to_string()))
+    }
+
+    /// Return the indexed paths and hashes for supported package manifests.
+    pub fn package_manifest_hashes(&self) -> Result<Vec<(String, String)>, StoreError> {
+        let result = (|| -> AnyResult<Vec<(String, String)>> {
+            let mut statement = self.conn.prepare("SELECT path, sha256 FROM files WHERE path IN ('Cargo.toml', 'package.json', 'go.mod', 'pyproject.toml') OR path LIKE '%/Cargo.toml' OR path LIKE '%/package.json' OR path LIKE '%/go.mod' OR path LIKE '%/pyproject.toml' ORDER BY path")?;
+            let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })();
+        result.map_err(|error| StoreError::Database(error.to_string()))
     }
 
     pub fn get_file_hash(&self, path: &str) -> Result<Option<String>, StoreError> {
@@ -5499,6 +5527,49 @@ LIMIT ?4",
             Ok(out)
         })()
         .map_err(|e| StoreError::Database(e.to_string()))
+    }
+
+    /// Replace external semantic occurrences and their source manifest snapshot.
+    pub fn replace_external_references(
+        &mut self,
+        references: &[travsr_core::ExternalReference],
+    ) -> Result<(), StoreError> {
+        let manifests = self.package_manifest_hashes()?;
+        let value =
+            serde_json::json!({"references": references, "manifests": manifests}).to_string();
+        self.set_meta("external_references_v1", &value)
+    }
+
+    /// Read compiler-resolved occurrences; older indexes have none.
+    pub fn external_references(&self) -> Result<Vec<travsr_core::ExternalReference>, StoreError> {
+        let Some(value) = self.get_meta("external_references_v1")? else {
+            return Ok(Vec::new());
+        };
+        let value: serde_json::Value = serde_json::from_str(&value)
+            .map_err(|error| StoreError::Database(error.to_string()))?;
+        let references = if value.is_array() {
+            value
+        } else {
+            value["references"].clone()
+        };
+        serde_json::from_value(references).map_err(|error| StoreError::Database(error.to_string()))
+    }
+
+    /// Return the indexed manifest snapshot associated with external occurrences.
+    pub fn external_reference_manifests(
+        &self,
+    ) -> Result<Option<Vec<(String, String)>>, StoreError> {
+        let Some(value) = self.get_meta("external_references_v1")? else {
+            return Ok(None);
+        };
+        let value: serde_json::Value = serde_json::from_str(&value)
+            .map_err(|error| StoreError::Database(error.to_string()))?;
+        if value.is_array() {
+            return Ok(None);
+        }
+        serde_json::from_value(value["manifests"].clone())
+            .map(Some)
+            .map_err(|error| StoreError::Database(error.to_string()))
     }
 
     pub fn get_meta(&self, key: &str) -> Result<Option<String>, StoreError> {
