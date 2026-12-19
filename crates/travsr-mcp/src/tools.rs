@@ -10947,13 +10947,24 @@ fn overview_graph(
         // import-resolution pairs only. `resolved_dep_pairs` also folds in `ref/call`
         // edges, and a Phase A bare-name call collision (e.g. `settle()` resolving to
         // `bench/*.mjs:settle`) then surfaced as a ghost "imports" edge to pkg:bench.
-        let pairs = match store.file_import_pairs(provenance) {
+        let mut pairs = match store.file_import_pairs(provenance) {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!("overview_graph: file_import_pairs error: {e}");
                 vec![]
             }
         };
+        // Rust files link through calls, not imports that resolve to a file, so
+        // imports alone left a crate's drill with no edges at all. Compiler-resolved
+        // calls are added; the bare-name tree-sitter ones stay out, as above.
+        for source in ["lsif", "scip"] {
+            if provenance_allowed(provenance, source) {
+                match store.resolved_dep_pairs(source) {
+                    Ok(p) => pairs.extend(p),
+                    Err(e) => tracing::warn!("overview_graph: resolved_dep_pairs error: {e}"),
+                }
+            }
+        }
         package_drill_graph(&file_nodes, &pairs, path_prefix, token_budget)
     }
 }
@@ -15623,6 +15634,49 @@ mod tests {
         assert!(
             intra.is_some(),
             "intra-prefix edge must be emitted: {edges:?}"
+        );
+    }
+
+    // Rust files link through compiler-resolved calls, not imports that resolve
+    // to a file: those calls must give the drill its edges.
+    #[test]
+    fn package_drill_graph_emits_compiler_resolved_call_edges() {
+        use travsr_core::{Edge, EdgeKind, Node, VName};
+        let mut store = travsr_store::SqliteStore::open_in_memory().unwrap();
+        let file = |p: &str| Node::new(VName::new("", "", p, "rust", p), "file");
+        let func = |p: &str, s: &str| Node::new(VName::new("", "", p, "rust", s), "function");
+        let (fa, fb) = (file("crate/src/a.rs"), file("crate/src/b.rs"));
+        let (ca, cb) = (
+            func("crate/src/a.rs", "fn:a"),
+            func("crate/src/b.rs", "fn:b"),
+        );
+        for n in [&fa, &fb, &ca, &cb] {
+            store.put_node(n).unwrap();
+        }
+        store
+            .put_edge_lsif(&Edge::new(ca.id, cb.id, EdgeKind::RefCall))
+            .unwrap();
+        let raw = get_graph_json(
+            &store,
+            &GraphJsonParams {
+                query: "",
+                direction: "both",
+                depth: 2,
+                kind_filter: "",
+                provenance: "",
+                token_budget: 0,
+                mode: "overview",
+                path_prefix: "crate/src/",
+            },
+        );
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let edges = v["edges"].as_array().unwrap();
+        assert!(
+            edges
+                .iter()
+                .any(|e| e["source"] == "file:crate/src/a.rs"
+                    && e["target"] == "file:crate/src/b.rs"),
+            "a compiler-resolved call between two files must be a drill edge: {edges:?}"
         );
     }
 
