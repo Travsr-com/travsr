@@ -224,10 +224,8 @@ body.vscode-light .suggest { box-shadow: 0 12px 32px rgba(60, 40, 20, .14); }
   color: var(--tsr-muted); font: 11px var(--tsr-font-mono); text-align: right;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl;
 }
-body:not(.ui-page) #brand .word {
-  background: none; -webkit-text-fill-color: currentColor; color: var(--tsr-text);
-  font-family: var(--tsr-font-serif); font-weight: 400;
-}
+/* The page nav above already carries the logo; a second one stacked under it. */
+body:not(.ui-page) #brand { display: none; }
 
 /* ── Context explorer (pages.js contextView) ──────────────────────────── */
 .ctx-form .ctx-q { flex: 1 1 420px; min-width: 260px; }

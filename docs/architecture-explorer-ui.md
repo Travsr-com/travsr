@@ -83,3 +83,7 @@ For a workspace, launch with `--workspace <workspace-directory>`. Catalog scope 
 The final responsive layout reserves room for the minimap and refits after canvas size changes. For dense graphs on narrow mobile screens, it centers the selected node and its visible neighborhood, while Fit restores the complete graph. This behavior was checked on the 99-node LoadBalancer symbol-search view. Direct graph node and edge clicks opened their corresponding inspector panels.
 
 The final embedded optimized binary passed the browser script again. Global first render was 304 ms, LoadBalancer expansion 160 ms, exact main.go definition retrieval 26 ms, Travsr expansion 629 ms, and Kubernetes expansion 4,233 ms. The selected mobile neighborhood had seven visible nodes within the 99-node search graph. The Rust workspace execution path still displayed all four steps, all mobile route widths remained 390 px, and Chrome reported zero JavaScript exceptions.
+
+## Federated MCP follow-up
+
+The [federated architecture intelligence contract](architecture-intelligence-mcp.md) documents the shared MCP, CLI and HTTP connection queries, the isolated verification workspace and a recipe for recreating its four independent Git repositories. The [verification report](benchmarks/architecture-federation-evidence.md) captures the architecture retrieved by an initialized MCP client, observed coverage gaps, regression results and before-and-after performance measurements.

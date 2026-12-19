@@ -156,11 +156,18 @@ one of them, or leave it out to search all of them. Run `travsr init` there
 again after cloning another repo and the running server picks it up.
 
 Each member retains its own index. Workspace and global queries qualify graph
-identities by checkout and connect verified local package dependencies and
-compiler-resolved external Rust references. Versioned Go module dependencies
-also resolve to a registered checkout when its module, Git origin, release tag
-and indexed commit agree. The system graph distinguishes manifest dependencies
-from calls. Repositories can live anywhere:
+identities by checkout and connect a repository to another registered checkout
+it declares as a dependency: by path in Cargo, npm, Python (including
+`[tool.uv.sources]`), C# `ProjectReference`, PHP `composer.json` and Dart
+`pubspec.yaml`; by exact `groupId:artifactId` and version in Maven; and for Go
+modules when the module path, Git origin, release tag and indexed commit agree.
+Ruby, Gradle, sbt, Swift and C/C++ dependencies are not connected yet.
+
+Calls across repositories are compiler-resolved for Rust. For Go, TypeScript,
+JavaScript and Python they are source-syntax candidates (an import of the
+dependency plus a call through it), labeled `[source candidate]`. Other
+languages get the repository edge only. The system graph distinguishes
+manifest dependencies from calls. Repositories can live anywhere:
 
 ```bash
 travsr workspace create ~/systems/my-system

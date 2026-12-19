@@ -733,7 +733,7 @@ function renderGraph(bloomOriginId) {
     const rootId = _disambigRoot || (allNodes.find(nd => nd.root) || {}).id;
     const rootEl = rootId ? cy.getElementById(rootId) : null;
     if (n <= 25) {
-      cy.fit(cy.elements(), 55);
+      fitCapped(() => cy.fit(cy.elements(), 55));
     } else {
       const targetZoom = Math.max(0.18, Math.min(0.55, 12 / Math.sqrt(n)));
       cy.zoom(targetZoom);
@@ -1128,7 +1128,11 @@ function toggleEdgeKind(k) {
 }
 
 // ── Fit / zoom ─────────────────────────────────────────────────────────────────
-function fitView() { progZoom(() => cy.animate({ fit: { padding: 55 } }, { duration: 250 })); }
+// fit() zooms until the elements fill the panel, which blew two package tiles
+// or a three-node graph up to several times their size. Cap the zoom it picks.
+const FIT_MAX_ZOOM = 1.25;
+function fitCapped(fit) { const max = cy.maxZoom(); cy.maxZoom(FIT_MAX_ZOOM); fit(); cy.maxZoom(max); }
+function fitView() { progZoom(() => fitCapped(() => cy.animate({ fit: { padding: 55 } }, { duration: 250 }))); }
 function zoomBy(f) {
   progZoom(() => cy.animate({
     zoom: { level: cy.zoom() * f, renderedPosition: { x: cy.width() / 2, y: cy.height() / 2 } }
@@ -1977,7 +1981,7 @@ document.getElementById('main').addEventListener('pointermove', e => {
 new ResizeObserver(() => {
   sizeBgfx();
   cy.resize();
-  if (cy.nodes().length) progZoom(() => cy.fit(cy.elements(), 55));
+  if (cy.nodes().length) progZoom(() => fitCapped(() => cy.fit(cy.elements(), 55)));
 }).observe(document.getElementById('main'));
 
 // ── Utility ───────────────────────────────────────────────────────────────────
@@ -2275,8 +2279,18 @@ function setViewMode(isOverview) {
   const graphOnlyGroups = ['grp-direction', 'grp-depth', 'grp-spread', 'grp-layout', 'grp-edges', 'grp-fx'];
   graphOnlyGroups.forEach(id => {
     const el = document.getElementById(id);
-    if (el) el.style.visibility = isOverview ? 'hidden' : '';
+    if (el) el.style.display = isOverview ? 'none' : '';
   });
+}
+
+// Folder paths have no spaces to wrap at, so break them after a '/'.
+function wrapPath(s, max) {
+  const lines = [''];
+  s.split(/(?<=\/)/).forEach(part => {
+    const i = lines.length - 1;
+    if (lines[i] && lines[i].length + part.length > max) lines.push(part); else lines[i] += part;
+  });
+  return lines;
 }
 
 // Shelf-pack tiles into centred rows (ported from the mockup).
@@ -2286,8 +2300,11 @@ function packTiles(nodes) {
   const MAX_W = 220, MIN_W = 76;
   const scale = fc => Math.max(MIN_W, Math.round(MAX_W * Math.sqrt(fc / maxFc)));
   const sized = nodes.map(n => {
-    const w = scale(n.file_count || 1);
-    return { ...n, w, h: Math.round(w * 0.62) };
+    const s = scale(n.file_count || 1);
+    const lines = wrapPath(String(n.label || n.id), 26);
+    const w = Math.max(s, Math.round(Math.max(...lines.map(l => l.length)) * 7.5) + 24);
+    const h = Math.max(Math.round(s * 0.62), lines.length * 17 + 34);
+    return { ...n, w, h, text: lines.join('\n') };
   });
   sized.sort((a, b) => b.w - a.w); // largest first → better row utilisation
   // Row width follows the canvas shape, so many tiles fill a wide panel
@@ -2350,7 +2367,7 @@ function renderOverview(data, serverMode, pathPrefix) {
 
   if (!realNodes.length) {
     cy.add([{ data: { id: '__empty', label: 'No packages found.\nRun travsr init to index this repo.', kind: 'pkg', w: 240, h: 80 }, position: { x: 0, y: 0 } }]);
-    cy.layout({ name: 'preset' }).run(); cy.fit();
+    cy.layout({ name: 'preset' }).run(); fitCapped(() => cy.fit());
     renderBreadcrumb();
     return;
   }
@@ -2360,7 +2377,7 @@ function renderOverview(data, serverMode, pathPrefix) {
   packed.forEach(t => {
     cy.add({ data: {
       id: sid(t.id),
-      label: (t.label || t.id) + (t.file_count ? '\n' + t.file_count + ' files' : ''),
+      label: t.text + (t.file_count ? '\n' + t.file_count + (t.file_count === 1 ? ' file' : ' files') : ''),
       kind: t.kind || 'pkg',
       w: t.w, h: t.h, tile: 1, file_count: t.file_count || 0,
       // Real path preserved for drill-in (tilemapDrillIn reads this, not the id).
@@ -2388,7 +2405,7 @@ function renderOverview(data, serverMode, pathPrefix) {
   });
 
   cy.layout({ name: 'preset' }).run();
-  cy.fit(cy.elements(), 60);
+  fitCapped(() => cy.fit(cy.elements(), 60));
 
   // Double-tap (Cytoscape event) → drill into a tile; ghost nodes are read-only ports
   cy.off('dbltap', 'node');

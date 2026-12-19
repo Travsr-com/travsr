@@ -782,6 +782,7 @@ async fn rpc_handler(
 const SSE_TOOLS: &[&str] = &[
     "repos_list",
     "get_dependencies",
+    "get_repository_connection",
     "get_callers",
     "find_references",
     "find_pattern",

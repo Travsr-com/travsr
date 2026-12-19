@@ -452,6 +452,8 @@ pub fn parse(corpus: &str, abs_path: &Path, vname_path: &str) -> anyhow::Result<
 pub struct PackageUse {
     /// One-based source line.
     pub line: u32,
+    /// Zero-based byte column.
+    pub column: u32,
     /// Selector member, absent for the import declaration.
     pub member: Option<String>,
     /// Whether the selector is syntactically a call.
@@ -491,6 +493,7 @@ pub fn package_uses(
         }
         uses.push(PackageUse {
             line: import.start_position().row as u32 + 1,
+            column: import.start_position().column as u32,
             member: None,
             is_call: false,
         });
@@ -589,11 +592,12 @@ pub fn package_uses(
         });
         uses.push(PackageUse {
             line: member.start_position().row as u32 + 1,
+            column: member.start_position().column as u32,
             member: Some(member_name),
             is_call,
         });
     }
-    uses.sort_by_key(|site| site.line);
+    uses.sort_by_key(|site| (site.line, site.column));
     uses.dedup();
     Ok(uses)
 }
@@ -1352,6 +1356,16 @@ mod package_use_tests {
     use super::*;
 
     #[test]
+    fn retains_repeated_selectors_on_one_line() {
+        let source =
+            b"package main\nimport sdk \"example.com/sdk\"\nfunc run() { sdk.New(); sdk.New() }\n";
+        let sites = package_uses(source, "example.com/sdk", "sdk").unwrap();
+        assert_eq!(sites.len(), 3);
+        assert_eq!(sites[1].line, sites[2].line);
+        assert_ne!(sites[1].column, sites[2].column);
+    }
+
+    #[test]
     fn reports_import_and_written_selectors() {
         let source = b"package main\nimport sdk \"example.com/sdk\"\nvar client *sdk.Client\nfunc run() { sdk.New(); other.New(); client.Execute() }\n";
         let sites = package_uses(source, "example.com/sdk", "sdk").unwrap();
@@ -1360,21 +1374,25 @@ mod package_use_tests {
             vec![
                 PackageUse {
                     line: 2,
+                    column: 7,
                     member: None,
                     is_call: false
                 },
                 PackageUse {
                     line: 3,
+                    column: 16,
                     member: Some("Client".into()),
                     is_call: false
                 },
                 PackageUse {
                     line: 4,
+                    column: 17,
                     member: Some("New".into()),
                     is_call: true
                 },
                 PackageUse {
                     line: 4,
+                    column: 44,
                     member: Some("Client.Execute".into()),
                     is_call: true
                 },

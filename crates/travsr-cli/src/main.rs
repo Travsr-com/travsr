@@ -340,6 +340,15 @@ enum Command {
         workspace: Option<PathBuf>,
         /// Symbol or file name to start from. Mutually exclusive with --all.
         query: Option<String>,
+        /// Inspect evidence for a directed repository connection (source and target selectors).
+        #[arg(long, num_args = 2, conflicts_with_all = ["query", "all", "path"])]
+        connection: Option<Vec<String>>,
+        /// Offset into repository connection occurrences.
+        #[arg(long, requires = "connection", default_value = "0")]
+        offset: usize,
+        /// Maximum repository connection occurrences returned per page.
+        #[arg(long, requires = "connection", default_value = "100")]
+        limit: usize,
         /// Path hint to resolve ambiguity: a filename, relative path, directory,
         /// or path fragment (e.g. ppr.rs, crates/travsr-retrieval, retrieval).
         #[arg(long)]
@@ -1564,6 +1573,33 @@ async fn run(cli: Cli) -> Result<()> {
             context,
             format,
         } => pattern::run(&pattern, scope, fixed, context, format)?,
+        Command::Graph {
+            global,
+            workspace,
+            connection: Some(endpoints),
+            offset,
+            limit,
+            budget,
+            ..
+        } => {
+            anyhow::ensure!(
+                global || workspace.is_some(),
+                "--connection requires --global or --workspace"
+            );
+            let mut catalog = travsr_store::registry::catalog()?;
+            if let Some(root) = workspace.as_deref() {
+                catalog = travsr_store::workspace::scoped_catalog(root, catalog)?;
+            }
+            let mut args = serde_json::json!({"source_repo": endpoints[0], "target_repo": endpoints[1], "offset": offset, "limit": limit});
+            if budget > 0 {
+                args["token_budget"] = serde_json::json!(budget);
+            }
+            let connection =
+                travsr_mcp::browse_global_tool_call(&catalog, "get_repository_connection", args)
+                    .map_err(anyhow::Error::msg)?;
+            let payload: serde_json::Value = serde_json::from_str(&connection)?;
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        }
         Command::Graph {
             global,
             workspace,

@@ -29,7 +29,7 @@
     const css = getComputedStyle(document.body);
     return { text: css.getPropertyValue("--tsr-text").trim(), surface: css.getPropertyValue("--tsr-surface").trim(), muted: css.getPropertyValue("--tsr-muted").trim() };
   };
-  const graph = cytoscape({ container: canvas, minZoom: .005, maxZoom: 3, wheelSensitivity: .18, style: [] });
+  const graph = cytoscape({ container: canvas, minZoom: .005, maxZoom: 3, wheelSensitivity: .18, hideEdgesOnViewport: true, textureOnViewport: true, style: [] });
   function styleGraph() {
     const c = colors();
     graph.style([
@@ -107,16 +107,31 @@
     const { nodes, edges } = graphData();
     const ids = new Set(nodes.map(n => n.id));
     const seen = new Set();
+    const desiredEdges = [];
+    for (const e of edges) {
+      if (!ids.has(e.source) || !ids.has(e.target)) continue;
+      const key = "relationship-" + JSON.stringify([e.source, e.target, e.kind, e.provenance, e.evidence, e.site]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      desiredEdges.push({ ...e, id: key, category: classify(e) });
+    }
+    const topologyChanged = graph.nodes().length !== nodes.length || nodes.some(n => !graph.getElementById(n.id).length);
     graph.batch(() => {
-      graph.elements().remove();
-      graph.add(nodes.map(n => ({ data: n })));
-      graph.add(edges.filter(e => ids.has(e.source) && ids.has(e.target)).filter(e => {
-        const key = JSON.stringify([e.source, e.target, e.kind, e.provenance, e.evidence, e.site]);
-        if (seen.has(key)) return false; seen.add(key); return true;
-      }).map((e, i) => ({ data: { ...e, id: "relationship-" + i, category: classify(e) } })));
+      graph.edges().filter(e => !seen.has(e.id())).remove();
+      graph.nodes().filter(n => !ids.has(n.id())).remove();
+      for (const n of nodes) {
+        const existing = graph.getElementById(n.id);
+        if (existing.length) existing.data(n);
+        else graph.add({ data: n });
+      }
+      for (const e of desiredEdges) {
+        const existing = graph.getElementById(e.id);
+        if (existing.length) existing.data(e);
+        else graph.add({ data: e });
+      }
     });
     // Pack disconnected repositories separately from the dependency layers.
-    if (nodes.length && !state.children.size && !state.search) {
+    if (topologyChanged && nodes.length && !state.children.size && !state.search) {
       const connected = graph.nodes().filter(n => n.degree() > 0);
       const isolated = graph.nodes().difference(connected).sort((a, b) => a.data("label").localeCompare(b.data("label")));
       const columns = Math.max(2, Math.min(5, Math.ceil(Math.sqrt(isolated.length * 1.7))));
@@ -131,7 +146,10 @@
       const top = connected.length ? connected.boundingBox().y2 + 100 : 0;
       isolated.forEach((n, i) => n.position({ x: 100 + i % columns * 200, y: top + Math.floor(i / columns) * 100 }));
       graph.fit(undefined, 35);
-    } else if (graph.nodes().length) graph.layout({ name: "cose", animate: false, randomize: true, padding: 40, nodeRepulsion: 5000, idealEdgeLength: 100, nodeOverlap: 10, componentSpacing: 65, numIter: nodes.length > 300 ? 250 : 500 }).run();
+    } else if (topologyChanged && graph.nodes().length) {
+      const dense = nodes.length > 120 || desiredEdges.length > 400;
+      graph.layout({ name: "cose", animate: false, randomize: true, padding: 40, nodeRepulsion: 5000, idealEdgeLength: 100, nodeOverlap: 10, componentSpacing: 65, numIter: dense ? 180 : 500 }).run();
+    }
     filterGraph();
     renderTree();
     const partial = [state.base, state.search, ...state.children.values(), ...state.connections.values()].filter(Boolean).some(d => d.partial || d.truncated || d.truncated_by_budget);
@@ -215,18 +233,19 @@
       render(); selectNode(node);
       if (node.kind === "repository") {
         const related = state.base.edges.filter(e => e.source === node.id || e.target === node.id);
+        let changed = false;
         await Promise.allSettled(related.map(async e => {
           if (!e.evidence) return;
           const key = JSON.stringify([e.evidence.source, e.evidence.target]);
           if (state.connections.has(key)) return;
           try {
             const connection = await ui.api("/api/system-connection", { source: e.evidence.source, target: e.evidence.target });
-            if (generation === state.generation) state.connections.set(key, connection);
+            if (generation === state.generation) { state.connections.set(key, connection); changed = true; }
           } catch (error) {
-            if (generation === state.generation) state.connections.set(key, { sites: [], partial: true, error: error.message });
+            if (generation === state.generation) { state.connections.set(key, { sites: [], partial: true, error: error.message }); changed = true; }
           }
         }));
-        if (generation === state.generation) render();
+        if (generation === state.generation && changed) render();
       }
     } catch (error) { if (generation === state.generation) status.textContent = "Unable to expand " + node.label + " · " + error.message; }
     finally { if (generation === state.generation) { state.pending.delete(node.id); renderTree(); } }
@@ -327,13 +346,14 @@
       appendLocation(detail, { ...dest, path: dest.path || "", symbol: dest.label }, "Destination"); return;
     }
     const evidence = edge.evidence;
-    detail.append(el("h3", evidence.package + (evidence.version ? " " + evidence.version : "")), el("p", evidence.manifest + " → " + evidence.provider_manifest));
+    detail.append(el("h3", evidence.package ? evidence.package + (evidence.version ? " " + evidence.version : "") : "Compiler-resolved dependency"));
+    if (evidence.manifest) detail.append(el("p", evidence.manifest + " → " + evidence.provider_manifest));
     if (evidence.provider_commit) detail.append(el("p", "Provider commit " + evidence.provider_commit.slice(0, 12)));
     const message = el("p", "Loading indexed connection evidence…"); detail.append(message);
     try {
       const data = await ui.api("/api/system-connection", { source: evidence.source, target: evidence.target });
       if (seq !== detailSequence) return;
-      message.textContent = data.sites.length + " occurrences" + (data.partial ? " · Partial or stale coverage" : "");
+      message.textContent = (data.total_sites ?? data.sites.length) + " occurrences" + (data.truncated ? " · Showing " + data.sites.length : "") + (data.partial ? " · Partial or stale coverage" : "");
       for (const site of data.sites) {
         const card = el("div", null, "detail-card");
         card.append(el("strong", site.kind + " · " + (site.evidence === "lsif" ? "Compiler-resolved" : "Source syntax candidate")));

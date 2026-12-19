@@ -509,10 +509,23 @@ async fn system_connection(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let repos = scoped_registry(&state)
         .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-    let source = params.get("source").cloned().unwrap_or_default();
-    let target = params.get("target").cloned().unwrap_or_default();
+    let mut args = serde_json::Map::new();
+    for (key, value) in params {
+        let field = match key.as_str() {
+            "source" => "source_repo",
+            "target" => "target_repo",
+            other => other,
+        };
+        args.insert(field.to_owned(), serde_json::Value::String(value));
+    }
     let result = tokio::task::spawn_blocking(move || {
-        travsr_mcp::repository_connection(&repos, &source, &target)
+        let json = travsr_mcp::browse_global_tool_call(
+            &repos,
+            "get_repository_connection",
+            serde_json::Value::Object(args),
+        )
+        .map_err(anyhow::Error::msg)?;
+        serde_json::from_str(&json).map_err(anyhow::Error::from)
     })
     .await
     .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?

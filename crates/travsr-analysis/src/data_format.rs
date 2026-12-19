@@ -980,6 +980,8 @@ pub struct ManifestFacts {
     pub dependencies: Vec<LocalDependency>,
     /// Go module requirements without a replacement directive.
     pub go_requirements: Vec<GoRequirement>,
+    /// Maven `groupId:artifactId` dependencies pinned to a literal version.
+    pub maven_requirements: Vec<GoRequirement>,
     /// Cargo `version.workspace = true`: the version comes from the workspace root.
     pub version_inherited: bool,
     /// Cargo `[workspace.package].version`, for members that inherit it.
@@ -1269,6 +1271,163 @@ pub fn manifest_facts(name: &str, text: &str) -> anyhow::Result<ManifestFacts> {
                         path: PathBuf::from(path),
                         version: None,
                     });
+                }
+            }
+            Ok(facts)
+        }
+        "composer.json" => {
+            let doc: serde_json::Value = serde_json::from_str(text)?;
+            let text_of = |key: &str| {
+                doc.get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            };
+            let mut facts = ManifestFacts {
+                package: text_of("name"),
+                version: text_of("version"),
+                ..Default::default()
+            };
+            let paths: Vec<_> = doc
+                .get("repositories")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|repository| {
+                    repository.get("type").and_then(serde_json::Value::as_str) == Some("path")
+                })
+                .filter_map(|repository| repository.get("url")?.as_str())
+                .collect();
+            for kind in ["require", "require-dev"] {
+                for package in doc
+                    .get(kind)
+                    .and_then(serde_json::Value::as_object)
+                    .into_iter()
+                    .flat_map(|deps| deps.keys())
+                {
+                    for path in &paths {
+                        facts.dependencies.push(LocalDependency {
+                            package: package.clone(),
+                            path: PathBuf::from(path),
+                            version: None,
+                        });
+                    }
+                }
+            }
+            Ok(facts)
+        }
+        "pubspec.yaml" => {
+            let docs = YamlLoader::load_from_str(text)?;
+            let doc = docs.first().cloned().unwrap_or(Yaml::Null);
+            let mut facts = ManifestFacts {
+                package: doc["name"].as_str().map(str::to_owned),
+                version: doc["version"].as_str().map(str::to_owned),
+                ..Default::default()
+            };
+            for kind in ["dependencies", "dev_dependencies"] {
+                for (package, spec) in doc[kind].as_hash().into_iter().flatten() {
+                    if let (Some(package), Some(path)) = (package.as_str(), spec["path"].as_str()) {
+                        facts.dependencies.push(LocalDependency {
+                            package: package.to_owned(),
+                            path: PathBuf::from(path),
+                            version: None,
+                        });
+                    }
+                }
+            }
+            Ok(facts)
+        }
+        "pom.xml" => {
+            let mut reader = Reader::from_str(text);
+            reader.config_mut().trim_text(true);
+            let mut stack: Vec<String> = Vec::new();
+            let mut fields = std::collections::HashMap::new();
+            let mut dependency = std::collections::HashMap::new();
+            let mut facts = ManifestFacts::default();
+            loop {
+                match reader.read_event()? {
+                    Event::Start(e) => stack.push(xml_local_name(e.name())),
+                    Event::Text(e) => {
+                        let value = std::str::from_utf8(e.as_ref())?.trim().to_owned();
+                        match stack
+                            .iter()
+                            .map(String::as_str)
+                            .collect::<Vec<_>>()
+                            .as_slice()
+                        {
+                            ["project", "dependencies", "dependency", key] => {
+                                dependency.insert(key.to_string(), value);
+                            }
+                            ["project", _] | ["project", "parent", _] => {
+                                fields.entry(stack[1..].join("/")).or_insert(value);
+                            }
+                            _ => {}
+                        }
+                    }
+                    Event::End(_) => {
+                        if stack.len() == 3
+                            && stack[1] == "dependencies"
+                            && stack[2] == "dependency"
+                        {
+                            let field = |key: &str| dependency.get(key).cloned();
+                            if let (Some(group), Some(artifact), Some(version)) =
+                                (field("groupId"), field("artifactId"), field("version"))
+                            {
+                                if !version.contains("${") {
+                                    facts.maven_requirements.push(GoRequirement {
+                                        module: format!("{group}:{artifact}"),
+                                        version,
+                                    });
+                                }
+                            }
+                            dependency.clear();
+                        }
+                        stack.pop();
+                    }
+                    Event::Eof => break,
+                    _ => {}
+                }
+            }
+            let field = |key: &str| {
+                fields
+                    .get(key)
+                    .or_else(|| fields.get(&format!("parent/{key}")))
+                    .cloned()
+            };
+            if let (Some(group), Some(artifact)) = (field("groupId"), fields.get("artifactId")) {
+                facts.package = Some(format!("{group}:{artifact}"));
+            }
+            facts.version = field("version").filter(|version| !version.contains("${"));
+            Ok(facts)
+        }
+        n if n.ends_with(".csproj") => {
+            let mut reader = Reader::from_str(text);
+            let mut facts = ManifestFacts {
+                package: n.strip_suffix(".csproj").map(str::to_owned),
+                ..Default::default()
+            };
+            loop {
+                match reader.read_event()? {
+                    Event::Start(e) | Event::Empty(e)
+                        if xml_local_name(e.name()) == "ProjectReference" =>
+                    {
+                        if let Some(path) =
+                            packageref_attrs(&e).0.map(|path| path.replace('\\', "/"))
+                        {
+                            let package = Path::new(&path)
+                                .file_stem()
+                                .and_then(|stem| stem.to_str())
+                                .map(str::to_owned);
+                            if let Some(package) = package {
+                                facts.dependencies.push(LocalDependency {
+                                    package,
+                                    path: PathBuf::from(path),
+                                    version: None,
+                                });
+                            }
+                        }
+                    }
+                    Event::Eof => break,
+                    _ => {}
                 }
             }
             Ok(facts)
@@ -1977,6 +2136,52 @@ require github.com/single/dep v1.2.3
 #[cfg(test)]
 mod federation_tests {
     use super::*;
+
+    #[test]
+    fn composer_pubspec_csproj_and_pom_facts_are_read() {
+        let composer = manifest_facts(
+            "composer.json",
+            r#"{"name":"ex/app","repositories":[{"type":"path","url":"../sdk"},{"type":"vcs","url":"https://x"}],"require":{"ex/sdk":"*"}}"#,
+        )
+        .unwrap();
+        assert_eq!(composer.package.as_deref(), Some("ex/app"));
+        assert_eq!(composer.dependencies.len(), 1);
+        assert_eq!(composer.dependencies[0].package, "ex/sdk");
+        assert_eq!(composer.dependencies[0].path, PathBuf::from("../sdk"));
+        let pubspec = manifest_facts(
+            "pubspec.yaml",
+            "name: app\nversion: 1.0.0\ndependencies:\n  sdk:\n    path: ../sdk\n  http: ^1.0.0\n",
+        )
+        .unwrap();
+        assert_eq!(pubspec.package.as_deref(), Some("app"));
+        assert_eq!(pubspec.dependencies.len(), 1);
+        assert_eq!(pubspec.dependencies[0].path, PathBuf::from("../sdk"));
+        let csproj = manifest_facts(
+            "App.csproj",
+            r#"<Project><ItemGroup><ProjectReference Include="..\Sdk\Sdk.csproj" /><PackageReference Include="X" Version="1" /></ItemGroup></Project>"#,
+        )
+        .unwrap();
+        assert_eq!(csproj.package.as_deref(), Some("App"));
+        assert_eq!(csproj.dependencies.len(), 1);
+        assert_eq!(csproj.dependencies[0].package, "Sdk");
+        assert_eq!(
+            csproj.dependencies[0].path,
+            PathBuf::from("../Sdk/Sdk.csproj")
+        );
+        let pom = manifest_facts(
+            "pom.xml",
+            "<project><parent><groupId>com.ex</groupId><version>2.0</version></parent><artifactId>app</artifactId><dependencies><dependency><groupId>com.ex</groupId><artifactId>sdk</artifactId><version>1.0</version></dependency><dependency><groupId>com.ex</groupId><artifactId>var</artifactId><version>${v}</version></dependency></dependencies><build><plugins><plugin><groupId>p</groupId><artifactId>q</artifactId><version>1</version></plugin></plugins></build></project>",
+        )
+        .unwrap();
+        assert_eq!(pom.package.as_deref(), Some("com.ex:app"));
+        assert_eq!(pom.version.as_deref(), Some("2.0"));
+        let required: Vec<_> = pom
+            .maven_requirements
+            .iter()
+            .map(|r| (r.module.as_str(), r.version.as_str()))
+            .collect();
+        assert_eq!(required, [("com.ex:sdk", "1.0")]);
+    }
 
     #[test]
     fn inherited_cargo_version_and_uv_sources_are_read() {

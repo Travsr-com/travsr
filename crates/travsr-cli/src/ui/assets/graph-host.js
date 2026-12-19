@@ -161,8 +161,10 @@
       // fill and 8px label cut-off left a wide repo as bare edges.
       .selector('node[kind="pkg"]')
       .style({
-        "background-color": accent, "background-opacity": light ? 0.12 : 0.16,
-        "border-color": accent, "border-width": 2,
+        // An opaque card: through a tinted one the import lines drawn
+        // beneath it crossed the label.
+        "background-color": v("--tsr-surface", "#242424"), "background-opacity": 1,
+        "border-color": accent, "border-width": 1.5,
         color: v("--tsr-text", "#F0EBE6"), "min-zoomed-font-size": 0, "font-size": "13px",
         // Folder paths have no spaces to wrap at and spilled into neighbours.
         "text-overflow-wrap": "anywhere",

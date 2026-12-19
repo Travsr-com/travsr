@@ -1223,6 +1223,17 @@ pub(crate) fn resolve_repo_arg(
     let Some(name) = repo else {
         return Ok(None);
     };
+    if let Some(id) = travsr_store::federation::RepositoryId::parse(name) {
+        let mut matches: Vec<_> = repos
+            .iter()
+            .filter(|(key, db)| db.exists() && catalog.repository_id(key).as_ref() == Some(&id))
+            .map(|(key, _)| key)
+            .collect();
+        matches.sort();
+        if let Some(key) = matches.first() {
+            return Ok(Some((*key).clone()));
+        }
+    }
     let root_of = |db: &PathBuf| {
         let root = db.parent().and_then(std::path::Path::parent).unwrap_or(db);
         registry::strip_verbatim_prefix(&root.to_string_lossy()).into_owned()
@@ -1284,7 +1295,12 @@ pub fn browse_global_tool_call(
     tool: &str,
     args: serde_json::Value,
 ) -> Result<String, String> {
-    if !BROWSE_TOOLS.contains(&tool) && tool != "find_references" && tool != "get_snippets" {
+    if !BROWSE_TOOLS.contains(&tool)
+        && !matches!(
+            tool,
+            "find_references" | "get_snippets" | "get_repository_connection"
+        )
+    {
         return Err(format!("unknown tool: {tool}"));
     }
     let response = dispatch_global_tool(
@@ -1356,17 +1372,51 @@ pub(crate) fn dispatch_global_tool(
         );
     }
     let text = match tool_name {
+        "get_repository_connection" => {
+            let endpoint = |key: &str| {
+                resolve_repo_arg(catalog, args[key].as_str())
+                    .and_then(|repo| repo.ok_or_else(|| format!("missing {key}")))
+            };
+            let (source, target) = match (endpoint("source_repo"), endpoint("target_repo")) {
+                (Ok(source), Ok(target)) => (source, target),
+                (Err(message), _) | (_, Err(message)) => {
+                    return ok_response(id, repo_error_result(&message))
+                }
+            };
+            if source == target {
+                return ok_response(id, invalid_args_result("select two different repositories"));
+            }
+            let query = crate::federation::ConnectionQuery {
+                offset: args["offset"].as_u64().unwrap_or(0) as usize,
+                limit: args["limit"].as_u64().map(|n| n as usize),
+                token_budget: args["token_budget"].as_u64().map(|n| n as usize),
+                evidence: args["evidence"].as_str(),
+                source_path: args["source_path"].as_str(),
+                target_symbol: args["target_symbol"].as_str(),
+                source_symbol: args["source_symbol"].as_str(),
+                target_path: args["target_path"].as_str(),
+            };
+            match crate::federation::repository_connection_page(catalog, &source, &target, &query) {
+                Ok(value) => {
+                    return ok_response(
+                        id,
+                        serde_json::json!({"content": [{"type": "text", "text": value.to_string()}], "structuredContent": value}),
+                    )
+                }
+                Err(error) => return ok_response(id, repo_error_result(&error.to_string())),
+            }
+        }
         "get_dependencies" => {
             tools::get_dependencies_global(repos, args["file"].as_str().unwrap_or(""), repo_arg)
         }
         "get_callers" => tools::get_callers_global(
-            repos,
+            catalog,
             args["symbol"].as_str().unwrap_or(""),
             args["path"].as_str().filter(|s| !s.is_empty()),
             repo_arg,
         ),
         "find_references" => tools::find_references_global(
-            repos,
+            catalog,
             args["symbol"].as_str().unwrap_or(""),
             args["path"].as_str().filter(|s| !s.is_empty()),
             repo_arg,
@@ -1385,7 +1435,7 @@ pub(crate) fn dispatch_global_tool(
                 _ => tools::AnalysisMode::TreeSitter,
             };
             tools::get_blast_radius_global(
-                repos,
+                catalog,
                 args["file"].as_str().unwrap_or(""),
                 repo_arg,
                 mode,
@@ -1421,7 +1471,7 @@ pub(crate) fn dispatch_global_tool(
                     );
                 }
                 let path = tools::federated_execution_path(
-                    repos,
+                    catalog,
                     source,
                     sink,
                     source_repo.as_deref(),
@@ -1431,7 +1481,7 @@ pub(crate) fn dispatch_global_tool(
                 .unwrap_or_else(|| "Invalid execution path query".to_owned());
                 crate::sanitize::sanitize_for_mcp(&path)
             } else {
-                tools::get_execution_path_global(repos, source, sink, repo_arg, &OpenFilter)
+                tools::get_execution_path_global(catalog, source, sink, repo_arg, &OpenFilter)
             }
         }
         "get_context" => {
@@ -1614,6 +1664,27 @@ pub fn tools_list_global() -> serde_json::Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "get_repository_connection",
+                "description": "Inspect a directed repository dependency using the same evidence as the architecture explorer. Returns manifest declarations, version/commit, verified cross-repository compiler occurrences and explicitly marked Go source-syntax candidates. Start from get_graph_json mode=repositories. Paginate sites with next_offset; totals are computed before pagination. Repository selectors accept stable repository IDs or unambiguous names.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "source_repo": {"type": "string", "description": "Consumer repository ID or name"},
+                        "target_repo": {"type": "string", "description": "Provider repository ID or name"},
+                        "offset": {"type": "integer", "minimum": 0},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+                        "token_budget": {"type": "integer", "minimum": 256, "description": "Approximate site response budget; increase if a site cannot fit"},
+                        "evidence": {"type": "string", "enum": ["lsif", "source"]},
+                        "source_path": {"type": "string", "description": "Repository-relative path prefix"},
+                        "source_symbol": {"type": "string", "description": "Exact source caller signature or graph node ID"},
+                        "target_path": {"type": "string", "description": "Exact repository-relative target definition file"},
+                        "target_symbol": {"type": "string", "description": "Exact target signature or graph node ID of a resolved definition"}
+                    },
+                    "required": ["source_repo", "target_repo"],
                     "additionalProperties": false
                 }
             },
