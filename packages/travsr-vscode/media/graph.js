@@ -8,7 +8,7 @@
 const vscode = acquireVsCodeApi();
 
 // ── Palette helpers (canonical travsr-designer tokens) ────────────────────────
-const C = {
+const C_DARK = {
   fn:    '#86df86',   // green-300
   cls:   '#fcd053',   // gold-300
   file:  '#b3b3b3',   // ch-300
@@ -18,7 +18,18 @@ const C = {
   pkg:   '#ffb970',   // orange-300  — directory / package tiles
   err:   '#f4645a',   // red-400     — diagnostics: error
   warn:  '#fcd053',   // gold-300    — diagnostics: warning
+  ink:   '#ffffff',   // emphasis border: root, selection, search hit
 };
+// The same ramps a few steps darker, so kinds and emphasis read on the light
+// theme's cream canvas instead of fading into it.
+const C_LIGHT = {
+  fn: '#429429', cls: '#573700', file: '#4d4d4d', iface: '#705f54', vr: '#573700',
+  noise: '#b3b3b3', pkg: '#cf6a0a', err: '#cf3a2e', warn: '#573700', ink: '#1a1a1a',
+};
+let C = kindPalette();
+function kindPalette() {
+  return document.body.classList.contains('vscode-light') || document.body.classList.contains('vscode-high-contrast-light') ? C_LIGHT : C_DARK;
+}
 // Own-property lookup with a fallback. A plain-object map must never be indexed
 // directly by a graph-supplied kind: kinds like "constructor" (real, e.g. Java)
 // collide with Object.prototype members, so `map[kind] || fallback` returns the
@@ -36,6 +47,30 @@ function nodeShape(kind) {
 }
 function edgeColor(kind) {
   return fromMap({ calls: 'rgba(134,223,134,0.28)', imports: 'rgba(72,72,72,0.42)', reads: 'rgba(252,208,83,0.35)' }, kind, 'rgba(72,72,72,0.42)');
+}
+
+// Colours for the repository overview, read from the page's CSS tokens so it
+// follows the light and dark theme of either host.
+let OV = ovPalette();
+function ovPalette() {
+  const s = getComputedStyle(document.body);
+  const v = (n, f) => s.getPropertyValue(n).trim() || f;
+  // Cytoscape drops the alpha of an rgba() colour, so blend it onto the canvas.
+  const rgb = (c, under) => {
+    const m = c.match(/[\d.]+/g) || [];
+    const px = c[0] === '#' ? [1, 3, 5].map(i => parseInt(c.slice(i, i + 2), 16)) : m.slice(0, 3).map(Number);
+    const a = c[0] === '#' || m.length < 4 ? 1 : Number(m[3]);
+    return px.map((x, i) => x * a + (under ? under[i] : 0) * (1 - a));
+  };
+  const bg = rgb(v('--bg', '#141414'));
+  const css = (c, k = 1) => 'rgb(' + c.map((x, i) => Math.round(x * k + bg[i] * (1 - k))).join(',') + ')';
+  const fg = rgb(v('--fg', '#f6f1ed'), bg);
+  return {
+    bg: css(bg), card: css(rgb(v('--bg-elev', '#1a1a1a'), bg)), line: css(rgb(v('--border-mid', '#4d4d4d'), bg)),
+    edge: css(fg, 0.3), fg: css(fg), muted: css(rgb(v('--fg-subtle', '#8f7a6c'), bg)),
+    accent: css(rgb(v('--node', '#86df86'), bg)),
+    font: v('--font-ui', 'system-ui, sans-serif'), mono: v('--font-mono', 'monospace'),
+  };
 }
 
 // ── Cytoscape init ────────────────────────────────────────────────────────────
@@ -59,7 +94,7 @@ const cy = cytoscape({
         'transition-duration': '.15s',
     }},
     { selector: 'node[?root]', style: {
-        'background-opacity': 0.38, 'border-width': 3, 'border-color': '#ffffff',
+        'background-opacity': 0.38, 'border-width': 3, 'border-color': () => C.ink,
         // The seed node is capped at the same size as any hub, so without a
         // brighter name it looks like every other busy node in the picture.
         color: '#ffffff', 'font-size': '12px', 'font-weight': 'bold',
@@ -79,7 +114,7 @@ const cy = cytoscape({
         'border-color': '#fcd053', 'border-width': 1.5, opacity: 0.7, display: 'none',
     }},
     { selector: 'node[kind="file"]', style: {
-        width: 54, height: 30, 'font-size': '9.5px', 'border-radius': '4px',
+        width: 54, height: 30, 'font-size': '9.5px',
     }},
     // ── Repo-map LOD tile styles (P3) ────────────────────────────────────────
     { selector: 'node[kind="pkg"]', style: {
@@ -87,7 +122,7 @@ const cy = cytoscape({
         'text-valign': 'center', 'text-halign': 'center', 'text-margin-y': 0,
         'text-outline-width': 0,
         'background-opacity': 0.11, 'border-width': 1.5,
-        'border-color': C.pkg, color: C.pkg,
+        'border-color': () => C.pkg, color: () => C.pkg,
         shape: 'round-rectangle',
         'text-wrap': 'wrap',
         'text-max-width': e => Math.max(40, (e.data('w') || 80) - 16) + 'px',
@@ -111,13 +146,13 @@ const cy = cytoscape({
         'text-background-padding': '3px', 'text-outline-width': 0,
     }},
     { selector: 'node.node-search-hit', style: {
-        'border-width': 4, 'border-color': '#ffffff', 'border-opacity': 1,
+        'border-width': 4, 'border-color': () => C.ink, 'border-opacity': 1,
         'background-opacity': 0.6, 'z-index': 999,
     }},
     { selector: 'node.dimmed', style: { opacity: 0.10 }},
     { selector: 'node.softdim', style: { opacity: 0.22 }},
     { selector: 'node:selected', style: {
-        'background-opacity': 0.42, 'border-width': 3, 'border-color': '#ffffff',
+        'background-opacity': 0.42, 'border-width': 3, 'border-color': () => C.ink,
     }},
     // ── Live LSP diagnostics (#688) ──────────────────────────────────────────
     // Drawn as an outline rather than a border override so the kind-coloured
@@ -125,10 +160,10 @@ const cy = cytoscape({
     // by design — this is information, not decoration, so it does not pulse and
     // is not gated on the fx toggle.
     { selector: 'node.diag-warn', style: {
-        'outline-width': 2.5, 'outline-color': C.warn, 'outline-opacity': 0.85, 'outline-offset': 2,
+        'outline-width': 2.5, 'outline-color': () => C.warn, 'outline-opacity': 0.85, 'outline-offset': 2,
     }},
     { selector: 'node.diag-error', style: {
-        'outline-width': 3, 'outline-color': C.err, 'outline-opacity': 0.95, 'outline-offset': 2,
+        'outline-width': 3, 'outline-color': () => C.err, 'outline-opacity': 0.95, 'outline-offset': 2,
     }},
     { selector: 'node.hub', style: { 'border-width': 3.5, 'border-style': 'double' }},
     { selector: 'node.wave-1', style: { 'background-opacity': 0.44 }},
@@ -164,7 +199,7 @@ const cy = cytoscape({
     // Blast radius classes
     { selector: 'node.blast-root', style: {
         'background-color': '#fb923c', 'background-opacity': 0.46,
-        'border-width': 3, 'border-color': '#ffffff', color: '#ffd9b3',
+        'border-width': 3, 'border-color': () => C.ink, color: '#ffd9b3',
     }},
     { selector: 'node.blast-r1', style: {
         'background-color': '#fb923c', 'border-color': '#fb923c', 'background-opacity': 0.22, color: '#ffb970',
@@ -180,7 +215,42 @@ const cy = cytoscape({
         'line-style': 'dashed', 'line-dash-pattern': [10, 6], opacity: 1, width: 2,
     }},
     { selector: 'node.commit-flash', style: {
-        'border-color': '#ffffff', 'border-width': 3, 'background-opacity': 0.58,
+        'border-color': () => C.ink, 'border-width': 3, 'background-opacity': 0.58,
+    }},
+    // ── Repository overview (renderOverview) ─────────────────────────────────
+    { selector: 'node.ov', style: {
+        shape: 'round-rectangle', 'corner-radius': 6, width: 260, height: 44,
+        'background-color': () => OV.card, 'background-opacity': 1, opacity: 1,
+        'border-width': 1, 'border-style': 'solid', 'border-color': () => OV.line,
+        color: () => OV.fg, 'font-family': () => OV.font, 'font-size': '12px', 'font-weight': 'normal',
+        'text-valign': 'center', 'text-halign': 'center', 'text-margin-y': 0,
+        'text-wrap': 'wrap', 'text-max-width': '240px', 'line-height': 1.5,
+        'text-outline-width': 0, 'min-zoomed-font-size': 0,
+    }},
+    { selector: 'node.ov[?focus]', style: { 'border-width': 1.5, 'border-color': () => OV.accent, 'font-weight': 600 }},
+    { selector: 'node.ov[kind="ghost"]', style: { 'border-style': 'dashed', color: () => OV.muted }},
+    { selector: 'node.ov.ovhot', style: { 'border-color': () => OV.accent }},
+    { selector: 'node.ovnote', style: {
+        shape: 'rectangle', width: 1, height: 1, 'background-opacity': 0, 'border-width': 0, opacity: 1,
+        color: () => OV.muted, 'font-family': () => OV.font, 'font-size': '11px', 'font-weight': 600,
+        'text-transform': 'uppercase', 'text-valign': 'center', 'text-halign': 'center', 'text-margin-y': 0,
+        'text-outline-width': 0, 'min-zoomed-font-size': 0,
+    }},
+    { selector: 'node.ovnone', style: { 'text-transform': 'none', 'font-weight': 'normal' }},
+    { selector: 'node.ovmore', style: { 'text-transform': 'none', 'font-weight': 'normal', color: () => OV.accent }},
+    { selector: 'edge.ov', style: {
+        'curve-style': 'bezier', width: e => Math.min(4, 1 + Math.log2(e.data('n')) * 0.5),
+        'line-color': () => OV.edge, 'line-fill': 'solid', 'line-style': 'solid', opacity: 1,
+        'target-arrow-shape': 'triangle', 'target-arrow-color': () => OV.edge, 'arrow-scale': 0.8,
+        label: 'data(n)', 'font-family': () => OV.mono, 'font-size': '10px', color: () => OV.muted,
+        'text-background-color': () => OV.bg, 'text-background-opacity': 1,
+        'text-background-padding': '3px', 'text-background-shape': 'round-rectangle',
+    }},
+    // Leave a column card from its inner side, so a line never crosses the cards below it.
+    { selector: 'edge.ovin', style: { 'source-endpoint': '50% 0%', label: '', 'source-label': 'data(n)', 'source-text-offset': 28 }},
+    { selector: 'edge.ovout', style: { 'target-endpoint': '-50% 0%', label: '', 'target-label': 'data(n)', 'target-text-offset': 28 }},
+    { selector: 'edge.ov.ovhot', style: {
+        'line-color': () => OV.accent, 'target-arrow-color': () => OV.accent, color: () => OV.fg, 'z-index': 10,
     }},
   ],
   wheelSensitivity: 0.3, minZoom: 0.08, maxZoom: 8,
@@ -189,6 +259,8 @@ const cy = cytoscape({
   autoungrabify: false,
   boxSelectionEnabled: false,
 });
+new MutationObserver(() => { OV = ovPalette(); C = kindPalette(); cy.style().update(); })
+  .observe(document.body, { attributes: true, attributeFilter: ['class'] });
 
 // Cytoscape mishandles element ids that contain whitespace, backticks, '#' or
 // brackets. Synthesized external-symbol nodes carry a raw compiler signature in
@@ -497,6 +569,11 @@ function hideChipTip() {
 }
 
 // ── Build Cytoscape elements from filtered data ────────────────────────────────
+// A file graph (kind_filter=file) holds only files. A group box per file
+// would hold just that file and take over its edges and name; and its few,
+// small nodes can sit closer together and keep every name.
+function isFileGraph() { return allNodes.length > 0 && allNodes.every(n => n.kind === 'file'); }
+
 function buildElements() {
   let visNodes = allNodes.filter(n => {
     if (!varsOn && n.kind === 'var') return false;
@@ -535,9 +612,10 @@ function buildElements() {
   });
 
   const els = [];
+  const group = grouping && !isFileGraph();
 
   // Compound file group parents
-  if (grouping) {
+  if (group) {
     const files = new Set(visNodes.filter(n => n.path).map(n => n.path));
     files.forEach(f => {
       els.push({ data: { id: 'f::' + f, label: f.split('/').pop() || f, kind: 'group' } });
@@ -569,7 +647,7 @@ function buildElements() {
         pkg: n.package || '', score: n.score || 0, line: n.line || 0,
         hop: n.hop || 0, root: !!n.root, degree: d,
         w: n.kind === 'var' ? 42 : sz, h: n.kind === 'var' ? 18 : sz,
-        ...(grouping && n.path ? { parent: 'f::' + n.path } : {}),
+        ...(group && n.path ? { parent: 'f::' + n.path } : {}),
       },
       classes: (noiseOn && isNoise(n.path) ? 'noise ' : '') + (d >= 4 && !n.root ? 'hub' : ''),
       ...(isHidden ? { style: { display: 'none' } } : {}),
@@ -577,7 +655,7 @@ function buildElements() {
   });
 
   // Edges
-  if (grouping) {
+  if (group) {
     // Cross-file edges: aggregate by (srcFile, tgtFile, kind)
     const crossGroup = {};
     const intra = [];
@@ -623,8 +701,9 @@ function flowPositions() {
   const mul = _spreadMul || 1;
   const ROOT_X = 420, ROOT_Y = 320;
   const MAX_COL = 14;               // max nodes in one sub-column
-  const VSTEP   = Math.round(130 * mul);
-  const HOP_X   = Math.round(380 * mul); // x-distance per hop level
+  const files   = isFileGraph();
+  const VSTEP   = Math.round((files ? 64 : 130) * mul);
+  const HOP_X   = Math.round((files ? 285 : 380) * mul); // x-distance per hop level
   const SUB_X   = Math.round(260 * mul); // x-gap between sub-cols of the same hop
 
   const cols = {};
@@ -937,7 +1016,7 @@ function updateStatusBar() {
   // fade-in, so `:visible` read "0 nodes · 0 edges" whenever fx was on.
   // Filters hide elements with display/visibility, which is what to count.
   const shown = (els) => els.filter((el) => el.style('display') !== 'none' && el.style('visibility') !== 'hidden');
-  const nodes = shown(cy.nodes().not(':parent'));
+  const nodes = shown(cy.nodes().not(':parent').not('.ovnote'));
   const n = nodes.length;
   const e = shown(cy.edges()).length;
   const tokens = nodes.reduce((sum, nd) => {
@@ -998,10 +1077,18 @@ window.addEventListener('message', event => {
     renderDisambigBar();
     renderGraph(allNodes.find(n => n.root)?.id);
     renderBreadcrumb();
+    postView();
 
     if (msg.query) {
       document.getElementById('searchInput').value = msg.query;
     }
+  }
+
+  // The browser host restores a view from its history (Back, Forward, reload).
+  if (msg.command === 'restoreView') {
+    _navStack = msg.nav || [];
+    _ovFocus = msg.focus || null;
+    if (msg.reselect && _overviewActive) ovSelect(_ovFocus);
   }
 
   if (msg.command === 'freshness') {
@@ -1038,8 +1125,7 @@ function submitQuery(forceFetch) {
     return;
   }
 
-  // Switching from overview to symbol query: clear nav stack
-  if (_overviewActive) _navStack = [];
+  _navStack = [];
 
   const reqId = ++currentReqId;
   vscode.postMessage({ command: 'query', query, direction, depth, kind_filter: '', reqId });
@@ -1144,6 +1230,7 @@ const tip = document.getElementById('tip');
 
 cy.on('mouseover', 'node', evt => {
   if (evt.target.isParent()) return;
+  if (_overviewActive) { ovHover(evt.target); return; }
   const d = evt.target.data();
   const hop = d.hop !== undefined ? ' · hop ' + d.hop : '';
   tip.innerHTML = '<b>' + escHtml(d.label || '') + '</b>' +
@@ -1214,6 +1301,7 @@ cy.on('mousemove', evt => {
 });
 cy.on('mouseout', 'node', () => {
   tip.style.display = 'none';
+  if (_overviewActive) { cy.elements('.ovhot').removeClass('ovhot'); cy.container().style.cursor = ''; return; }
   clearTimeout(tip._wt1); clearTimeout(tip._wt2);
   cy.elements().removeClass('wave-1 wave-2 softdim');
   cy.nodes('.lbl-keep').removeClass('lbl-keep');
@@ -1229,6 +1317,7 @@ cy.on('mouseout', 'node', () => {
 
 cy.on('tap', 'node', evt => {
   if (evt.target.isParent()) return;
+  if (_overviewActive) { ovTap(evt.target); return; }
   const n = evt.target;
   cy.batch(() => {
     // Only dim non-parent nodes/edges — compound parents must stay visible so
@@ -1244,6 +1333,7 @@ cy.on('tap', 'node', evt => {
   if (FX.on && evt.renderedPosition) shock(evt.renderedPosition.x, evt.renderedPosition.y);
 });
 cy.on('tap', evt => {
+  if (_overviewActive) return;
   if (evt.target === cy) {
     cy.elements().removeClass('dimmed');
     document.getElementById('detail').classList.remove('open');
@@ -1364,7 +1454,10 @@ function exportJson() {
 
 function exportPng() {
   if (!cy.nodes().length) { flashBanner('no graph to export'); return; }
-  const dataUrl = cy.png({ full: true, scale: 2, bg: '#121212' });
+  // The overview's column titles name the panel's columns, not the picture's.
+  const titles = cy.nodes('.ovtitle').style('display', 'none');
+  const dataUrl = cy.png({ full: true, scale: 2, bg: OV.bg });
+  titles.removeStyle('display');
   vscode.postMessage({ command: 'exportPng', dataUrl });
 }
 
@@ -1424,6 +1517,7 @@ const LABEL_ZOOM = 1.15;
 const LABEL_LANDMARKS = 10;
 
 function labelableNodes() {
+  if (_overviewActive) return cy.collection();
   return cy.nodes().filter(n =>
     !n.isParent() && n.data('kind') !== 'pkg' && n.data('kind') !== 'ghost');
 }
@@ -1431,7 +1525,7 @@ function labelableNodes() {
 function applyLabelLod() {
   const ordinary = labelableNodes();
   if (ordinary.length === 0) return;
-  const showAll = cy.zoom() >= LABEL_ZOOM;
+  const showAll = cy.zoom() >= LABEL_ZOOM || isFileGraph();
 
   const landmarks = new Set();
   if (!showAll) {
@@ -1784,7 +1878,7 @@ function closePeek() {
 
 // ── Keyboard ───────────────────────────────────────────────────────────────────
 document.addEventListener('keydown', e => {
-  if (e.key === '/' && document.activeElement !== document.getElementById('searchInput')) {
+  if (e.key === '/' && !['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName)) {
     e.preventDefault();
     document.getElementById('searchInput').focus();
     return;
@@ -1805,7 +1899,7 @@ const bgfx = document.getElementById('bgfx');
 const bctx = bgfx.getContext('2d');
 
 const FX = {
-  on: !window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+  on: false,
   particles: [], dash: 0, frames: [], degraded: false,
 };
 
@@ -2015,7 +2109,7 @@ requestAnimationFrame(fxLoop);
 // of pan, node-drag, and tap. Cytoscape's mousemove-based hover/tooltip still fires.
 ;(function () {
   const el = document.getElementById('cy');
-  let drag = null;
+  let drag = null, ovLastTap = null;
 
   function graphXY(cx, cy_c) {
     const bb = el.getBoundingClientRect();
@@ -2027,7 +2121,7 @@ requestAnimationFrame(fxLoop);
     let hit = null, bestArea = Infinity;
     cy.nodes(':visible').not(':parent').forEach(n => {
       const pos = n.position();
-      const hw = (n.data('w') || 26) / 2, hh = (n.data('h') || 26) / 2;
+      const hw = (n.data('w') || n.width()) / 2, hh = (n.data('h') || n.height()) / 2;
       if (Math.abs(gx - pos.x) <= hw && Math.abs(gy - pos.y) <= hh) {
         const a = hw * hh;
         if (a < bestArea) { bestArea = a; hit = n; }
@@ -2042,9 +2136,9 @@ requestAnimationFrame(fxLoop);
     el.setPointerCapture(e.pointerId);
     const g = graphXY(e.clientX, e.clientY);
     const node = nodeAt(g.x, g.y);
-    drag = node
+    drag = node && node.grabbable()
       ? { kind: 'node', node, gx0: g.x, gy0: g.y, px0: node.position().x, py0: node.position().y, moved: false }
-      : { kind: 'pan',  cx0: e.clientX, cy0: e.clientY, pan0: { ...cy.pan() }, moved: false };
+      : { kind: 'pan', node, cx0: e.clientX, cy0: e.clientY, pan0: { ...cy.pan() }, moved: false };
   }, { passive: false });
 
   el.addEventListener('pointermove', e => {
@@ -2068,6 +2162,19 @@ requestAnimationFrame(fxLoop);
     const d = drag; drag = null;
     try { el.releasePointerCapture(e.pointerId); } catch (_) { /* noop */ }
     if (d.moved) return;
+
+    // Cytoscape never sees these clicks, so its tap and dbltap cannot drive
+    // the overview. The first click of a double-click re-focuses, which moves
+    // the node, so the second opens what the first one clicked.
+    if (_overviewActive) {
+      const prev = ovLastTap; ovLastTap = null;
+      if (prev && e.timeStamp - prev.t < 400) { if (prev.path) ovOpen(prev.path); return; }
+      if (d.node) {
+        ovLastTap = { t: e.timeStamp, path: d.node.hasClass('ov') && d.node.data('kind') !== 'ghost' ? d.node.data('ovPath') : null };
+        ovTap(d.node);
+      }
+      return;
+    }
 
     // Tap / click — replicate cy.on('tap', ...) since mousedown was suppressed.
     if (d.kind === 'node' && !d.node.isParent()) {
@@ -2259,200 +2366,309 @@ document.getElementById('btn-zoom-in').addEventListener('click', () => zoomBy(1.
 document.getElementById('btn-zoom-out').addEventListener('click', () => zoomBy(1 / 1.35));
 document.getElementById('btn-peek-close').addEventListener('click', closePeek);
 
-// ── P3: Repo-map LOD — overview tile map ──────────────────────────────────
+// ── P3: repository overview ───────────────────────────────────────────────
 
 // Navigation stack: [{label, mode, pathPrefix}] — top of stack = current drill level.
 // Empty = at repo root overview.
 let _navStack = [];
-let _overviewActive = false; // true when tilemap is showing instead of Cytoscape
+let _overviewActive = false; // true while the folder tree and focus graph show
 
-// Switch between Cytoscape canvas (symbol graph) and HTML tile map (overview).
+// Switch between the symbol graph and the overview (body.ov shows its panels).
 function setViewMode(isOverview) {
   _overviewActive = isOverview;
-  // Cytoscape handles both symbol graph and tile map — keep #cy always visible.
-  // Col-heads are absolutely positioned inside #main and overlay the tile map; hide them.
+  document.body.classList.toggle('ov', isOverview);
+  // A symbol's detail and source panels would cover the overview's columns.
+  if (isOverview) { document.getElementById('detail').classList.remove('open'); closePeek(); }
+  // Col-heads are absolutely positioned inside #main and would overlay the overview.
   ['colCallers', 'colRoot', 'colDeps'].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.style.display = isOverview ? 'none' : '';
   });
   // Graph-specific toolbar groups hidden in overview.
-  const graphOnlyGroups = ['grp-direction', 'grp-depth', 'grp-spread', 'grp-layout', 'grp-edges', 'grp-fx'];
+  const graphOnlyGroups = ['grp-direction', 'grp-depth', 'grp-spread', 'grp-layout', 'grp-toggles', 'grp-edges', 'grp-fx'];
   graphOnlyGroups.forEach(id => {
     const el = document.getElementById(id);
     if (el) el.style.display = isOverview ? 'none' : '';
   });
+  cy.resize();
 }
 
-// Folder paths have no spaces to wrap at, so break them after a '/'.
-function wrapPath(s, max) {
-  const lines = [''];
-  s.split(/(?<=\/)/).forEach(part => {
-    const i = lines.length - 1;
-    if (lines[i] && lines[i].length + part.length > max) lines.push(part); else lines[i] += part;
-  });
-  return lines;
-}
+// The overview: a folder tree of the packages (or, drilled in, the files) on
+// the left, and the selected folder's imports on the right, dependents in a
+// column before it and dependencies in a column after it.
+let _ov = null;
+let _ovFocus = null; // the folder to focus when the next overview arrives
+const OV_COL = 400, OV_ROW = 52, OV_CAP = 10;
 
-// Shelf-pack tiles into centred rows (ported from the mockup).
-// Sizes tiles proportionally to sqrt(file_count), normalised so the largest = maxW.
-function packTiles(nodes) {
-  const maxFc = Math.max(1, ...nodes.map(n => n.file_count || 1));
-  const MAX_W = 220, MIN_W = 76;
-  const scale = fc => Math.max(MIN_W, Math.round(MAX_W * Math.sqrt(fc / maxFc)));
-  const sized = nodes.map(n => {
-    const s = scale(n.file_count || 1);
-    const lines = wrapPath(String(n.label || n.id), 26);
-    const w = Math.max(s, Math.round(Math.max(...lines.map(l => l.length)) * 7.5) + 24);
-    const h = Math.max(Math.round(s * 0.62), lines.length * 17 + 34);
-    return { ...n, w, h, text: lines.join('\n') };
-  });
-  sized.sort((a, b) => b.w - a.w); // largest first → better row utilisation
-  // Row width follows the canvas shape, so many tiles fill a wide panel
-  // instead of stacking into a tall column that fit() shrinks until labels
-  // drop below min-zoomed-font-size. 640 stays the floor for few tiles.
-  const GAP = 50;
-  const area = sized.reduce((s, t) => s + (t.w + GAP) * (t.h + GAP + 14), 0);
-  const aspect = (cy && cy.width() && cy.height()) ? cy.width() / cy.height() : 1.6;
-  const MAXW = Math.max(640, Math.round(Math.sqrt(area * aspect)));
-  const rows = [[]], rws = [0];
-  sized.forEach(t => {
-    const last = rows.length - 1;
-    if (rws[last] + t.w + GAP > MAXW && rows[last].length) {
-      rows.push([]); rws.push(0);
-    }
-    rows[rows.length - 1].push(t);
-    rws[rws.length - 1] += t.w + GAP;
-  });
-  let y = 0; const out = [];
-  rows.forEach(row => {
-    const rowW = row.reduce((s, t) => s + t.w, 0) + GAP * (row.length - 1);
-    const rowH = Math.max(...row.map(t => t.h));
-    let x = -rowW / 2;
-    row.forEach(t => { out.push({ ...t, x: x + t.w / 2, y: y + rowH / 2 }); x += t.w + GAP; });
-    y += rowH + GAP + 14;
-  });
-  const totalH = y;
-  out.forEach(t => t.y -= totalH / 2);
-  return out;
-}
-
-// Render the repo-map or package-drill tile map using Cytoscape nodes (matches mockup design).
 function renderOverview(data, serverMode, pathPrefix) {
+  // A search left in the box would read as what the overview shows.
+  if (!_overviewActive) document.getElementById('searchInput').value = '';
   setViewMode(true);
-  const nodes = data.nodes || [];
-  const edges = data.edges || [];
-  const realNodes = nodes.filter(n => !n.ghost);
-  const ghostNodes = nodes.filter(n => n.ghost);
-
-  // Cytoscape uses element ids inside selectors, so a package-path id with
-  // whitespace / # / ()[] breaks the canvas the same way query mode did before
-  // sanitizeGraphIds. Map every tile/ghost id to a safe canvas handle; the real
-  // path stays in each tile's `_raw` payload, which drill-in navigation reads,
-  // so navigation is unaffected. No-op when all ids are already selector-safe.
-  const _ovMap = new Map();
-  let _ovC = 0;
-  const _ovUnsafe = /[\s`#()[\]]/;
-  const _ovNeedsMap = nodes.some(n => n && n.id != null && _ovUnsafe.test(String(n.id)));
-  const sid = (raw) => {
-    if (!_ovNeedsMap) return String(raw);
-    const key = String(raw);
-    let m = _ovMap.get(key);
-    if (m === undefined) { m = 'o' + _ovC++; _ovMap.set(key, m); }
-    return m;
+  // Opened straight on a folder (a link or a reload): its crumb still leads up.
+  if (serverMode === 'prefix' && !_navStack.length) _navStack = [{ label: pathPrefix.replace(/\/$/, ''), mode: 'overview', pathPrefix }];
+  const prev = _ov && _ov.serverMode === serverMode && _ov.pathPrefix === pathPrefix ? _ov : null;
+  const nodes = (data.nodes || []).filter(n => n && n.id != null);
+  const rel = n => serverMode === 'prefix' && n.path ? n.path.slice(pathPrefix.length)
+    : String(n.label || n.id).replace(/^(pkg|file):/, '');
+  const root = { name: '', path: '', kids: new Map(), node: null, parent: null };
+  nodes.filter(n => !n.ghost).forEach(n => {
+    let t = root;
+    rel(n).split('/').filter(Boolean).forEach(seg => {
+      if (!t.kids.has(seg)) t.kids.set(seg, { name: seg, path: t.path ? t.path + '/' + seg : seg, kids: new Map(), node: null, parent: t });
+      t = t.kids.get(seg);
+    });
+    t.node = n;
+  });
+  const index = new Map();
+  const walk = t => {
+    t.kids.forEach(k => {
+      // A folder holding nothing but one folder reads as one row: crates/travsr-cli.
+      while (!k.node && k.kids.size === 1) {
+        const only = k.kids.values().next().value;
+        Object.assign(k, { name: k.name + '/' + only.name, path: only.path, node: only.node, kids: only.kids });
+        k.kids.forEach(c => { c.parent = k; });
+      }
+      walk(k);
+    });
+    t.files = (t.node ? (t.node.file_count || 1) : 0) + [...t.kids.values()].reduce((s, k) => s + k.files, 0);
+    index.set(t.path, t);
   };
+  walk(root);
+  const byId = new Map(nodes.map(n => [n.id, n]));
+  const edges = (data.edges || []).filter(e => byId.has(e.source) && byId.has(e.target) && e.source !== e.target);
+  _ov = { serverMode, pathPrefix, root, index, byId, edges, rel,
+    expanded: prev ? prev.expanded : new Set(), showAll: false, active: 0, rows: [] };
 
   cy.elements().remove();
-  cy.off('dbltap', 'node');
-  cy.off('zoom.overview');
-
-  if (!realNodes.length) {
-    cy.add([{ data: { id: '__empty', label: 'No packages found.\nRun travsr init to index this repo.', kind: 'pkg', w: 240, h: 80 }, position: { x: 0, y: 0 } }]);
-    cy.layout({ name: 'preset' }).run(); fitCapped(() => cy.fit());
-    renderBreadcrumb();
+  document.getElementById('hint').style.display = 'none';
+  document.getElementById('ovFilter').placeholder = serverMode === 'prefix' ? 'Filter files' : 'Filter folders';
+  renderBreadcrumb();
+  if (!root.kids.size) {
+    document.getElementById('ovTree').innerHTML = '<div class="ov-empty">No folders indexed. Run travsr init in this repository.</div>';
+    document.getElementById('ovHead').innerHTML = '';
+    updateStatusBar();
     return;
   }
-
-  // Pack real tiles and add as Cytoscape nodes
-  const packed = packTiles(realNodes);
-  packed.forEach(t => {
-    cy.add({ data: {
-      id: sid(t.id),
-      label: t.text + (t.file_count ? '\n' + t.file_count + (t.file_count === 1 ? ' file' : ' files') : ''),
-      kind: t.kind || 'pkg',
-      w: t.w, h: t.h, tile: 1, file_count: t.file_count || 0,
-      // Real path preserved for drill-in (tilemapDrillIn reads this, not the id).
-      _raw: JSON.stringify({ id: t.id, label: t.label, file_count: t.file_count }),
-    }, position: { x: t.x, y: t.y } });
-  });
-
-  // Ghost port nodes positioned to the right
-  const span = packed.length ? Math.max(...packed.map(t => t.x + t.w / 2)) : 300;
-  ghostNodes.forEach((g, i) => {
-    cy.add({ data: { id: sid(g.id), label: g.label || g.id, kind: 'ghost', w: 110, h: 46 },
-             position: { x: span + 200, y: -60 + i * 96 } });
-  });
-
-  // Edges between tiles — width scales with import count
-  const edgeSeen = new Set();
-  edges.forEach(e => {
-    if (!e.source || !e.target) return;
-    const src = sid(e.source);
-    const tgt = sid(e.target);
-    const key = src + '->' + tgt;
-    if (edgeSeen.has(key)) return;
-    edgeSeen.add(key);
-    cy.add({ data: { id: key, source: src, target: tgt, kind: 'imports', wgt: e.count || 1 } });
-  });
-
-  cy.layout({ name: 'preset' }).run();
-  fitCapped(() => cy.fit(cy.elements(), 60));
-
-  // Double-tap (Cytoscape event) → drill into a tile; ghost nodes are read-only ports
-  cy.off('dbltap', 'node');
-  cy.on('dbltap', 'node', evt => {
-    const n = evt.target;
-    if (n.data('kind') === 'ghost') return; // ghost ports don't drill
-    try { tilemapDrillIn(JSON.parse(n.data('_raw') || '{}'), serverMode, pathPrefix); }
-    catch { /* ignore */ }
-  });
-
-  // Zoom-to-drill: zoom in past threshold → drill into closest tile;
-  // zoom out past threshold → go up one level (matches mockup lines 1002–1020)
-  cy.off('zoom.overview');
-  let _zoomTimer = null;
-  cy.on('zoom.overview', () => {
-    if (!_overviewActive) return;
-    clearTimeout(_zoomTimer);
-    _zoomTimer = setTimeout(() => {
-      const z = cy.zoom();
-      if (z > 1.9) {
-        // Find node closest to viewport centre and drill into it
-        const ext = cy.extent();
-        const cx = (ext.x1 + ext.x2) / 2, cy2 = (ext.y1 + ext.y2) / 2;
-        let closest = null, bestDist = Infinity;
-        cy.nodes().filter(n => n.data('kind') !== 'ghost').forEach(n => {
-          const p = n.position();
-          const d = Math.hypot(p.x - cx, p.y - cy2);
-          if (d < bestDist) { bestDist = d; closest = n; }
-        });
-        if (closest) {
-          try { tilemapDrillIn(JSON.parse(closest.data('_raw') || '{}'), serverMode, pathPrefix); }
-          catch { /* ignore */ }
-        }
-      } else if (z < 0.42 && _navStack.length > 0) {
-        // Go up one level in the breadcrumb stack
-        navigateTo(_navStack.length - 2); // -1 = root when stack has 1 entry
-      }
-    }, 200);
-  });
-
-  renderBreadcrumb();
-  updateStatusBar();
-  document.getElementById('hint').style.display = 'none';
-  // Trigger bloom on the largest tile for visual FX parity with the mockup
-  if (FX.on && packed.length) {
-    setTimeout(() => bloom(packed[0].id), 120);
+  let focus = _ovFocus && index.has(_ovFocus) ? _ovFocus : prev && index.has(prev.focus) ? prev.focus : null;
+  _ovFocus = null;
+  if (!focus) {
+    const degree = new Map();
+    edges.forEach(e => [e.source, e.target].forEach(id => degree.set(id, (degree.get(id) || 0) + 1)));
+    const best = [...index.values()].filter(t => t.node)
+      .sort((a, b) => (degree.get(b.node.id) || 0) - (degree.get(a.node.id) || 0) || b.files - a.files)[0];
+    focus = best ? best.path : root.kids.values().next().value.path;
   }
+  ovSelect(focus);
+}
+
+// A folder stands for everything under it, as its count in the tree does.
+function ovMembers(t) {
+  return (t.node ? [t.node] : []).concat(...[...t.kids.values()].map(ovMembers));
+}
+
+function ovSelect(path) {
+  const t = _ov.index.get(path);
+  if (!t) return;
+  if (_ov.focus !== path) _ov.showAll = false;
+  _ov.focus = path;
+  for (let p = t; p && p.path; p = p.parent) if (p.kids.size) _ov.expanded.add(p.path);
+  ovRenderTree(true);
+  ovRenderFocus();
+  postView();
+}
+
+// Tell the host which view settled, so the browser can keep it in its history.
+function postView() {
+  vscode.postMessage({ command: 'viewState', nav: _navStack, focus: _overviewActive ? _ov.focus : null });
+}
+
+function ovRenderTree(follow) {
+  const q = document.getElementById('ovFilter').value.trim().toLowerCase();
+  const matches = t => t.path.toLowerCase().includes(q) || [...t.kids.values()].some(matches);
+  const rows = [];
+  const walk = (t, depth) => [...t.kids.values()]
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .forEach(k => {
+      if (q && !matches(k)) return;
+      const open = k.kids.size > 0 && (!!q || _ov.expanded.has(k.path));
+      rows.push({ t: k, depth, open });
+      if (open) walk(k, depth + 1);
+    });
+  walk(_ov.root, 0);
+  _ov.rows = rows;
+  const sel = rows.findIndex(r => r.t.path === _ov.focus);
+  if (follow && sel >= 0) _ov.active = sel;
+  _ov.active = Math.max(0, Math.min(_ov.active, rows.length - 1));
+  const tree = document.getElementById('ovTree');
+  tree.innerHTML = rows.length ? rows.map((r, i) =>
+    '<div class="ov-row' + (r.t.path === _ov.focus ? ' sel' : '') + (i === _ov.active ? ' act' : '') + '"' +
+    ' role="treeitem" id="ovr' + i + '" data-i="' + i + '" aria-level="' + (r.depth + 1) + '"' +
+    ' aria-selected="' + (r.t.path === _ov.focus) + '"' + (r.t.kids.size ? ' aria-expanded="' + r.open + '"' : '') +
+    ' style="padding-left:' + (4 + r.depth * 16) + 'px" title="' + escHtml(r.t.path) + '">' +
+    '<span class="ov-chev' + (r.t.kids.size ? ' has' : '') + '" aria-hidden="true"></span>' +
+    '<span class="ov-name">' + escHtml(r.t.name) + '</span>' +
+    (r.t.kids.size || r.t.node.kind !== 'file' ? '<span class="ov-count">' + r.t.files + '</span>' : '') + '</div>').join('')
+    : '<div class="ov-empty">No folder matches.</div>';
+  tree.setAttribute('aria-activedescendant', rows.length ? 'ovr' + _ov.active : '');
+  const act = document.getElementById('ovr' + _ov.active);
+  if (act) act.scrollIntoView({ block: 'nearest' });
+}
+
+function ovToggle(i, open) {
+  const r = _ov.rows[i];
+  if (!r || !r.t.kids.size) return false;
+  if (open === r.open) return false;
+  if (open) _ov.expanded.add(r.t.path); else _ov.expanded.delete(r.t.path);
+  _ov.active = i;
+  ovRenderTree();
+  return true;
+}
+
+document.getElementById('ovTree').addEventListener('click', e => {
+  const row = e.target.closest('.ov-row');
+  if (!row) return;
+  const i = Number(row.dataset.i), r = _ov.rows[i];
+  _ov.active = i;
+  if (e.target.classList.contains('has')) { ovToggle(i, !r.open); return; }
+  if (r.t.kids.size) _ov.expanded.add(r.t.path);
+  ovSelect(r.t.path);
+});
+
+document.getElementById('ovTree').addEventListener('keydown', e => {
+  if (!_ov || !_ov.rows.length) return;
+  const i = _ov.active, r = _ov.rows[i];
+  const move = j => { _ov.active = Math.max(0, Math.min(j, _ov.rows.length - 1)); ovRenderTree(); };
+  if (e.key === 'ArrowDown') move(i + 1);
+  else if (e.key === 'ArrowUp') move(i - 1);
+  else if (e.key === 'Home') move(0);
+  else if (e.key === 'End') move(_ov.rows.length - 1);
+  else if (e.key === 'ArrowRight') { if (!ovToggle(i, true) && r.open) move(i + 1); }
+  else if (e.key === 'ArrowLeft') {
+    if (!ovToggle(i, false)) {
+      let j = i - 1;
+      while (j >= 0 && _ov.rows[j].depth >= r.depth) j--;
+      if (j >= 0) move(j);
+    }
+  } else if (e.key === 'Enter' || e.key === ' ') ovSelect(r.t.path);
+  else return;
+  e.preventDefault();
+});
+
+document.getElementById('ovFilter').addEventListener('input', () => {
+  if (!_ov) return;
+  _ov.active = 0;
+  ovRenderTree();
+});
+
+document.getElementById('ovFilter').addEventListener('keydown', e => {
+  if (!_ov) return;
+  if (e.key === 'ArrowDown') { e.preventDefault(); document.getElementById('ovTree').focus(); }
+  else if (e.key === 'Enter' && _ov.rows.length) ovSelect(_ov.rows[_ov.active].t.path);
+  else if (e.key === 'Escape') { e.target.value = ''; ovRenderTree(); }
+});
+
+function ovPlural(n, one, many) { return n + ' ' + (n === 1 ? one : many || one + 's'); }
+
+// Paths keep their tail: "…/travsr-plugin-host/src/phase_b".
+function ovShort(p) {
+  const segs = p.split('/');
+  while (segs.length > 1 && segs.join('/').length > 34) segs.shift();
+  return (segs.length < p.split('/').length ? '…/' : '') + segs.join('/');
+}
+
+function ovRenderFocus() {
+  const ov = _ov, t = ov.index.get(ov.focus);
+  const members = new Set(ovMembers(t).map(n => n.id));
+  const dents = new Map(), deps = new Map();
+  ov.edges.forEach(e => {
+    const out = members.has(e.source), into = members.has(e.target);
+    if (out === into) return;
+    const m = out ? deps : dents, other = out ? e.target : e.source;
+    m.set(other, (m.get(other) || 0) + (e.count || 1));
+  });
+  const files = ovMembers(t).reduce((s, n) => s + (n.file_count || 1), 0);
+  const isFile = !!(t.node && t.node.kind === 'file');
+
+  const head = document.getElementById('ovHead');
+  const open = ov.serverMode === 'prefix' ? (isFile ? 'Open file graph' : 'Open folder')
+    : (t.path === '(root)' ? '' : 'Open files');
+  head.innerHTML =
+    '<div class="ov-title"><span class="ov-path">' + escHtml(t.path) + '</span>' +
+    '<span class="ov-meta">' + ovPlural(dents.size, 'dependent') + ' · ' + ovPlural(deps.size, 'dependency', 'dependencies') +
+    (isFile ? '' : ' · ' + ovPlural(files, 'file')) + '</span></div>' +
+    (open ? '<button class="ov-btn" id="ovOpen" title="Double-click a node does the same">' + open + '</button>' : '');
+  const btn = document.getElementById('ovOpen');
+  if (btn) btn.addEventListener('click', () => ovOpen(t.path));
+
+  // The hovered card goes with the old elements, before its mouseout can hide the tip.
+  tip.style.display = 'none';
+  cy.elements().remove();
+  let n = 0;
+  const add = (data, x, y, cls) => {
+    const id = 'ov' + n++;
+    cy.add({ group: 'nodes', data: { id, ov: 1, ...data }, position: { x, y }, classes: cls, selectable: false, grabbable: false });
+    return id;
+  };
+  const card = (node, x, y) => {
+    const r = ov.rel(node);
+    // A folder outside the drill carries no file count of its own.
+    return add({ label: ovShort(r) + (node.kind === 'file' || node.ghost ? '' : '\n' + ovPlural(node.file_count || 1, 'file')),
+      kind: node.ghost ? 'ghost' : node.kind, ovPath: r, realId: node.id, path: node.kind === 'file' ? node.path : undefined }, x, y, 'ov');
+  };
+  const focusId = add({ label: ovShort(t.path) + (isFile ? '' : '\n' + ovPlural(files, 'file')),
+    kind: t.node ? t.node.kind : 'dir', ovPath: t.path, focus: 1, realId: t.node ? t.node.id : undefined,
+    path: isFile ? t.node.path : undefined }, 0, 0, 'ov');
+
+  const rowsOf = m => ov.showAll || m.size <= OV_CAP ? m.size : OV_CAP + 1;
+  const titleY = -((Math.max(rowsOf(dents), rowsOf(deps), 1) - 1) / 2) * OV_ROW - 44;
+  const column = (m, x, title, toFocus) => {
+    const list = [...m.entries()].filter(([id]) => ov.byId.has(id)).sort((a, b) => b[1] - a[1]);
+    const shown = ov.showAll ? list : list.slice(0, OV_CAP);
+    const more = list.length - shown.length;
+    const top = -((Math.max(rowsOf(m), 1) - 1) / 2) * OV_ROW;
+    add({ label: title, kind: 'region' }, x, titleY, 'ovnote ovtitle');
+    if (!list.length) add({ label: 'None', kind: 'region' }, x, 0, 'ovnote ovnone');
+    shown.forEach(([id, count], i) => {
+      const nid = card(ov.byId.get(id), x, top + i * OV_ROW);
+      cy.add({ group: 'edges', data: { id: 'ove' + n++, source: toFocus ? nid : focusId, target: toFocus ? focusId : nid, kind: 'imports', n: count }, classes: toFocus ? 'ov ovin' : 'ov ovout' });
+    });
+    if (more) add({ label: '+' + more + ' more', kind: 'region', more: 1, w: 90, h: 24 }, x, top + shown.length * OV_ROW, 'ovnote ovmore');
+  };
+  if (ov.edges.length) {
+    column(dents, -OV_COL, 'Dependents', true);
+    column(deps, OV_COL, 'Dependencies', false);
+  } else {
+    add({ label: 'No import edges between ' + (ov.serverMode === 'prefix' ? 'files here' : 'folders'), kind: 'region' }, 0, 64, 'ovnote ovnone');
+  }
+  cy.layout({ name: 'preset' }).run();
+  progZoom(() => fitCapped(() => cy.fit(cy.elements(), 48)));
+  updateStatusBar();
+}
+
+function ovOpen(path) {
+  const t = _ov.index.get(path);
+  if (!t || path === '(root)') return;
+  if (_ov.serverMode === 'prefix' && t.node && t.node.kind === 'file') {
+    tilemapDrillIn({ id: t.node.id, label: t.name }, 'prefix', _ov.pathPrefix);
+  } else {
+    tilemapDrillIn({ label: _ov.pathPrefix + t.path }, 'overview', _ov.pathPrefix);
+  }
+}
+
+function ovHover(n) {
+  if (!n.hasClass('ov') && !n.data('more')) return;
+  cy.container().style.cursor = 'pointer';
+  if (!n.hasClass('ov')) return;
+  n.addClass('ovhot');
+  n.connectedEdges().addClass('ovhot');
+  tip.innerHTML = '<b>' + escHtml(n.data('ovPath')) + '</b><div class="tip-hop">' +
+    (n.data('focus') ? 'double-click to open' : n.data('kind') === 'ghost' ? 'outside this folder' : 'click to focus · double-click to open') + '</div>';
+  tip.style.display = 'block';
+}
+
+function ovTap(n) {
+  if (n.data('more')) { _ov.showAll = true; ovRenderFocus(); return; }
+  if (n.hasClass('ov') && n.data('kind') !== 'ghost' && !n.data('focus')) ovSelect(n.data('ovPath'));
 }
 
 // Drill into a tile (from overview → package drill, or from package drill → file graph).
@@ -2460,7 +2676,7 @@ function tilemapDrillIn(tile, currentServerMode, currentPathPrefix) {
   if (currentServerMode === 'overview') {
     // Repo overview → package drill: show files inside this package
     const prefix = (tile.label || tile.id.replace(/^pkg:/, '')) + '/';
-    _navStack.push({ label: tile.label || tile.id, mode: 'overview', pathPrefix: currentPathPrefix });
+    _navStack.push({ label: tile.label || tile.id, mode: 'overview', pathPrefix: prefix });
     const reqId = ++currentReqId;
     vscode.postMessage({ command: 'query', query: '', direction, depth, kind_filter: '', mode: 'overview', path_prefix: prefix, reqId });
   } else if (currentServerMode === 'prefix') {
@@ -2477,7 +2693,7 @@ function tilemapDrillIn(tile, currentServerMode, currentPathPrefix) {
 // Render the breadcrumb nav from _navStack + the current view's label.
 function renderBreadcrumb() {
   const bc = document.getElementById('breadcrumb');
-  if (!_navStack.length && !_overviewActive) {
+  if (!_navStack.length) {
     bc.classList.remove('open');
     return;
   }
@@ -2489,7 +2705,7 @@ function renderBreadcrumb() {
   ];
 
   bc.innerHTML = items.map((item, i) => {
-    const isLast = i === items.length - 1 && !_overviewActive;
+    const isLast = i === items.length - 1;
     return (
       (i > 0 ? '<span class="bc-sep" aria-hidden="true">›</span>' : '') +
       '<span class="bc-crumb' + (isLast ? ' active' : '') + '"' +
@@ -2523,7 +2739,7 @@ function navigateTo(idx) {
     vscode.postMessage({ command: 'query', query: '', direction, depth, kind_filter: '', mode: 'overview', path_prefix: '', reqId });
   } else if (idx < _navStack.length) {
     const target = _navStack[idx];
-    _navStack = _navStack.slice(0, idx);
+    _navStack = _navStack.slice(0, idx + 1);
     const reqId = ++currentReqId;
     vscode.postMessage({ command: 'query', query: '', direction, depth, kind_filter: '', mode: target.mode, path_prefix: target.pathPrefix, reqId });
   }

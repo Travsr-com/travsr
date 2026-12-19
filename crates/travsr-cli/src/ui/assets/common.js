@@ -210,7 +210,7 @@ window.TravsrUi = (function () {
       pref("repo", repoSel.value);
       const u = new URL(location.href);
       u.searchParams.set("repo", repoSel.value);
-      u.searchParams.delete("selection");
+      for (const k of ["selection", "prefix", "focus"]) u.searchParams.delete(k);
       location.href = u.toString();
     });
     const themeSel = el("select", { id: "tsr-theme", "aria-label": "Theme" },
@@ -666,7 +666,7 @@ window.TravsrUi = (function () {
     let timer = null;
     let seq = 0;
 
-    function close() { list.hidden = true; items = []; active = -1; seq++; }
+    function close() { clearTimeout(timer); list.hidden = true; items = []; active = -1; seq++; }
     function highlight(i) {
       active = i;
       [...list.children].forEach((li, j) => li.classList.toggle("active", j === i));
@@ -731,7 +731,8 @@ window.TravsrUi = (function () {
       }, 180);
     });
     input.addEventListener("keydown", (e) => {
-      if (list.hidden) return;
+      // Enter before the list opened still cancels the lookup it would show.
+      if (list.hidden) { if (e.key === "Enter") close(); return; }
       if (e.key === "ArrowDown") { e.preventDefault(); highlight(Math.min(items.length - 1, active + 1)); }
       else if (e.key === "ArrowUp") { e.preventDefault(); highlight(Math.max(-1, active - 1)); }
       else if (e.key === "Escape") { e.preventDefault(); close(); }
