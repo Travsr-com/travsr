@@ -164,6 +164,14 @@ pub fn run(
     stats.travsrignore_scaffolded |= travsrignore_scaffolded;
     let elapsed = progress.elapsed();
     progress.finish();
+    if std::env::var("TRAVSR_DISABLE_REGISTRY").as_deref() != Ok("1") {
+        if let Err(e) = travsr_store::registry::all_entries() {
+            eprintln!(
+                "warning: indexed, but not registered, so `--global` and workspaces cannot \
+                 see this repo: {e:#}"
+            );
+        }
+    }
 
     // #893: a `.gitignore` entry cannot un-track a path git already holds, so on
     // a repo that committed `.travsr/` before this existed, `init_repo`'s

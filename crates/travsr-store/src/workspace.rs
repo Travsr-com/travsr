@@ -4,6 +4,7 @@
 //! its own `.travsr/graph.db` and registry entry; the manifest only lists the
 //! members by path relative to the folder, and holds no graph.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
@@ -11,39 +12,341 @@ use anyhow::Context as _;
 /// Where the manifest lives, relative to the workspace folder.
 pub const MANIFEST: &str = ".travsr/workspace.toml";
 
-/// The members listed in `root`'s manifest, as absolute paths. A member whose
-/// directory is gone is still listed; callers decide what a missing one means.
-pub fn read_members(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
+#[derive(Default)]
+struct Membership {
+    discovered: Vec<String>,
+    explicit: Vec<String>,
+    excluded: Vec<String>,
+    managed: bool,
+    member_ids: BTreeMap<String, String>,
+}
+
+fn read_manifest(root: &Path) -> anyhow::Result<Membership> {
     let path = root.join(MANIFEST);
     let text =
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let value: toml::Value =
         toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-    Ok(value
-        .get("members")
-        .and_then(toml::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(toml::Value::as_str)
-        .map(|m| root.join(m))
+    let strings = |key: &str| -> anyhow::Result<Vec<String>> {
+        match value.get(key) {
+            None if key != "members" => Ok(Vec::new()),
+            Some(toml::Value::Array(items)) => items
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .with_context(|| format!("invalid {key} entry in {}", path.display()))
+                })
+                .collect(),
+            _ => anyhow::bail!("invalid {key} array in {}", path.display()),
+        }
+    };
+    let member_ids = match value.get("member_ids") {
+        None => BTreeMap::new(),
+        Some(toml::Value::Table(entries)) => entries
+            .iter()
+            .map(|(path, id)| {
+                let id = id
+                    .as_str()
+                    .and_then(crate::federation::RepositoryId::parse)
+                    .context("invalid workspace repository identity")?;
+                Ok((path.clone(), id.as_str().to_owned()))
+            })
+            .collect::<anyhow::Result<_>>()?,
+        _ => anyhow::bail!("invalid workspace member_ids table"),
+    };
+    Ok(Membership {
+        member_ids,
+        discovered: strings("members")?,
+        explicit: strings("explicit_members")?,
+        excluded: strings("excluded_members")?,
+        managed: value
+            .get("managed")
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+fn normalize(root: &Path, member: &str) -> PathBuf {
+    let path = root.join(member);
+    path.canonicalize().unwrap_or(path)
+}
+
+fn member_locations(membership: &Membership) -> anyhow::Result<BTreeMap<String, PathBuf>> {
+    if membership.member_ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    Ok(crate::registry::all_entries()?
+        .into_values()
+        .filter_map(|entry| {
+            let identity = entry.repository_id().as_str().to_owned();
+            let root = entry.db_path.parent()?.parent()?.to_path_buf();
+            Some((identity, root))
+        })
         .collect())
 }
 
-/// Write `root`'s manifest listing `members` (paths relative to `root`).
-pub fn write_manifest(root: &Path, members: &[String]) -> anyhow::Result<()> {
-    let path = root.join(MANIFEST);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    }
-    let list = members
+fn member_location(
+    root: &Path,
+    membership: &Membership,
+    locations: &BTreeMap<String, PathBuf>,
+    member: &str,
+) -> PathBuf {
+    membership
+        .member_ids
+        .get(member)
+        .and_then(|id| locations.get(id))
+        .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone()))
+        .unwrap_or_else(|| normalize(root, member))
+}
+
+/// Read all members, including explicit repositories outside the workspace.
+pub fn read_members(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let membership = read_manifest(root)?;
+    let locations = member_locations(&membership)?;
+    let excluded: std::collections::HashSet<_> = membership
+        .excluded
         .iter()
-        .map(|m| format!("  {},\n", toml::Value::String(m.clone())))
-        .collect::<String>();
-    let text = format!(
-        "# Written by `travsr init` (RFC-031). Member repos, relative to this folder.\n\
-         # Run `travsr init` here again to pick up newly cloned repos.\nmembers = [\n{list}]\n"
+        .map(|m| normalize(root, m))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    Ok(membership
+        .discovered
+        .iter()
+        .chain(&membership.explicit)
+        .map(|m| member_location(root, &membership, &locations, m))
+        .filter(|path| !excluded.contains(path) && seen.insert(path.clone()))
+        .collect())
+}
+
+/// Return explicitly configured members, including legacy absolute entries.
+pub fn explicit_members(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    if !root.join(MANIFEST).exists() {
+        return Ok(Vec::new());
+    }
+    let membership = read_manifest(root)?;
+    let locations = member_locations(&membership)?;
+    Ok(membership
+        .explicit
+        .iter()
+        .chain(
+            membership
+                .discovered
+                .iter()
+                .filter(|m| Path::new(m).is_absolute()),
+        )
+        .map(|m| member_location(root, &membership, &locations, m))
+        .collect())
+}
+
+/// Whether the workspace was explicitly created as a repository collection.
+pub fn is_managed(root: &Path) -> anyhow::Result<bool> {
+    if !root.join(MANIFEST).exists() {
+        return Ok(false);
+    }
+    Ok(read_manifest(root)?.managed)
+}
+
+/// Return repository paths intentionally removed from discovery.
+pub fn excluded_members(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    if !root.join(MANIFEST).exists() {
+        return Ok(Vec::new());
+    }
+    Ok(read_manifest(root)?
+        .excluded
+        .iter()
+        .map(|m| normalize(root, m))
+        .collect())
+}
+
+/// Create an explicit empty workspace collection.
+pub fn create(root: &Path) -> anyhow::Result<()> {
+    update_manifest(root, |membership| {
+        anyhow::ensure!(!root.join(MANIFEST).exists(), "workspace already exists");
+        membership.managed = true;
+        Ok(())
+    })
+}
+
+fn update_manifest(
+    root: &Path,
+    update: impl FnOnce(&mut Membership) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let path = root.join(MANIFEST);
+    let directory = path.parent().context("workspace manifest has no parent")?;
+    std::fs::create_dir_all(directory)?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(directory.join("workspace.lock"))?;
+    fs2::FileExt::lock_exclusive(&lock)?;
+    let mut membership = if path.exists() {
+        read_manifest(root)?
+    } else {
+        Membership::default()
+    };
+    update(&mut membership)?;
+    let array = |items: Vec<String>| {
+        toml::Value::Array(items.into_iter().map(toml::Value::String).collect())
+    };
+    let value = toml::Value::Table(toml::map::Map::from_iter([
+        ("members".to_owned(), array(membership.discovered)),
+        ("explicit_members".to_owned(), array(membership.explicit)),
+        (
+            "member_ids".to_owned(),
+            toml::Value::Table(
+                membership
+                    .member_ids
+                    .into_iter()
+                    .map(|(path, id)| (path, toml::Value::String(id)))
+                    .collect(),
+            ),
+        ),
+        ("excluded_members".to_owned(), array(membership.excluded)),
+        (
+            "managed".to_owned(),
+            toml::Value::Boolean(membership.managed),
+        ),
+    ]));
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, toml::to_string_pretty(&value)?)?;
+    std::fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
+/// Replace discovered members while preserving explicit membership.
+pub fn write_manifest(root: &Path, members: &[String]) -> anyhow::Result<()> {
+    update_manifest(root, |membership| {
+        membership.explicit.extend(
+            membership
+                .discovered
+                .iter()
+                .filter(|m| Path::new(m).is_absolute())
+                .cloned(),
+        );
+        membership.explicit.sort();
+        membership.explicit.dedup();
+        membership.discovered = members.to_vec();
+        Ok(())
+    })
+}
+
+/// Add an indexed repository to a workspace.
+pub fn add_member(root: &Path, member: &Path) -> anyhow::Result<()> {
+    let member = member
+        .canonicalize()
+        .with_context(|| format!("locating {}", member.display()))?;
+    anyhow::ensure!(
+        member.join(".travsr/graph.db").is_file(),
+        "{} is not indexed; run travsr init there",
+        member.display()
     );
-    std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
+    let member = member
+        .to_str()
+        .context("repository path is not UTF-8")?
+        .to_owned();
+    let db = Path::new(&member).join(".travsr/graph.db");
+    drop(crate::SqliteStore::open_read_only(&db)?);
+    if std::env::var("TRAVSR_DISABLE_REGISTRY").as_deref() != Ok("1") {
+        crate::registry::register(&member, &db)?;
+        crate::registry::mark_indexed(&member)?;
+    }
+    let id = if std::env::var("TRAVSR_DISABLE_REGISTRY").as_deref() != Ok("1") {
+        crate::registry::all_entries()?
+            .get(crate::registry::strip_verbatim_prefix(&member).as_ref())
+            .map(|entry| entry.repository_id().as_str().to_owned())
+    } else {
+        None
+    };
+    update_manifest(root, |membership| {
+        if let Some(id) = id {
+            let previous: Vec<_> = membership
+                .member_ids
+                .iter()
+                .filter(|(path, existing)| *existing == &id && *path != &member)
+                .map(|(path, _)| path.clone())
+                .collect();
+            membership.explicit.retain(|path| !previous.contains(path));
+            for path in previous {
+                membership.member_ids.remove(&path);
+            }
+            membership.member_ids.insert(member.clone(), id);
+        }
+        membership
+            .excluded
+            .retain(|m| normalize(root, m) != Path::new(&member));
+        if !membership
+            .explicit
+            .iter()
+            .any(|m| normalize(root, m) == Path::new(&member))
+        {
+            membership.explicit.push(member);
+        }
+        Ok(())
+    })
+}
+
+/// Remove a member from the workspace manifest without changing its index.
+pub fn remove_member(root: &Path, member: &Path) -> anyhow::Result<()> {
+    let member = member
+        .canonicalize()
+        .unwrap_or_else(|_| member.to_path_buf());
+    update_manifest(root, |membership| {
+        let locations = member_locations(membership)?;
+        let removed: Vec<_> = membership
+            .discovered
+            .iter()
+            .chain(&membership.explicit)
+            .filter(|path| member_location(root, membership, &locations, path) == member)
+            .cloned()
+            .collect();
+        let before = membership.discovered.len() + membership.explicit.len();
+        membership.discovered.retain(|path| !removed.contains(path));
+        membership.explicit.retain(|path| !removed.contains(path));
+        for path in removed {
+            membership.member_ids.remove(&path);
+        }
+        anyhow::ensure!(
+            before != membership.discovered.len() + membership.explicit.len(),
+            "repository is not a workspace member"
+        );
+        let member = member
+            .to_str()
+            .context("repository path is not UTF-8")?
+            .to_owned();
+        if !membership.excluded.contains(&member) {
+            membership.excluded.push(member);
+        }
+        Ok(())
+    })
+}
+
+/// Filter a registry to the canonical members of one workspace.
+pub fn scoped_repos(
+    root: &Path,
+    repos: std::collections::HashMap<String, PathBuf>,
+) -> anyhow::Result<std::collections::HashMap<String, PathBuf>> {
+    let members: std::collections::HashSet<_> = read_members(root)?.into_iter().collect();
+    Ok(repos
+        .into_iter()
+        .filter(|(_, db)| {
+            db.parent().and_then(Path::parent).is_some_and(|root| {
+                members.contains(&root.canonicalize().unwrap_or_else(|_| root.to_path_buf()))
+            })
+        })
+        .collect())
+}
+
+/// Narrow a catalog while preserving repository identities.
+pub fn scoped_catalog(
+    root: &Path,
+    catalog: crate::federation::RepositoryCatalog,
+) -> anyhow::Result<crate::federation::RepositoryCatalog> {
+    use crate::federation::CatalogView;
+    let paths = scoped_repos(root, catalog.paths().clone())?;
+    Ok(catalog.restrict(paths))
 }
 
 /// The nearest folder at or above `start` holding a workspace manifest.
@@ -57,6 +360,34 @@ pub fn find_workspace_root(start: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_workspace_members_survive_refresh_and_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("collection");
+        let outside = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&outside).unwrap();
+        create(&root).unwrap();
+        update_manifest(&root, |manifest| {
+            manifest
+                .explicit
+                .push(outside.to_string_lossy().into_owned());
+            Ok(())
+        })
+        .unwrap();
+        write_manifest(&root, &[]).unwrap();
+        assert_eq!(
+            read_members(&root).unwrap(),
+            vec![outside.canonicalize().unwrap()]
+        );
+        remove_member(&root, &outside).unwrap();
+        assert!(read_members(&root).unwrap().is_empty());
+        assert!(is_managed(&root).unwrap());
+        assert_eq!(
+            excluded_members(&root).unwrap(),
+            vec![outside.canonicalize().unwrap()]
+        );
+    }
 
     #[test]
     fn manifest_round_trips_and_is_found_from_below() {

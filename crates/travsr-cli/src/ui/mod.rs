@@ -37,6 +37,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde::Serialize;
 use travsr_mcp::query::{self, StatusPayload, ToolPayload, ToolQueryArgs};
+use travsr_store::federation::{CatalogView, RepositoryCatalog};
 
 use crate::daemon_client;
 
@@ -47,6 +48,9 @@ mod terminal;
 
 const HEALTH_HTML: &str = include_str!("assets/health.html");
 const PAGES_HTML: &str = include_str!("assets/pages.html");
+const SYSTEM_HTML: &str = include_str!("assets/system.html");
+const SYSTEM_CSS: &str = include_str!("assets/system.css");
+const SYSTEM_JS: &str = include_str!("assets/system.js");
 const GRAPH_HTML: &str = include_str!("assets/graph.html");
 const SHELL_CSS: &str = include_str!("assets/shell.css");
 const NAV_CSS: &str = include_str!("assets/nav.css");
@@ -74,6 +78,7 @@ const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsa
                    form-action 'none'; frame-ancestors 'none'";
 
 struct UiState {
+    workspace: Option<PathBuf>,
     /// The repo `travsr ui` was started in, preselected in the picker.
     current: Option<NamedRepo>,
     /// Whether the Host-header check applies (loopback bind).
@@ -181,7 +186,14 @@ const FORCED_EXIT_CODE: i32 = 2;
 
 /// Start the server and block until Ctrl-C (or, with
 /// [`EXIT_ON_STDIN_EOF_ENV`] set, until stdin closes).
-pub async fn run(host: String, port: u16, allow_remote: bool, open: bool) -> anyhow::Result<()> {
+pub async fn run(
+    host: String,
+    port: u16,
+    allow_remote: bool,
+    open: bool,
+    global: bool,
+    workspace: Option<PathBuf>,
+) -> anyhow::Result<()> {
     let ip = parse_host(&host)?;
     if !ip.is_loopback() && !allow_remote {
         anyhow::bail!(
@@ -200,7 +212,20 @@ pub async fn run(host: String, port: u16, allow_remote: bool, open: bool) -> any
             name: repo_display_name(&root),
             root,
         });
+    let workspace = if global {
+        None
+    } else {
+        workspace.or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .and_then(|cwd| travsr_store::workspace::find_workspace_root(&cwd))
+        })
+    };
+    if let Some(root) = &workspace {
+        travsr_store::workspace::read_members(root)?;
+    }
     let state = Arc::new(UiState {
+        workspace,
         current,
         check_host: ip.is_loopback(),
         // A fresh random token per run; none at all under --allow-remote.
@@ -286,6 +311,15 @@ fn router(state: Arc<UiState>) -> Router {
         // Pages, one per extension webview.
         .route("/", get(|| async { asset(HTML, HEALTH_HTML) }))
         .route("/health", get(|| async { asset(HTML, HEALTH_HTML) }))
+        .route("/system", get(|| async { asset(HTML, SYSTEM_HTML) }))
+        .route(
+            "/assets/system.css",
+            get(|| async { asset(CSS, SYSTEM_CSS) }),
+        )
+        .route("/assets/system.js", get(|| async { asset(JS, SYSTEM_JS) }))
+        .route("/api/system-tool/:tool", get(system_tool))
+        .route("/api/system-graph", get(system_graph))
+        .route("/api/system-connection", get(system_connection))
         .route("/graph", get(|| async { asset(HTML, GRAPH_HTML) }))
         .route("/callers", get(|| async { asset(HTML, PAGES_HTML) }))
         .route("/dependencies", get(|| async { asset(HTML, PAGES_HTML) }))
@@ -436,6 +470,111 @@ struct RepoRow {
 #[derive(Serialize)]
 struct ReposResponse {
     repos: Vec<RepoRow>,
+    workspace: Option<String>,
+}
+
+fn scoped_registry(state: &UiState) -> anyhow::Result<RepositoryCatalog> {
+    let repos = travsr_store::registry::catalog()?;
+    match &state.workspace {
+        Some(root) => travsr_store::workspace::scoped_catalog(root, repos),
+        None => Ok(repos),
+    }
+}
+
+async fn system_tool(
+    State(state): State<Arc<UiState>>,
+    UrlPath(tool): UrlPath<String>,
+    Query(params): Query<BTreeMap<String, String>>,
+) -> Result<Json<ToolResponse>, ApiError> {
+    let repos = scoped_registry(&state)
+        .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    let args = serde_json::json!(params);
+    let name = tool.clone();
+    let text = tokio::task::spawn_blocking(move || {
+        travsr_mcp::browse_global_tool_call(&repos, &name, args)
+    })
+    .await
+    .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+    .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
+    Ok(Json(ToolResponse {
+        tool,
+        route: Route::Direct,
+        text,
+    }))
+}
+
+async fn system_connection(
+    State(state): State<Arc<UiState>>,
+    Query(params): Query<BTreeMap<String, String>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let repos = scoped_registry(&state)
+        .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    let mut args = serde_json::Map::new();
+    for (key, value) in params {
+        let field = match key.as_str() {
+            "source" => "source_repo",
+            "target" => "target_repo",
+            other => other,
+        };
+        args.insert(field.to_owned(), serde_json::Value::String(value));
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        let json = travsr_mcp::browse_global_tool_call(
+            &repos,
+            "get_repository_connection",
+            serde_json::Value::Object(args),
+        )
+        .map_err(anyhow::Error::msg)?;
+        serde_json::from_str(&json).map_err(anyhow::Error::from)
+    })
+    .await
+    .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+    .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error.to_string()))?;
+    Ok(Json(result))
+}
+
+async fn system_graph(
+    State(state): State<Arc<UiState>>,
+    Query(params): Query<BTreeMap<String, String>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let repos = scoped_registry(&state)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let query = params.get("query").cloned().unwrap_or_default();
+    let repo = params.get("repo").cloned();
+    let mode = params.get("mode").cloned().unwrap_or_else(|| {
+        if query.is_empty() {
+            "repositories".into()
+        } else {
+            String::new()
+        }
+    });
+    let prefix = params.get("path_prefix").cloned().unwrap_or_default();
+    let depth = params
+        .get("depth")
+        .and_then(|v| v.parse::<u8>().ok())
+        .unwrap_or(2)
+        .clamp(1, 4);
+    let provenance = params.get("provenance").cloned().unwrap_or_default();
+    let result = tokio::task::spawn_blocking(move || {
+        let data = travsr_mcp::get_graph_json_global(
+            &repos,
+            repo.as_deref(),
+            &travsr_mcp::GraphJsonParams {
+                mode: &mode,
+                path_prefix: &prefix,
+                depth,
+                provenance: &provenance,
+                token_budget: 24000,
+                query: &query,
+                ..Default::default()
+            },
+        );
+        serde_json::from_str(&data)
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(result))
 }
 
 /// Every repo the page may open: the registry's entries plus the one `travsr
@@ -444,20 +583,20 @@ struct ReposResponse {
 /// a path of its choosing.
 fn known_repos(state: &UiState) -> Vec<NamedRepo> {
     let mut roots: Vec<PathBuf> = Vec::new();
-    if let Ok(entries) = travsr_store::registry::all_entries() {
-        for (_, entry) in entries {
-            // A registry entry whose index is gone (a deleted checkout, a test's
-            // temp dir) has nothing to show; `travsr repos --prune` drops them.
-            if !entry.db_path.is_file() {
+    if let Ok(entries) = scoped_registry(state) {
+        for db in entries.paths().values() {
+            if !db.is_file() {
                 continue;
             }
-            if let Some(root) = entry.db_path.parent().and_then(Path::parent) {
+            if let Some(root) = db.parent().and_then(Path::parent) {
                 roots.push(root.to_path_buf());
             }
         }
     }
-    if let Some(cur) = &state.current {
-        roots.push(cur.root.clone());
+    if state.workspace.is_none() {
+        if let Some(cur) = &state.current {
+            roots.push(cur.root.clone());
+        }
     }
     name_repos(roots)
 }
@@ -547,7 +686,10 @@ async fn repos(State(state): State<Arc<UiState>>) -> Json<ReposResponse> {
             name: r.name,
         })
         .collect();
-    Json(ReposResponse { repos: rows })
+    Json(ReposResponse {
+        repos: rows,
+        workspace: state.workspace.as_ref().map(|p| p.display().to_string()),
+    })
 }
 
 #[derive(Debug)]
@@ -813,6 +955,33 @@ async fn tool(
     // indexed (resolving one would 404 exactly when the listing is most
     // useful).
     if tool == "repos_list" {
+        if state.workspace.is_some() {
+            let repos = scoped_registry(&state)
+                .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+            let mut rows: Vec<_> = repos
+                .paths()
+                .iter()
+                .map(|(name, db)| {
+                    format!(
+                        "{}\t{}\t{}\t{}",
+                        travsr_store::registry::display_name(name),
+                        db.display(),
+                        usize::from(db.is_file()),
+                        if db.is_file() {
+                            "indexed"
+                        } else {
+                            "index_missing"
+                        }
+                    )
+                })
+                .collect();
+            rows.sort();
+            return Ok(Json(ToolResponse {
+                tool,
+                route: Route::Direct,
+                text: rows.join("\n"),
+            }));
+        }
         let payload = tokio::task::spawn_blocking(|| {
             let store = travsr_store::SqliteStore::open_in_memory()?;
             anyhow::Ok(query::tool_query(
@@ -932,6 +1101,7 @@ mod tests {
 
     fn app() -> Router {
         router(Arc::new(UiState {
+            workspace: None,
             current: None,
             check_host: true,
             action_token: Some("test-token".into()),
@@ -1187,6 +1357,7 @@ mod tests {
     #[tokio::test]
     async fn allow_remote_turns_actions_off() {
         let remote = router(Arc::new(UiState {
+            workspace: None,
             current: None,
             check_host: false,
             action_token: None,
@@ -1205,6 +1376,7 @@ mod tests {
     #[tokio::test]
     async fn every_page_in_the_nav_is_served() {
         for page in [
+            "/system",
             "/health",
             "/architecture",
             "/graph",
@@ -1247,7 +1419,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_asset_a_page_references_is_served() {
-        for html in [HEALTH_HTML, PAGES_HTML, GRAPH_HTML] {
+        for html in [HEALTH_HTML, PAGES_HTML, GRAPH_HTML, SYSTEM_HTML] {
             for part in html.split("\"/assets/").skip(1) {
                 let name = part.split('"').next().unwrap_or_default();
                 let resp = get_with_host(&format!("/assets/{name}"), "localhost").await;
@@ -1286,7 +1458,9 @@ mod tests {
 
     #[tokio::test]
     async fn non_loopback_bind_needs_allow_remote() {
-        let err = run("0.0.0.0".into(), 0, false, false).await.unwrap_err();
+        let err = run("0.0.0.0".into(), 0, false, false, false, None)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("--allow-remote"), "{err}");
     }
 
@@ -1294,7 +1468,7 @@ mod tests {
     async fn port_in_use_is_reported_plainly() {
         let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = held.local_addr().unwrap().port();
-        let err = run("127.0.0.1".into(), port, false, false)
+        let err = run("127.0.0.1".into(), port, false, false, false, None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("already in use"), "{err}");

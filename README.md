@@ -155,8 +155,33 @@ members, and one MCP server for all of them, `travsr mcp --stdio --workspace
 one of them, or leave it out to search all of them. Run `travsr init` there
 again after cloning another repo and the running server picks it up.
 
-The members' graphs are not merged, so a repo's answers are the same whether
-you open it alone or through the workspace, and no edges cross between repos.
+Each member retains its own index. Workspace and global queries qualify graph
+identities by checkout and connect a repository to another registered checkout
+it declares as a dependency: by path in Cargo, npm, Python (including
+`[tool.uv.sources]`), C# `ProjectReference`, PHP `composer.json` and Dart
+`pubspec.yaml`; by exact `groupId:artifactId` and version in Maven; and for Go
+modules when the module path, Git origin, release tag and indexed commit agree.
+Ruby, Gradle, sbt, Swift and C/C++ dependencies are not connected yet.
+
+Calls across repositories are compiler-resolved for Rust. For Go, TypeScript,
+JavaScript and Python they are source-syntax candidates (an import of the
+dependency plus a call through it), labeled `[source candidate]`. Other
+languages get the repository edge only. The system graph distinguishes
+manifest dependencies from calls. Repositories can live anywhere:
+
+```bash
+travsr workspace create ~/systems/my-system
+travsr workspace add ~/projects/frontend --workspace ~/systems/my-system
+travsr workspace add ~/services/backend --workspace ~/systems/my-system
+travsr graph --workspace ~/systems/my-system --format json
+travsr ui --workspace ~/systems/my-system --open
+```
+
+Use `travsr workspace clone <git-url> <destination> --workspace <dir>` to clone
+and index a Git repository, optionally with `--revision <commit-or-ref>`.
+`travsr graph --global` and the browser's System graph page show all registered
+repositories; `travsr mcp --stdio --global` exposes the same scope.
+
 `travsr status` in the folder reports each member; commands that act on one
 index (`fsck`, `embed`, `daemon`) ask you to run them inside a member. Linked
 worktrees are listed but not initialized, and source files outside every
@@ -358,6 +383,9 @@ travsr pattern <regex>               Graph-scoped text search for what the graph
 travsr index                         Index without installing hooks or registering the repo
 travsr graph <query>                 Show dependency graph for a symbol or file
 travsr graph --all                   Show graph for the entire indexed repository
+travsr graph --global                Show the registered repository dependency graph
+travsr graph --workspace <dir>       Show the dependency graph of a workspace
+travsr workspace --help              Create, add, clone, remove, or list repository collections
 travsr mcp --stdio                   Start the MCP stdio server (single-repo, cwd-based)
 travsr mcp --stdio --global          Start the MCP stdio server (all registered repos)
 travsr mcp --stdio --workspace <dir> Start the MCP stdio server (the repos of one workspace)

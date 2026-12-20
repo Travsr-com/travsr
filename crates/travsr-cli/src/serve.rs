@@ -53,25 +53,29 @@ pub async fn run(host: String, port: u16, tenants_dir: PathBuf) -> anyhow::Resul
                 continue;
             }
 
-            if let Some(db_path) = tenant_db(&path) {
-                let mut repos = HashMap::new();
-                // Use the tenant_id as the single repo name.
-                repos.insert(tenant_id.clone(), db_path);
-                tenant_repos.insert(tenant_id.clone(), repos);
-                tracing::info!(tenant = %tenant_id, "registered tenant");
-            } else if path.join(".travsr/graph.db").exists() {
-                tracing::warn!(
+            let canonical_tenants = tenants_dir.canonicalize()?;
+            let canonical_tenant = path.canonicalize()?;
+            if canonical_tenant.parent() != Some(canonical_tenants.as_path())
+                || entry.file_type()?.is_symlink()
+            {
+                tracing::warn!(tenant = %tenant_id, "tenant directory escapes catalog");
+                continue;
+            }
+            // One tenant's bad catalog skips that tenant, as above, not the server.
+            let repos = match tenant_catalog(&path, &tenant_id) {
+                Ok(repos) => repos,
+                Err(error) => {
+                    tracing::warn!(tenant = %tenant_id, %error, "skipping tenant directory");
+                    continue;
+                }
+            };
+            if !repos.is_empty() {
+                tracing::info!(
                     tenant = %tenant_id,
-                    path = %path.display(),
-                    "skipping tenant directory: it is not a git checkout, so its graph.db \
-                     would choose which directory the server reads files from"
+                    repositories = repos.len(),
+                    "registered tenant"
                 );
-            } else {
-                tracing::debug!(
-                    tenant = %tenant_id,
-                    path = %path.display(),
-                    "tenant directory has no .travsr/graph.db, skipped"
-                );
+                tenant_repos.insert(tenant_id, repos);
             }
         }
     } else {
@@ -132,7 +136,46 @@ pub async fn run(host: String, port: u16, tenants_dir: PathBuf) -> anyhow::Resul
 /// would then decide which directory the server reads (#1140 review).
 fn tenant_db(dir: &std::path::Path) -> Option<PathBuf> {
     let db_path = dir.join(".travsr/graph.db");
-    (db_path.exists() && dir.join(".git").exists()).then_some(db_path)
+    let root = dir.canonicalize().ok()?;
+    let db = db_path.canonicalize().ok()?;
+    if db != root.join(".travsr/graph.db") || !db.is_file() || !dir.join(".git").exists() {
+        return None;
+    }
+    Some(db_path)
+}
+
+fn tenant_catalog(
+    root: &std::path::Path,
+    tenant: &str,
+) -> anyhow::Result<HashMap<String, PathBuf>> {
+    let mut repos = HashMap::new();
+    if let Some(db) = tenant_db(root) {
+        repos.insert(tenant.to_owned(), db);
+    }
+    let directory = root.join("repositories");
+    if !directory.exists() {
+        return Ok(repos);
+    }
+    anyhow::ensure!(
+        directory.canonicalize()? == root.canonicalize()?.join("repositories"),
+        "tenant repository catalog escapes root"
+    );
+    for entry in std::fs::read_dir(&directory)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if let Some(db) = tenant_db(&entry.path()) {
+            anyhow::ensure!(
+                repos.insert(name.clone(), db).is_none(),
+                "duplicate tenant repository {name}"
+            );
+        }
+    }
+    Ok(repos)
 }
 
 /// Whether `host` addresses only this machine.
@@ -166,6 +209,27 @@ mod tests {
             tenant_db(dir.path()),
             Some(dir.path().join(".travsr/graph.db"))
         );
+    }
+
+    #[test]
+    fn tenant_catalog_groups_managed_checkouts_and_rejects_external_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tenant = tmp.path().join("tenant");
+        let outside = tmp.path().join("outside");
+        for root in [
+            tenant.join("repositories/app"),
+            tenant.join("repositories/sdk"),
+            outside.clone(),
+        ] {
+            std::fs::create_dir_all(root.join(".travsr")).unwrap();
+            std::fs::create_dir(root.join(".git")).unwrap();
+            std::fs::write(root.join(".travsr/graph.db"), "").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside, tenant.join("repositories/foreign")).unwrap();
+        let repos = super::tenant_catalog(&tenant, "tenant").unwrap();
+        assert_eq!(repos.len(), 2);
+        assert!(repos.contains_key("app") && repos.contains_key("sdk"));
     }
 
     #[test]

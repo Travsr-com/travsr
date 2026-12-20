@@ -1065,7 +1065,8 @@ suite("GraphPanel: diagnostics overlay renderer (#688)", () => {
       "error style must come last so it wins on equal specificity"
     );
     assert.ok(
-      html.includes("'outline-color': C.err") && html.includes("'outline-color': C.warn"),
+      /'outline-color': (\(\) => )?C\.err\b/.test(html) &&
+        /'outline-color': (\(\) => )?C\.warn\b/.test(html),
       "colors must come from the C token map, not inline hex"
     );
   });
