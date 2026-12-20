@@ -61,7 +61,14 @@ pub async fn run(host: String, port: u16, tenants_dir: PathBuf) -> anyhow::Resul
                 tracing::warn!(tenant = %tenant_id, "tenant directory escapes catalog");
                 continue;
             }
-            let repos = tenant_catalog(&path, &tenant_id)?;
+            // One tenant's bad catalog skips that tenant, as above, not the server.
+            let repos = match tenant_catalog(&path, &tenant_id) {
+                Ok(repos) => repos,
+                Err(error) => {
+                    tracing::warn!(tenant = %tenant_id, %error, "skipping tenant directory");
+                    continue;
+                }
+            };
             if !repos.is_empty() {
                 tracing::info!(
                     tenant = %tenant_id,
