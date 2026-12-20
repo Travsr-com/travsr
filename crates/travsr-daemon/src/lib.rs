@@ -13495,14 +13495,6 @@ mod tests {
         assert!(targets.iter().all(|t| t.provider == "definition"));
     }
 
-    /// RFC-027 section 8.7.5: the interface-edit closure reaches the editor lane.
-    ///
-    /// `run.go` references a method the graph cannot settle, so its save records
-    /// the reference as `pending`. When `session.go` — which defines that method
-    /// — is saved, its target request must name `run.go` as a dependent so the
-    /// editor re-resolves it, rather than leaving `run.go`'s live edge stranded
-    /// until `run.go` is itself saved. Before the fix `dependent_resolution_
-    /// targets` did not exist and the request answered with the saved file alone.
     /// A call saved before its definition: the caller's save records it
     /// `pending`, and the definition's save must settle it on the watcher path,
     /// not only when an editor asks or Phase B next runs.
@@ -13678,6 +13670,14 @@ mod tests {
         );
     }
 
+    /// RFC-027 section 8.7.5: the interface-edit closure reaches the editor lane.
+    ///
+    /// `run.go` references a method the graph cannot settle, so its save records
+    /// the reference as `pending`. When `session.go` — which defines that method
+    /// — is saved, its target request must name `run.go` as a dependent so the
+    /// editor re-resolves it, rather than leaving `run.go`'s live edge stranded
+    /// until `run.go` is itself saved. Before the fix `dependent_resolution_
+    /// targets` did not exist and the request answered with the saved file alone.
     #[test]
     fn saving_a_definition_names_its_pending_dependents_as_targets() {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());

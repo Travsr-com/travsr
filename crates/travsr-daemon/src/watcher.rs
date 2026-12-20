@@ -877,16 +877,6 @@ mod tests {
         );
     }
 
-    /// #801: the unwatch set is derived from the filter, on every platform.
-    ///
-    /// Runs everywhere because it asserts the DECISION, not the `unwatch` call:
-    /// `unwatch` is a no-op on FSEvents, so an end-to-end test can only run on
-    /// Linux, and that would leave this logic unverified on the machine most of
-    /// this repo is developed on.
-    ///
-    /// The case that motivated splitting it out: the first version of the fix
-    /// walked `SKIP_DIRS` alone and missed the other half of `should_skip_all`,
-    /// so an ignored `build/` with tens of thousands of files stayed watched.
     /// A directory moved or renamed in gives one event; `files_under` must
     /// list what single events would have indexed, and nothing they skip.
     #[test]
@@ -915,6 +905,16 @@ mod tests {
         );
     }
 
+    /// #801: the unwatch set is derived from the filter, on every platform.
+    ///
+    /// Runs everywhere because it asserts the DECISION, not the `unwatch` call:
+    /// `unwatch` is a no-op on FSEvents, so an end-to-end test can only run on
+    /// Linux, and that would leave this logic unverified on the machine most of
+    /// this repo is developed on.
+    ///
+    /// The case that motivated splitting it out: the first version of the fix
+    /// walked `SKIP_DIRS` alone and missed the other half of `should_skip_all`,
+    /// so an ignored `build/` with tens of thousands of files stayed watched.
     #[test]
     fn skipped_subtree_roots_follow_the_filter_not_a_second_list() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1214,6 +1214,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_ignore_file_change_asks_for_a_rescan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (tx, _rx) = mpsc::channel::<WatchEvent>(64);
+        let handle = spawn(&root, tx, Instant::now()).expect("watcher spawns");
+        std::thread::sleep(Duration::from_millis(500));
+        std::fs::write(root.join(".gitignore"), "gen/\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while handle.raw_dropped() == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(handle.raw_dropped() > 0);
+    }
+
     /// #801 fix 3: the bounded raw queue sheds instead of blocking.
     ///
     /// The producer is the notify callback. `send` would block there, and
@@ -1230,21 +1245,6 @@ mod tests {
     ///
     /// Linux only. It needs inotify's per-file event volume to overflow a small
     /// cap faster than a 200 ms consumer timeout drains it.
-    #[test]
-    fn an_ignore_file_change_asks_for_a_rescan() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let (tx, _rx) = mpsc::channel::<WatchEvent>(64);
-        let handle = spawn(&root, tx, Instant::now()).expect("watcher spawns");
-        std::thread::sleep(Duration::from_millis(500));
-        std::fs::write(root.join(".gitignore"), "gen/\n").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while handle.raw_dropped() == 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(handle.raw_dropped() > 0);
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn a_full_raw_queue_sheds_instead_of_blocking() {

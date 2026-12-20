@@ -210,8 +210,9 @@ pub fn init(root: &Path, opts: &Opts) -> anyhow::Result<bool> {
     }
     if !opts.quiet {
         eprintln!(
-            "\nWorkspace ready: {} repos. `travsr status` here reports each one.",
-            members.len()
+            "\nWorkspace ready: {} repo{}. `travsr status` here reports each one.",
+            members.len(),
+            if members.len() == 1 { "" } else { "s" }
         );
     }
     Ok(true)

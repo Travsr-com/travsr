@@ -24984,11 +24984,6 @@ mod snippet_tests {
         std::env::remove_var("TRAVSR_DOC_FLOOR");
     }
 
-    /// #726: the pending answer must not promise a time. Phase B only runs under
-    /// a daemon, so with none running there is nothing counting down and any ETA
-    /// is false. Asserts over the real helper, and over this file's whole source,
-    /// so a fourth caller cannot quietly reintroduce its own literal the way the
-    /// first three each did.
     /// RFC-031: a folder without git has no commits, so no freshness note may
     /// tell its user to commit. Run over the real note builders, so rewording
     /// one note cannot slip past the plain-mode table unnoticed.
@@ -25021,6 +25016,11 @@ mod snippet_tests {
             .contains("this commit"));
     }
 
+    /// #726: the pending answer must not promise a time. Phase B only runs under
+    /// a daemon, so with none running there is nothing counting down and any ETA
+    /// is false. Asserts over the real helper, and over this file's whole source,
+    /// so a fourth caller cannot quietly reintroduce its own literal the way the
+    /// first three each did.
     #[test]
     fn the_phase_b_pending_answer_never_promises_a_time() {
         let msg = super::phase_b_pending_json();
