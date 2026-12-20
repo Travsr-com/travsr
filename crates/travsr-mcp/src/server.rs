@@ -1195,6 +1195,8 @@ pub(crate) fn resolve_repo_arg(
             (k.as_str() == name
                 || registry::strip_verbatim_prefix(k) == name
                 || registry::display_name(k) == name
+                || (!registry::path_parts(name).is_empty()
+                    && registry::path_parts(&root_of(db)).ends_with(&registry::path_parts(name)))
                 || root_of(db) == name)
                 && db.exists()
         })
@@ -1800,6 +1802,30 @@ mod tests {
             resolve_repo_arg(&repos, Some(&legacy_root)),
             Ok(Some("demo".to_string()))
         );
+    }
+
+    /// Global results are labelled with a repo's short name: the basename when
+    /// it is unique, else the shortest unique trailing path. Every label must
+    /// work as the `repo` argument.
+    #[test]
+    fn repo_short_names_are_unique_and_resolve_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut repos = HashMap::new();
+        for rel in ["dup/teamA/core", "dup/teamB/core", "solo"] {
+            let db = tmp.path().join(rel).join(".travsr/graph.db");
+            std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+            std::fs::write(&db, b"x").unwrap();
+            repos.insert(tmp.path().join(rel).to_string_lossy().into_owned(), db);
+        }
+        let label = |rel: &str| {
+            let key = tmp.path().join(rel).to_string_lossy().into_owned();
+            let label = crate::tools::repo_short_name(&key, repos.keys().map(String::as_str));
+            assert_eq!(resolve_repo_arg(&repos, Some(&label)), Ok(Some(key)));
+            label
+        };
+        assert_eq!(label("dup/teamA/core"), "teamA/core");
+        assert_eq!(label("dup/teamB/core"), "teamB/core");
+        assert_eq!(label("solo"), "solo");
     }
 
     /// #1111: an unknown `repo` got an empty envelope from most tools,

@@ -56,6 +56,13 @@ pub fn display_name(key: &str) -> String {
         .unwrap_or(cleaned)
 }
 
+/// Path components of a registry key or a repo name, on either separator.
+pub fn path_parts(path: &str) -> Vec<&str> {
+    path.split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
 /// Outcome of [`unregister_resolving`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum UnregisterResult {
@@ -382,10 +389,11 @@ pub fn unregister_resolving(name: &str) -> anyhow::Result<UnregisterResult> {
         return Ok(UnregisterResult::Removed);
     }
 
-    // 3. Display basename — unambiguous only.
+    // 3. A trailing part of the path, such as the name `repos_list` prints — unambiguous only.
+    let wanted = path_parts(name);
     let base_matches: Vec<String> = repos
         .keys()
-        .filter(|k| display_name(k) == name)
+        .filter(|k| !wanted.is_empty() && path_parts(k).ends_with(&wanted))
         .cloned()
         .collect();
     match base_matches.len() {
