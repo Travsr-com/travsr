@@ -816,10 +816,7 @@ const COMMAND_GROUPS: &[(&str, &[&str])] = &[
     // every tool call finds it in the same place. It is not hidden the way
     // `hook-run` is: the hook invokes it rather than a person, but unlike a git
     // hook its behaviour is configurable and worth being able to look up.
-    (
-        "Set up a repo",
-        &["init", "connect", "guard", "lang", "workspace"],
-    ),
+    ("Set up a repo", &["init", "connect", "guard", "lang"]),
     (
         "Ask about code",
         &["ask", "graph", "references", "pattern", "explain", "ui"],

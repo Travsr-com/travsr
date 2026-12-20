@@ -34,7 +34,7 @@ struct RepoTarget {
 /// cannot be used to probe which names exist in the registry.
 pub(crate) const UNKNOWN_REPO_ERR: &str =
     "unknown repo, supply a valid `repo` name (run repos_list to discover names)";
-pub(crate) const AMBIGUOUS_REPO_ERR: &str =
+const AMBIGUOUS_REPO_ERR: &str =
     "ambiguous: multiple repos registered, supply `repo` (run repos_list to discover names)";
 
 /// Resolve `repo_arg` (or, when absent, the sole live registry entry) to a

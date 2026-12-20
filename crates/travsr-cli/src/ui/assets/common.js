@@ -6,7 +6,6 @@
 
 window.TravsrUi = (function () {
   const PAGES = [
-    ["/system", "Explorer"],
     ["/health", "Health"],
     ["/architecture", "Architecture"],
     ["/changes", "Changes"],
@@ -49,7 +48,6 @@ window.TravsrUi = (function () {
   // ── Repo selection: ?repo= wins, then the last one picked, then the one
   // `travsr ui` was started in. ───────────────────────────────────────────
   let repos = [];
-  let workspace = null;
   let repo = null;
   function repoRow() { return repos.find((r) => r.name === repo) || null; }
   function withRepo(path, extra) {
@@ -210,7 +208,6 @@ window.TravsrUi = (function () {
       pref("repo", repoSel.value);
       const u = new URL(location.href);
       u.searchParams.set("repo", repoSel.value);
-      for (const k of ["selection", "prefix", "focus"]) u.searchParams.delete(k);
       location.href = u.toString();
     });
     const themeSel = el("select", { id: "tsr-theme", "aria-label": "Theme" },
@@ -225,28 +222,16 @@ window.TravsrUi = (function () {
     searchBtn.addEventListener("click", () => openPalette());
     const conn = el("span", { class: "tsr-conn", id: "tsr-conn" }, [el("span", { class: "tsr-dot" })]);
     const nav = el("header", { class: "tsr-nav" }, [
-      el("a", { class: "tsr-brand", href: withRepo("/system") },
+      el("a", { class: "tsr-brand", href: withRepo("/health") },
         [el("img", { src: "/assets/icon.png", alt: "" }), el("span", { text: "travsr" })]),
-      el("span", { class: "tsr-scope", text: workspace ? "Workspace" : "Local system", title: workspace || "Registered repositories" }),
+      tabs,
       el("span", { class: "tsr-spacer" }),
       searchBtn,
       conn,
       el("label", null, [document.createTextNode("Repo"), repoSel]),
       el("label", null, [document.createTextNode("Theme"), themeSel]),
-      tabs,
     ]);
     document.body.prepend(nav);
-  }
-
-  function selectRepo(name) {
-    if (!repos.some(row => row.name === name)) return;
-    repo = name;
-    pref("repo", name);
-    const picker = document.getElementById("tsr-repo");
-    if (picker) picker.value = name;
-    for (const anchor of document.querySelectorAll(".tsr-nav .tsr-tab, .tsr-nav .tsr-brand")) {
-      anchor.href = withRepo(new URL(anchor.href).pathname);
-    }
   }
 
   /** Reflect where answers come from: the repo's daemon, or the index file. */
@@ -331,9 +316,7 @@ window.TravsrUi = (function () {
   async function init(active) {
     applyTheme();
     try {
-      const catalog = await api("/api/repos");
-      repos = catalog.repos;
-      workspace = catalog.workspace;
+      repos = (await api("/api/repos")).repos;
     } catch (_) {
       repos = [];
     }
@@ -666,7 +649,7 @@ window.TravsrUi = (function () {
     let timer = null;
     let seq = 0;
 
-    function close() { clearTimeout(timer); list.hidden = true; items = []; active = -1; seq++; }
+    function close() { list.hidden = true; items = []; active = -1; seq++; }
     function highlight(i) {
       active = i;
       [...list.children].forEach((li, j) => li.classList.toggle("active", j === i));
@@ -731,8 +714,7 @@ window.TravsrUi = (function () {
       }, 180);
     });
     input.addEventListener("keydown", (e) => {
-      // Enter before the list opened still cancels the lookup it would show.
-      if (list.hidden) { if (e.key === "Enter") close(); return; }
+      if (list.hidden) return;
       if (e.key === "ArrowDown") { e.preventDefault(); highlight(Math.min(items.length - 1, active + 1)); }
       else if (e.key === "ArrowUp") { e.preventDefault(); highlight(Math.max(-1, active - 1)); }
       else if (e.key === "Escape") { e.preventDefault(); close(); }
@@ -936,7 +918,7 @@ window.TravsrUi = (function () {
 
   return {
     openPalette,
-    esc, api, tool, cli, holdCliUntil, init, selectRepo, setConnection, withRepo, editorLink, watch,
+    esc, api, tool, cli, holdCliUntil, init, setConnection, withRepo, editorLink, watch,
     stripEnvelope, envelopeBody, trailingNotes, parseEnvelope, timeAgo, formatLogSize, pref,
     suggest, suggestSymbols, suggestFiles, parseExecutionPath, canRun, runCommand,
     get repo() { return repo; }, get repoRow() { return repoRow(); }, get repos() { return repos; },

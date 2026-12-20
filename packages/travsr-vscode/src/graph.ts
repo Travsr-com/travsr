@@ -906,11 +906,6 @@ export function buildHtmlContent(
     <div class="blob b3"></div>
   </div>
   <canvas id="bgfx" aria-hidden="true"></canvas>
-  <aside id="ovSide" aria-label="Folders">
-    <input id="ovFilter" type="text" placeholder="Filter folders" aria-label="Filter folders" autocomplete="off" spellcheck="false">
-    <div id="ovTree" role="tree" tabindex="0" aria-label="Folder tree"></div>
-  </aside>
-  <div id="ovHead"></div>
   <div id="cy" role="application" aria-label="Code dependency graph"></div>
 
   <!-- Node search overlay. Inside #main so it is positioned against the canvas

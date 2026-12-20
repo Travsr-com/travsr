@@ -77,7 +77,7 @@ use std::collections::HashMap;
 use anyhow::Result as AnyResult;
 use travsr_core::NodeId;
 use travsr_error::TravsrError;
-use travsr_store::GraphReader;
+use travsr_store::Store;
 
 use crate::rbac::EdgeFilter;
 
@@ -109,7 +109,7 @@ use crate::rbac::EdgeFilter;
 /// # Complexity
 ///
 /// O(iterations × |E_reachable|) time.  Space O(|V_reachable|).
-pub fn ppr<S: GraphReader>(
+pub fn ppr<S: Store>(
     store: &S,
     seeds: &[NodeId],
     k: usize,
@@ -136,7 +136,7 @@ pub fn ppr<S: GraphReader>(
 /// `seeds` is a slice of `(NodeId, weight)` pairs.  Weights must be positive
 /// and finite; if their sum is ≤ 0 or non-finite the function falls back to
 /// uniform weights (identical to calling [`ppr`]).
-pub fn ppr_weighted<S: GraphReader>(
+pub fn ppr_weighted<S: Store>(
     store: &S,
     seeds: &[(NodeId, f32)],
     k: usize,
@@ -162,7 +162,7 @@ pub fn ppr_weighted<S: GraphReader>(
 ///
 /// `personalization` maps seed node IDs to their teleportation probabilities;
 /// values must sum to ~1.0 (callers are responsible for normalisation).
-fn ppr_inner<S: GraphReader>(
+fn ppr_inner<S: Store>(
     store: &S,
     personalization: &HashMap<NodeId, f32>,
     k: usize,
@@ -282,7 +282,7 @@ type WeightedAdj = HashMap<NodeId, Vec<(NodeId, f32)>>;
 /// Returns `(forward_adj, reverse_adj)` where:
 /// - `forward_adj[u]` = `Vec<(dst, weight)>` — outgoing weighted edges
 /// - `reverse_adj[v]` — presence set, used for dangling node detection
-fn build_weighted_subgraph<S: GraphReader>(
+fn build_weighted_subgraph<S: Store>(
     store: &S,
     seeds: &[NodeId],
     filter: &dyn EdgeFilter,
@@ -328,7 +328,7 @@ fn build_weighted_subgraph<S: GraphReader>(
         let mut next_frontier: Vec<NodeId> = Vec::new();
 
         for chunk in frontier.chunks(EDGE_BATCH_SIZE) {
-            let edges = store.read_outgoing(chunk)?;
+            let edges = store.iter_edges_from_batch(chunk)?;
 
             // #413: gate every edge before it enters the subgraph, not after
             // scoring. Post-filtering a ranked list still lets a denied node's
@@ -346,7 +346,7 @@ fn build_weighted_subgraph<S: GraphReader>(
                 dsts.sort_unstable();
                 dsts.dedup();
                 store
-                    .read_nodes(&dsts)?
+                    .get_nodes(&dsts)?
                     .into_iter()
                     .map(|n| (n.id, n.vname.corpus))
                     .collect()

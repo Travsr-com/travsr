@@ -2367,12 +2367,6 @@ pub fn init_repo_with_progress(
                 (lsif_parsed, lsif_resolved),
             );
             // WS-2: flag Dart packages indexed without resolved dependencies.
-            if let Err(error) = capture_external_references(&mut store, repo_root, &pb_positional) {
-                tracing::warn!(%error, "external semantic references unavailable");
-                if let Err(error) = store.replace_external_references(&[]) {
-                    tracing::warn!(%error, "could not invalidate external references");
-                }
-            }
             record_dart_resolution_state(&mut store, repo_root, present_languages.contains("dart"));
             // E1: edges resolved by native leaf-name heuristics are tree-sitter,
             // not compiler-derived — write them separately with truthful
@@ -3643,137 +3637,6 @@ fn resolve_unresolved_calls(
     (edges, sites)
 }
 
-fn capture_external_references(
-    store: &mut SqliteStore,
-    root: &Path,
-    references: &[travsr_core::LsifPositionalRef],
-) -> anyhow::Result<()> {
-    if references.is_empty() || std::env::var("TRAVSR_DISABLE_REGISTRY").as_deref() == Ok("1") {
-        store.replace_external_references(&[])?;
-        store.set_meta(EXTERNAL_UNRESOLVED_DIRS, "[]")?;
-        return Ok(());
-    }
-    let root = root.canonicalize()?;
-    let roots: Vec<_> = travsr_store::registry::all_repos()?
-        .into_values()
-        .filter_map(|db| db.parent()?.parent()?.canonicalize().ok())
-        .filter(|path| path != &root)
-        .collect();
-    let mut hashes: std::collections::HashMap<PathBuf, String> = std::collections::HashMap::new();
-    let mut nodes = std::collections::HashMap::new();
-    let mut external = Vec::new();
-    let mut unresolved = std::collections::BTreeSet::new();
-    let mut read_hash = |path: &Path| -> Option<String> {
-        if let Some(value) = hashes.get(path) {
-            return Some(value.clone());
-        }
-        if std::fs::metadata(path).ok()?.len() > 4 * 1024 * 1024 {
-            return None;
-        }
-        let value = hex_encode(&hash_bytes(&std::fs::read(path).ok()?));
-        hashes.insert(path.to_path_buf(), value.clone());
-        Some(value)
-    };
-    for reference in references {
-        let target = Path::new(&reference.callee_def_path);
-        if !target.is_absolute()
-            || reference.callee_name.is_none()
-            || reference.caller_col.is_none()
-        {
-            continue;
-        }
-        let Ok(target) = target.canonicalize() else {
-            continue;
-        };
-        if target.starts_with(&root) {
-            continue;
-        }
-        let Some(provider_root) = roots
-            .iter()
-            .filter(|r| target.starts_with(r))
-            .max_by_key(|r| r.components().count())
-        else {
-            unresolved.extend(target.parent().map(Path::to_path_buf));
-            continue;
-        };
-        let Ok(source) = root.join(&reference.caller_path).canonicalize() else {
-            continue;
-        };
-        if !source.starts_with(&root) {
-            continue;
-        }
-        let Some(caller_hash) = read_hash(&source) else {
-            continue;
-        };
-        if store.get_file_hash(&reference.caller_path)?.as_deref() != Some(&caller_hash) {
-            continue;
-        }
-        let Some(definition_hash) = read_hash(&target) else {
-            continue;
-        };
-        if !nodes.contains_key(&reference.caller_path) {
-            nodes.insert(
-                reference.caller_path.clone(),
-                store.nodes_at_path(&reference.caller_path)?,
-            );
-        }
-        let caller = nodes[&reference.caller_path]
-            .iter()
-            .filter(|node| {
-                matches!(node.kind.as_str(), "function" | "method")
-                    && node.line.is_some_and(|line| line <= reference.caller_line)
-                    && node
-                        .end_line
-                        .is_some_and(|line| line >= reference.caller_line)
-            })
-            .min_by_key(|node| {
-                node.end_line
-                    .unwrap_or(0)
-                    .saturating_sub(node.line.unwrap_or(0))
-            });
-        let Some(caller) = caller else { continue };
-        let definition_manifest = target
-            .ancestors()
-            .take_while(|dir| dir.starts_with(provider_root))
-            .map(|dir| dir.join("Cargo.toml"))
-            .find(|path| path.is_file())
-            .and_then(|path| {
-                let path = path.canonicalize().ok()?;
-                if !path.starts_with(provider_root) {
-                    return None;
-                }
-                Some((path.to_str()?.to_owned(), read_hash(&path)?))
-            });
-        let Some(definition_path) = target.to_str() else {
-            continue;
-        };
-        external.push(travsr_core::ExternalReference {
-            caller: caller.id,
-            caller_path: reference.caller_path.clone(),
-            caller_hash,
-            caller_line: reference.caller_line,
-            caller_col: reference.caller_col,
-            definition_path: definition_path.to_owned(),
-            definition_hash,
-            definition_manifest,
-            definition_line: reference.callee_def_line,
-            definition_name: reference.callee_name.clone().unwrap_or_default(),
-            is_call: reference.is_call,
-        });
-    }
-    store.replace_external_references(&external)?;
-    store.set_meta(
-        EXTERNAL_UNRESOLVED_DIRS,
-        &serde_json::to_string(&unresolved)?,
-    )?;
-    Ok(())
-}
-
-/// Folders holding external definitions that no registered repo contained at
-/// the last capture. A repo registered later that contains one has calls into
-/// it that only a Phase B rerun can trace (#1171).
-const EXTERNAL_UNRESOLVED_DIRS: &str = "external_unresolved_dirs_v1";
-
 /// Factored out of `init_repo_with_progress` so the background refresh
 /// (#318 O3, [`run_background_phase_b`]) writes results through the exact same
 /// unification + attribution path as a full init — there is one and only one
@@ -4934,100 +4797,6 @@ fn maybe_spawn_invalidation_pass(db_path: &Path, store: &std::sync::Mutex<Sqlite
     if travsr_plugin_host::spawn_background_reindex_all(db_path) {
         LAST_INVALIDATION_PENDING.store(pending, Ordering::Relaxed);
     }
-}
-
-fn refresh_external_dependencies(
-    store: &std::sync::Mutex<SqliteStore>,
-    scheduler: &phase_b_sched::PhaseBScheduler,
-) -> anyhow::Result<()> {
-    if scheduler.is_running() || scheduler.is_pending() {
-        return Ok(());
-    }
-    let (references, unresolved) = {
-        let s = store.lock().unwrap_or_else(|error| error.into_inner());
-        let unresolved: Vec<PathBuf> = s
-            .get_meta(EXTERNAL_UNRESOLVED_DIRS)?
-            .and_then(|value| serde_json::from_str(&value).ok())
-            .unwrap_or_default();
-        (s.external_references()?, unresolved)
-    };
-    if references.is_empty() && unresolved.is_empty() {
-        return Ok(());
-    }
-    let roots: Vec<_> = travsr_store::registry::all_repos()?
-        .into_values()
-        .filter_map(|db| {
-            let root = db.parent()?.parent()?.canonicalize().ok()?;
-            Some((root, db))
-        })
-        .collect();
-    let rerun = |why: &str| -> anyhow::Result<()> {
-        let mut source = store.lock().unwrap_or_else(|error| error.into_inner());
-        if !scheduler.is_running() && source.get_meta("last_commit")?.is_some() {
-            source.delete_meta("phase_b_commit")?;
-            scheduler.mark_dirty();
-            tracing::info!("{why}; semantic refresh scheduled");
-        }
-        Ok(())
-    };
-    // A provider registered after the last capture: its calls were skipped.
-    let complete = |db: &Path| {
-        SqliteStore::open_read_only(db).is_ok_and(|p| {
-            p.get_meta("last_commit").ok().flatten() == p.get_meta("phase_b_commit").ok().flatten()
-                && p.get_meta("phase_b_dirty").ok().flatten().as_deref() != Some("1")
-        })
-    };
-    if roots
-        .iter()
-        .any(|(root, db)| unresolved.iter().any(|dir| dir.starts_with(root)) && complete(db))
-    {
-        return rerun("external dependency registered");
-    }
-    let mut checked = std::collections::HashSet::new();
-    for reference in references {
-        let target = Path::new(&reference.definition_path);
-        if !checked.insert(target.to_path_buf()) {
-            continue;
-        }
-        let Some((_, db)) = roots
-            .iter()
-            .filter(|(root, _)| target.starts_with(root))
-            .max_by_key(|(root, _)| root.components().count())
-        else {
-            continue;
-        };
-        let provider = match SqliteStore::open_read_only(db) {
-            Ok(provider) => provider,
-            Err(error) => {
-                tracing::debug!(%error, "external provider unavailable");
-                continue;
-            }
-        };
-        if provider.get_meta("last_commit")? != provider.get_meta("phase_b_commit")?
-            || provider.get_meta("phase_b_dirty")?.as_deref() == Some("1")
-        {
-            continue;
-        }
-        let disk_hash = |path: &Path| {
-            std::fs::read(path)
-                .ok()
-                .map(|bytes| hex_encode(&hash_bytes(&bytes)))
-        };
-        let manifest_changed =
-            reference
-                .definition_manifest
-                .as_ref()
-                .is_some_and(|(path, hash)| {
-                    disk_hash(Path::new(path)).as_deref() != Some(hash.as_str())
-                });
-        if manifest_changed
-            || disk_hash(target).as_deref() != Some(reference.definition_hash.as_str())
-        {
-            rerun("external dependency changed")?;
-            break;
-        }
-    }
-    Ok(())
 }
 
 fn arm_phase_b_if_pending(
@@ -6309,12 +6078,6 @@ fn run_background_phase_b_inner(
         (lsif_parsed, lsif_resolved),
     );
     // WS-2: flag Dart packages indexed without resolved dependencies.
-    if let Err(error) = capture_external_references(&mut s, repo_root, &pb_positional) {
-        tracing::warn!(%error, "external semantic references unavailable");
-        if let Err(error) = s.replace_external_references(&[]) {
-            tracing::warn!(%error, "could not invalidate external references");
-        }
-    }
     record_dart_resolution_state(&mut s, repo_root, dart_present);
     // E1: native leaf-name resolved edges are tree-sitter-heuristic — truthful
     // provenance, not the SCIP batch's 'lsif'.
@@ -11459,56 +11222,6 @@ mod tests {
             "the old corpus must be purged, not left alongside the new one: {after:?}"
         );
         assert_eq!(after[0].0, "github.com/acme/foo");
-    }
-
-    /// #1171: a provider registered after the consumer's last capture holds
-    /// definitions that capture skipped, so the consumer reruns Phase B once the
-    /// provider's own index is complete, instead of waiting for a commit.
-    #[test]
-    fn a_provider_registered_later_reruns_phase_b() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let home_tmp = tempfile::tempdir().unwrap();
-        let old_home = std::env::var_os("HOME");
-        std::env::set_var("HOME", home_tmp.path());
-        std::env::remove_var("TRAVSR_DISABLE_REGISTRY");
-
-        let provider = home_tmp.path().join("provider");
-        std::fs::create_dir_all(provider.join("src")).unwrap();
-        let provider = provider.canonicalize().unwrap();
-        let consumer = std::sync::Mutex::new(SqliteStore::open_in_memory().unwrap());
-        {
-            let mut s = consumer.lock().unwrap();
-            s.set_meta("last_commit", "c1").unwrap();
-            s.set_meta("phase_b_commit", "c1").unwrap();
-            let skipped = vec![provider.join("src")];
-            s.set_meta(
-                EXTERNAL_UNRESOLVED_DIRS,
-                &serde_json::to_string(&skipped).unwrap(),
-            )
-            .unwrap();
-        }
-        let sched = phase_b_sched::PhaseBScheduler::new(std::time::Duration::from_secs(30));
-
-        refresh_external_dependencies(&consumer, &sched).unwrap();
-        assert!(!sched.is_pending(), "nothing registered yet");
-
-        std::fs::create_dir_all(provider.join(".travsr")).unwrap();
-        let db = provider.join(".travsr/graph.db");
-        {
-            let mut p = SqliteStore::open(&db).unwrap();
-            p.set_meta("last_commit", "p1").unwrap();
-            p.set_meta("phase_b_commit", "p1").unwrap();
-        }
-        travsr_store::registry::register(provider.to_str().unwrap(), &db).unwrap();
-        refresh_external_dependencies(&consumer, &sched).unwrap();
-        let rearmed = consumer.lock().unwrap().get_meta("phase_b_commit").unwrap();
-
-        match old_home {
-            Some(h) => std::env::set_var("HOME", h),
-            None => std::env::remove_var("HOME"),
-        }
-        assert!(sched.is_pending(), "the late provider must rerun Phase B");
-        assert_eq!(rearmed, None);
     }
 
     /// #1118: a second background Phase B waits for the first to release the
@@ -17116,14 +16829,6 @@ impl Daemon {
                                     dropped,
                                     &seen,
                                 );
-                                let refreshed =
-                                    refresh_external_dependencies(&store_rc, &sched_rc);
-                                if let Err(error) = refreshed {
-                                    tracing::warn!(
-                                        %error,
-                                        "checking external dependency freshness"
-                                    );
-                                }
                                 flag.store(false, std::sync::atomic::Ordering::Release);
                             });
                         }
@@ -17309,14 +17014,6 @@ impl Daemon {
                                     dropped,
                                     &seen,
                                 );
-                                let refreshed =
-                                    refresh_external_dependencies(&store_rc, &sched_rc);
-                                if let Err(error) = refreshed {
-                                    tracing::warn!(
-                                        %error,
-                                        "checking external dependency freshness"
-                                    );
-                                }
                                 flag.store(false, std::sync::atomic::Ordering::Release);
                             });
                         }

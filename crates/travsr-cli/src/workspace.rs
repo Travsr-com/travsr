@@ -111,31 +111,8 @@ pub struct Opts {
 /// `Ok(false)` means there are none and nothing was done, so the caller falls
 /// through to plain mode (D1).
 pub fn init(root: &Path, opts: &Opts) -> anyhow::Result<bool> {
-    let mut d = discover(root);
+    let d = discover(root);
     let manifest = root.join(travsr_store::workspace::MANIFEST);
-    let managed = travsr_store::workspace::is_managed(root)?;
-    let excluded = travsr_store::workspace::excluded_members(root)?;
-    d.members.retain(|member| {
-        !excluded.contains(&member.canonicalize().unwrap_or_else(|_| member.clone()))
-    });
-    if managed {
-        d.members.clear();
-    }
-    let discovered: Vec<String> = d.members.iter().map(|member| rel(root, member)).collect();
-    let explicit = travsr_store::workspace::explicit_members(root)?;
-    for member in explicit {
-        if !excluded.contains(&member)
-            && !d
-                .members
-                .iter()
-                .any(|m| m.canonicalize().ok().as_ref() == Some(&member))
-        {
-            d.members.push(member);
-        }
-    }
-    if managed && d.members.is_empty() {
-        return Ok(true);
-    }
     if d.members.is_empty() {
         // A workspace whose repos are all gone becomes a plain folder; a
         // manifest left behind would hide its plain index from every command.
@@ -182,15 +159,6 @@ pub fn init(root: &Path, opts: &Opts) -> anyhow::Result<bool> {
     if plain_index {
         retire_plain_index(root, &exe)?;
     }
-    if std::env::var("TRAVSR_DISABLE_REGISTRY").as_deref() != Ok("1") {
-        for member in &d.members {
-            let canonical = member.canonicalize()?;
-            travsr_store::registry::register(
-                &canonical.to_string_lossy(),
-                &canonical.join(".travsr/graph.db"),
-            )?;
-        }
-    }
     let mut failed = Vec::new();
     for m in &d.members {
         let name = rel(root, m);
@@ -216,9 +184,9 @@ pub fn init(root: &Path, opts: &Opts) -> anyhow::Result<bool> {
         }
     }
 
-    let members = &d.members;
+    let members: Vec<String> = d.members.iter().map(|m| rel(root, m)).collect();
     let gone = gone_members(root);
-    travsr_store::workspace::write_manifest(root, &discovered)?;
+    travsr_store::workspace::write_manifest(root, &members)?;
     if !opts.quiet && !gone.is_empty() {
         eprintln!(
             "\nNo longer found, so dropped from the workspace: {}. Their indexes stay \
@@ -320,9 +288,7 @@ fn retire_plain_index(root: &Path, exe: &Path) -> anyhow::Result<()> {
             let _ = travsr_store::registry::unregister(&key);
         }
     }
-    // `repository.id` too: a later `register` here would read it as this
-    // retired index's identity and treat the folder as that repo moved.
-    for name in ["graph.db", "graph.db-wal", "graph.db-shm", "repository.id"] {
+    for name in ["graph.db", "graph.db-wal", "graph.db-shm"] {
         let path = root.join(".travsr").join(name);
         if path.exists() {
             std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
@@ -366,130 +332,6 @@ pub fn status(root: &Path, verbose: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[derive(Debug, clap::Subcommand)]
-pub enum WorkspaceAction {
-    /// Create a workspace manifest in a directory.
-    Create { directory: PathBuf },
-    /// Add an initialized repository by path.
-    Add {
-        repository: PathBuf,
-        #[arg(long, default_value = ".")]
-        workspace: PathBuf,
-    },
-    /// Clone and index a Git repository before adding it to the workspace.
-    Clone {
-        remote: String,
-        destination: PathBuf,
-        #[arg(long, default_value = ".")]
-        workspace: PathBuf,
-        #[arg(long)]
-        revision: Option<String>,
-    },
-    /// Remove a member from a workspace.
-    Remove {
-        repository: PathBuf,
-        #[arg(long, default_value = ".")]
-        workspace: PathBuf,
-    },
-    /// List member repositories.
-    List {
-        #[arg(long, default_value = ".")]
-        workspace: PathBuf,
-    },
-}
-
-pub fn run(action: WorkspaceAction) -> anyhow::Result<()> {
-    use travsr_store::workspace as store;
-    match action {
-        WorkspaceAction::Create { directory } => {
-            anyhow::ensure!(
-                !directory.join(store::MANIFEST).exists(),
-                "workspace already exists"
-            );
-            store::create(&directory)?;
-        }
-        WorkspaceAction::Add {
-            repository,
-            workspace,
-        } => {
-            store::read_members(&workspace)?;
-            store::add_member(&workspace, &repository)?;
-        }
-        WorkspaceAction::Clone {
-            remote,
-            destination,
-            workspace,
-            revision,
-        } => {
-            store::read_members(&workspace)?;
-            anyhow::ensure!(!destination.exists(), "clone destination already exists");
-            anyhow::ensure!(
-                std::process::Command::new("git")
-                    .args(["clone", "--", &remote])
-                    .arg(&destination)
-                    .status()?
-                    .success(),
-                "git clone failed"
-            );
-            if let Some(revision) = revision {
-                let commit = std::process::Command::new("git")
-                    .args([
-                        "rev-parse",
-                        "--verify",
-                        "--end-of-options",
-                        &format!("{revision}^{{commit}}"),
-                    ])
-                    .current_dir(&destination)
-                    .output()?;
-                anyhow::ensure!(
-                    commit.status.success(),
-                    "could not resolve requested revision"
-                );
-                let commit = std::str::from_utf8(&commit.stdout)?.trim();
-                anyhow::ensure!(
-                    !commit.is_empty() && commit.bytes().all(|c| c.is_ascii_hexdigit()),
-                    "invalid resolved commit"
-                );
-                anyhow::ensure!(
-                    std::process::Command::new("git")
-                        .args(["checkout", "--detach", commit])
-                        .current_dir(&destination)
-                        .status()?
-                        .success(),
-                    "git checkout failed"
-                );
-            }
-            let exe = std::env::current_exe()?;
-            anyhow::ensure!(
-                std::process::Command::new(exe)
-                    .args(["init", "--no-connect"])
-                    .current_dir(&destination)
-                    .status()?
-                    .success(),
-                "repository cloned but index failed; run travsr init in the checkout"
-            );
-            store::add_member(&workspace, &destination)?;
-        }
-        WorkspaceAction::Remove {
-            repository,
-            workspace,
-        } => {
-            store::read_members(&workspace)?;
-            let repository = if repository.is_absolute() {
-                repository
-            } else {
-                std::env::current_dir()?.join(repository)
-            };
-            store::remove_member(&workspace, &repository)?;
-        }
-        WorkspaceAction::List { workspace } => {
-            for member in store::read_members(&workspace)? {
-                println!("{}", member.display());
-            }
-        }
-    }
-    Ok(())
-}
 #[cfg(test)]
 mod tests {
     use super::*;

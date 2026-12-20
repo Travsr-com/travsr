@@ -233,11 +233,6 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Manage a collection of repositories across local directories.
-    Workspace {
-        #[command(subcommand)]
-        action: workspace::WorkspaceAction,
-    },
     /// Print index and graph status.
     Status {
         /// Also print each language's diagnostics, measurements and tool versions.
@@ -332,23 +327,8 @@ enum Command {
         alias = "get-graph-json"
     )]
     Graph {
-        /// Query all registered repositories as one graph.
-        #[arg(long, conflicts_with = "workspace")]
-        global: bool,
-        /// Query repositories in this workspace.
-        #[arg(long)]
-        workspace: Option<PathBuf>,
         /// Symbol or file name to start from. Mutually exclusive with --all.
         query: Option<String>,
-        /// Inspect evidence for a directed repository connection (source and target selectors).
-        #[arg(long, num_args = 2, conflicts_with_all = ["query", "all", "path"])]
-        connection: Option<Vec<String>>,
-        /// Offset into repository connection occurrences.
-        #[arg(long, requires = "connection", default_value = "0")]
-        offset: usize,
-        /// Maximum repository connection occurrences returned per page.
-        #[arg(long, requires = "connection", default_value = "100")]
-        limit: usize,
         /// Path hint to resolve ambiguity: a filename, relative path, directory,
         /// or path fragment (e.g. ppr.rs, crates/travsr-retrieval, retrieval).
         #[arg(long)]
@@ -423,12 +403,6 @@ enum Command {
     /// reindex, fsck, connect) run after a confirm. Serves on this machine
     /// only unless --allow-remote is given, which also turns the buttons off.
     Ui {
-        /// Browse all registered repositories even when started in a workspace.
-        #[arg(long, conflicts_with = "workspace")]
-        global: bool,
-        /// Restrict this UI to a workspace's repository collection.
-        #[arg(long)]
-        workspace: Option<PathBuf>,
         /// Address to bind on: an IP address, or localhost. Must be a
         /// loopback address unless --allow-remote is also given.
         #[arg(long, default_value = "127.0.0.1")]
@@ -1527,7 +1501,6 @@ async fn run(cli: Cli) -> Result<()> {
             remove,
             json,
         } => repos::run(prune, remove.as_deref(), json)?,
-        Command::Workspace { action } => workspace::run(action)?,
         Command::Status { verbose } => status::run(verbose)?,
         Command::Ask {
             query,
@@ -1574,64 +1547,6 @@ async fn run(cli: Cli) -> Result<()> {
             format,
         } => pattern::run(&pattern, scope, fixed, context, format)?,
         Command::Graph {
-            global,
-            workspace,
-            connection: Some(endpoints),
-            offset,
-            limit,
-            budget,
-            ..
-        } => {
-            anyhow::ensure!(
-                global || workspace.is_some(),
-                "--connection requires --global or --workspace"
-            );
-            let mut catalog = travsr_store::registry::catalog()?;
-            if let Some(root) = workspace.as_deref() {
-                catalog = travsr_store::workspace::scoped_catalog(root, catalog)?;
-            }
-            let mut args = serde_json::json!({
-                "source_repo": endpoints[0],
-                "target_repo": endpoints[1],
-                "offset": offset,
-                "limit": limit
-            });
-            if budget > 0 {
-                args["token_budget"] = serde_json::json!(budget);
-            }
-            let connection =
-                travsr_mcp::browse_global_tool_call(&catalog, "get_repository_connection", args)
-                    .map_err(anyhow::Error::msg)?;
-            let payload: serde_json::Value = serde_json::from_str(&connection)?;
-            println!("{}", serde_json::to_string_pretty(&payload)?);
-        }
-        Command::Graph {
-            global,
-            workspace,
-            query,
-            path,
-            all,
-            depth,
-            direction,
-            format,
-            budget,
-            ..
-        } if global || workspace.is_some() => {
-            anyhow::ensure!(
-                !all || query.is_none(),
-                "--all and a query are mutually exclusive"
-            );
-            anyhow::ensure!(path.is_none(), "--path requires a single repository");
-            graph::run_federated(
-                workspace.as_deref(),
-                query.as_deref(),
-                depth,
-                direction,
-                format,
-                budget,
-            )?;
-        }
-        Command::Graph {
             query,
             path,
             all,
@@ -1641,7 +1556,6 @@ async fn run(cli: Cli) -> Result<()> {
             edges,
             include_noise,
             budget,
-            ..
         } => match (all, query.as_deref()) {
             (true, Some(_)) => anyhow::bail!("--all and a query are mutually exclusive"),
             (true, None) => graph::run_all(format, budget)?,
@@ -1777,13 +1691,11 @@ async fn run(cli: Cli) -> Result<()> {
             serve::run(host, port, tenants_dir).await?;
         }
         Command::Ui {
-            global,
-            workspace,
             host,
             port,
             allow_remote,
             open,
-        } => ui::run(host, port, allow_remote, open, global, workspace).await?,
+        } => ui::run(host, port, allow_remote, open).await?,
         Command::Lang { action } => lang::run(action)?,
         Command::Synonym { action } => synonym::run(action)?,
         Command::Rerank { action } => rerank::run(action)?,

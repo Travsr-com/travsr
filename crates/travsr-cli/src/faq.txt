@@ -248,7 +248,6 @@ status answers the usual question, which is whether the graph is current. fsck i
 - travsr init   inside each repo registers it globally
 - repos         lists everything registered
 - mcp --global  serves all of them from one server
-- workspace     groups some of them, served by mcp --workspace
 - the registry lives in ~/.travsr/registry.json
 Node identity is a VName rather than a path, so the same symbol keeps one identity across repositories and a query does not stop at the repo boundary. Every repo you init registers itself, which is what --global reads.
 $ travsr repos

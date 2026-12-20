@@ -3029,7 +3029,6 @@ version = "0.7.0"
 dependencies = [
  "anyhow",
  "quick-xml",
- "semver",
  "serde_json",
  "streaming-iterator",
  "tempfile",
