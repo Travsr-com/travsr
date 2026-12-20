@@ -36,7 +36,8 @@ struct Manifest {
     corpus: Option<String>,
 }
 
-/// Resolve indexed local path dependencies and verified Go module releases within the supplied scope.
+/// Resolve indexed local path dependencies and verified Go module releases
+/// within the supplied scope.
 pub(crate) fn relationships(repos: &HashMap<String, PathBuf>) -> (Vec<Relationship>, Vec<String>) {
     relationships_from(repos, None)
 }
@@ -919,7 +920,8 @@ impl SemanticGraph {
                 }
             };
             if !external.is_empty() {
-                // Absolute compiler target paths from a copied or moved index may still point into the original checkout.
+                // Absolute compiler target paths from a copied or moved index may
+                // still point into the original checkout.
                 if source
                     .store
                     .get_meta("repo_root")
@@ -1218,7 +1220,11 @@ impl SemanticGraph {
                             }),
                     ),
                     Err(error) => {
-                        tracing::warn!(repo = %repository.name, %error, "reverse traversal unavailable")
+                        tracing::warn!(
+                            repo = %repository.name,
+                            %error,
+                            "reverse traversal unavailable"
+                        )
                     }
                 }
             }

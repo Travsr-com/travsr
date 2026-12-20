@@ -1548,7 +1548,12 @@ pub fn get_callers_global(
             .join("\n")
     };
     let raw = if external_count > 0 || (repos.len() > 1 && local_count > 0) {
-        format!("[note: {} recorded call locations ({} repository-local recorded lines, {} verified cross-repository occurrences); structural and fallback rows excluded]\n{raw}", local_count + external_count, local_count, external_count)
+        let total = local_count + external_count;
+        format!(
+            "[note: {total} recorded call locations ({local_count} repository-local recorded \
+             lines, {external_count} verified cross-repository occurrences); the counts \
+             exclude structural and fallback rows]\n{raw}"
+        )
     } else {
         raw
     };
@@ -3274,7 +3279,12 @@ pub fn find_references_global(
             .join("\n")
     };
     let raw = if external_count > 0 || (repos.len() > 1 && local_count > 0) {
-        format!("[note: {} recorded reference locations ({} repository-local recorded lines, {} verified cross-repository occurrences); fallback definition rows excluded]\n{raw}", local_count + external_count, local_count, external_count)
+        let total = local_count + external_count;
+        format!(
+            "[note: {total} recorded reference locations ({local_count} repository-local \
+             recorded lines, {external_count} verified cross-repository occurrences); the \
+             counts exclude fallback definition rows]\n{raw}"
+        )
     } else {
         raw
     };
@@ -5026,7 +5036,11 @@ pub fn get_blast_radius_global(
                 );
             }
             if truncated || !graph.unavailable.is_empty() {
-                raw.push_str(&format!("\n[note: external call impact coverage incomplete; traversal truncated: {truncated}; unavailable repositories: {}]", graph.unavailable.join(", ")));
+                let unavailable = graph.unavailable.join(", ");
+                raw.push_str(&format!(
+                    "\n[note: external call impact coverage incomplete; traversal truncated: \
+                     {truncated}; unavailable repositories: {unavailable}]"
+                ));
             }
         }
         let (affected, unavailable) = crate::federation::affected_repositories(repos, provider);
@@ -8227,13 +8241,19 @@ pub(crate) fn federated_execution_path(
         .filter(visible)
         .collect();
     let ([start], [end]) = (sources.as_slice(), sinks.as_slice()) else {
-        return (source_repo.is_some() || sink_repo.is_some()).then(|| "No unique endpoints found; select the repository and exact symbol for each endpoint.".to_owned());
+        const NO_ENDPOINTS: &str = "No unique endpoints found; select the repository and \
+                                    exact symbol for each endpoint.";
+        return (source_repo.is_some() || sink_repo.is_some()).then(|| NO_ENDPOINTS.to_owned());
     };
     if start.repository == end.repository && source_repo.is_none() && sink_repo.is_none() {
         return None;
     }
     let Some(path) = graph.call_path(start, end, filter) else {
-        return Some("No verified execution path found between the selected repositories. Cross-repository call coverage may be incomplete or stale.".to_owned());
+        return Some(
+            "No verified execution path found between the selected repositories. \
+             Cross-repository call coverage may be incomplete or stale."
+                .to_owned(),
+        );
     };
     let steps: Vec<_> = path
         .iter()
@@ -11887,15 +11907,25 @@ pub fn get_graph_json_global(
         if crate::sanitize::validate_mcp_repo_key_arg(name).is_err() {
             return "{}".to_owned();
         }
+        let unavailable = || {
+            serde_json::json!({
+                "nodes": [], "edges": [], "partial": true, "unavailable_repositories": [name]
+            })
+            .to_string()
+        };
         return match repos.get(name) {
             Some(db) => match SqliteStore::open_read_only(db) {
-                Ok(store) => get_graph_json_at_head(&store, params, repo_head_from_registry_path(db).as_deref()),
+                Ok(store) => get_graph_json_at_head(
+                    &store,
+                    params,
+                    repo_head_from_registry_path(db).as_deref(),
+                ),
                 Err(error) => {
                     tracing::warn!(repo = %name, %error, "graph index unavailable");
-                    serde_json::json!({"nodes": [], "edges": [], "partial": true, "unavailable_repositories": [name]}).to_string()
+                    unavailable()
                 }
             },
-            None => serde_json::json!({"nodes": [], "edges": [], "partial": true, "unavailable_repositories": [name]}).to_string(),
+            None => unavailable(),
         };
     }
     let mut candidates: Vec<_> = repos
@@ -12031,13 +12061,31 @@ pub fn get_graph_json_global(
                     };
                     if let Some((repo, node)) = graph.node(endpoint) {
                         let score = score * 0.7;
-                        nodes.push(serde_json::json!({"id": to, "node_id": node.id.0.to_string(), "repo": repo, "repository_id": endpoint.repository.as_str(), "label": node_json_label(&node), "signature": node.vname.signature, "kind": node.kind, "path": node.vname.path, "line": node.line, "package": node.package, "score": score}));
+                        nodes.push(serde_json::json!({
+                            "id": to,
+                            "node_id": node.id.0.to_string(),
+                            "repo": repo,
+                            "repository_id": endpoint.repository.as_str(),
+                            "label": node_json_label(&node),
+                            "signature": node.vname.signature,
+                            "kind": node.kind,
+                            "path": node.vname.path,
+                            "line": node.line,
+                            "package": node.package,
+                            "score": score
+                        }));
                         scores.insert(to.clone(), score);
                         added = true;
                     }
                 }
                 if scores.contains_key(&source) && scores.contains_key(&target) {
-                    edges.push(serde_json::json!({"source":source,"target":target,"kind":"calls","provenance":"lsif","cross_repository":true}));
+                    edges.push(serde_json::json!({
+                        "source": source,
+                        "target": target,
+                        "kind": "calls",
+                        "provenance": "lsif",
+                        "cross_repository": true
+                    }));
                 }
             }
             if !added {
@@ -25605,6 +25653,13 @@ mod snippet_tests {
         notes.push(build_context_signals(
             &never_ran, true, false, false, None, None,
         ));
+        // Phase B ran, then a background update dropped calls (#1171).
+        let mut dropped = travsr_store::SqliteStore::open_in_memory().unwrap();
+        dropped.set_meta("vcs", "none").unwrap();
+        dropped.set_meta("last_commit", "plain-1").unwrap();
+        dropped.set_meta("phase_b_commit", "plain-1").unwrap();
+        dropped.set_meta("phase_b_dirty", "1").unwrap();
+        notes.push(phase_b_degraded_note(&dropped).unwrap_or_default());
         for note in &notes {
             assert!(note.contains("traced"), "{note}");
             assert!(!note.contains("commit"), "{note}");
