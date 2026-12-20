@@ -18666,8 +18666,15 @@ fn handle_control_message(
                 "embedding: no backend active".to_string()
             };
 
+            // A plain folder stores an internal stamp there, not a commit, as
+            // `travsr status` says.
+            let shown_commit = if s.get_meta("vcs").ok().flatten().as_deref() == Some("none") {
+                "none (plain folder)"
+            } else {
+                last_commit.as_str()
+            };
             let msg = format!(
-                "nodes: {nodes} | edges: {edges} | last_commit: {last_commit}\n\
+                "nodes: {nodes} | edges: {edges} | last_commit: {shown_commit}\n\
                  semantic: {phase_b_activity}\n\
                  {embed_line}"
             );
