@@ -167,7 +167,8 @@ pub fn run(
     if std::env::var("TRAVSR_DISABLE_REGISTRY").as_deref() != Ok("1") {
         if let Err(e) = travsr_store::registry::all_entries() {
             eprintln!(
-                "warning: indexed, but not registered, so `--global` and workspaces cannot see this repo: {e:#}"
+                "warning: indexed, but not registered, so `--global` and workspaces cannot \
+                 see this repo: {e:#}"
             );
         }
     }

@@ -63,7 +63,11 @@ pub async fn run(host: String, port: u16, tenants_dir: PathBuf) -> anyhow::Resul
             }
             let repos = tenant_catalog(&path, &tenant_id)?;
             if !repos.is_empty() {
-                tracing::info!(tenant = %tenant_id, repositories = repos.len(), "registered tenant");
+                tracing::info!(
+                    tenant = %tenant_id,
+                    repositories = repos.len(),
+                    "registered tenant"
+                );
                 tenant_repos.insert(tenant_id, repos);
             }
         }

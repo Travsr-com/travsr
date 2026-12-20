@@ -316,7 +316,12 @@ pub fn run(verbose: bool) -> anyhow::Result<()> {
             }
         };
 
-    let last_commit = payload.last_commit.as_deref().unwrap_or("(none)");
+    // A plain folder stores an internal `plain-<millis>` stamp there, not a commit.
+    let last_commit = match payload.last_commit.as_deref() {
+        _ if payload.vcs.as_deref() == Some("none") => "none (plain folder)",
+        Some(commit) => commit,
+        None => "(none)",
+    };
     let mut phase_b_state = phase_b_state(&payload);
     if payload.vcs.as_deref() == Some("none") {
         phase_b_state = travsr_mcp::plain_wording(&phase_b_state);

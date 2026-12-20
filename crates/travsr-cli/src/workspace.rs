@@ -145,6 +145,18 @@ pub fn init(root: &Path, opts: &Opts) -> anyhow::Result<bool> {
         }
         return Ok(false);
     }
+    // A folder inside a workspace would become a second, nested workspace, and
+    // `status` here already reports the enclosing one.
+    if let Some(ws) = root
+        .parent()
+        .and_then(travsr_store::workspace::find_workspace_root)
+    {
+        anyhow::bail!(
+            "{} is inside the workspace {}; run `travsr init` there to pick up its repos",
+            root.display(),
+            ws.display()
+        );
+    }
     if opts.json {
         anyhow::bail!(
             "{} is a folder of git repos, and `--json` reports one index; run \
@@ -205,7 +217,15 @@ pub fn init(root: &Path, opts: &Opts) -> anyhow::Result<bool> {
     }
 
     let members = &d.members;
+    let gone = gone_members(root);
     travsr_store::workspace::write_manifest(root, &discovered)?;
+    if !opts.quiet && !gone.is_empty() {
+        eprintln!(
+            "\nNo longer found, so dropped from the workspace: {}. Their indexes stay \
+             registered; `travsr repos --prune` forgets them.",
+            gone.join(", ")
+        );
+    }
     crate::init::maybe_connect(
         root,
         opts.no_connect,
@@ -227,6 +247,19 @@ pub fn init(root: &Path, opts: &Opts) -> anyhow::Result<bool> {
         );
     }
     Ok(true)
+}
+
+/// Members the manifest lists whose folder is gone (RFC-031 Q3).
+fn gone_members(root: &Path) -> Vec<String> {
+    if !root.join(travsr_store::workspace::MANIFEST).is_file() {
+        return Vec::new();
+    }
+    travsr_store::workspace::read_members(root)
+        .unwrap_or_default()
+        .iter()
+        .filter(|m| !m.is_dir())
+        .map(|m| rel(root, m))
+        .collect()
 }
 
 /// What a workspace init is about to do, for the prompt or a dry run.
@@ -287,7 +320,9 @@ fn retire_plain_index(root: &Path, exe: &Path) -> anyhow::Result<()> {
             let _ = travsr_store::registry::unregister(&key);
         }
     }
-    for name in ["graph.db", "graph.db-wal", "graph.db-shm"] {
+    // `repository.id` too: a later `register` here would read it as this
+    // retired index's identity and treat the folder as that repo moved.
+    for name in ["graph.db", "graph.db-wal", "graph.db-shm", "repository.id"] {
         let path = root.join(".travsr").join(name);
         if path.exists() {
             std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
@@ -516,6 +551,34 @@ mod tests {
         assert!(tmp.path().join(travsr_store::workspace::MANIFEST).is_file());
         assert!(!init(tmp.path(), &opts()).unwrap());
         assert!(!tmp.path().join(travsr_store::workspace::MANIFEST).exists());
+    }
+
+    /// A member whose folder is gone is named, so its index can be pruned.
+    #[test]
+    fn gone_members_lists_only_missing_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("alpha/.git")).unwrap();
+        travsr_store::workspace::write_manifest(
+            tmp.path(),
+            &["alpha".to_string(), "gamma".to_string()],
+        )
+        .unwrap();
+        assert_eq!(gone_members(tmp.path()), vec!["gamma".to_string()]);
+    }
+
+    /// A folder of repos inside a workspace is not made a nested workspace.
+    #[test]
+    fn init_refuses_a_nested_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("group/beta/.git")).unwrap();
+        travsr_store::workspace::write_manifest(tmp.path(), &["group/beta".to_string()]).unwrap();
+        let group = tmp.path().join("group");
+        let err = init(&group, &opts()).unwrap_err();
+        assert!(
+            err.to_string().contains(&tmp.path().display().to_string()),
+            "{err}"
+        );
+        assert!(!group.join(travsr_store::workspace::MANIFEST).exists());
     }
 
     /// `--json` reports one index, so a workspace root refuses it up front.

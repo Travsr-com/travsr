@@ -1590,7 +1590,12 @@ async fn run(cli: Cli) -> Result<()> {
             if let Some(root) = workspace.as_deref() {
                 catalog = travsr_store::workspace::scoped_catalog(root, catalog)?;
             }
-            let mut args = serde_json::json!({"source_repo": endpoints[0], "target_repo": endpoints[1], "offset": offset, "limit": limit});
+            let mut args = serde_json::json!({
+                "source_repo": endpoints[0],
+                "target_repo": endpoints[1],
+                "offset": offset,
+                "limit": limit
+            });
             if budget > 0 {
                 args["token_budget"] = serde_json::json!(budget);
             }
