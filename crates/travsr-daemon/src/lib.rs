@@ -3650,6 +3650,7 @@ fn capture_external_references(
 ) -> anyhow::Result<()> {
     if references.is_empty() || std::env::var("TRAVSR_DISABLE_REGISTRY").as_deref() == Ok("1") {
         store.replace_external_references(&[])?;
+        store.set_meta(EXTERNAL_UNRESOLVED_DIRS, "[]")?;
         return Ok(());
     }
     let root = root.canonicalize()?;
@@ -3661,6 +3662,7 @@ fn capture_external_references(
     let mut hashes: std::collections::HashMap<PathBuf, String> = std::collections::HashMap::new();
     let mut nodes = std::collections::HashMap::new();
     let mut external = Vec::new();
+    let mut unresolved = std::collections::BTreeSet::new();
     let mut read_hash = |path: &Path| -> Option<String> {
         if let Some(value) = hashes.get(path) {
             return Some(value.clone());
@@ -3691,6 +3693,7 @@ fn capture_external_references(
             .filter(|r| target.starts_with(r))
             .max_by_key(|r| r.components().count())
         else {
+            unresolved.extend(target.parent().map(Path::to_path_buf));
             continue;
         };
         let Ok(source) = root.join(&reference.caller_path).canonicalize() else {
@@ -3759,8 +3762,17 @@ fn capture_external_references(
         });
     }
     store.replace_external_references(&external)?;
+    store.set_meta(
+        EXTERNAL_UNRESOLVED_DIRS,
+        &serde_json::to_string(&unresolved)?,
+    )?;
     Ok(())
 }
+
+/// Folders holding external definitions that no registered repo contained at
+/// the last capture. A repo registered later that contains one has calls into
+/// it that only a Phase B rerun can trace (#1171).
+const EXTERNAL_UNRESOLVED_DIRS: &str = "external_unresolved_dirs_v1";
 
 /// Factored out of `init_repo_with_progress` so the background refresh
 /// (#318 O3, [`run_background_phase_b`]) writes results through the exact same
@@ -4931,11 +4943,15 @@ fn refresh_external_dependencies(
     if scheduler.is_running() || scheduler.is_pending() {
         return Ok(());
     }
-    let references = store
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .external_references()?;
-    if references.is_empty() {
+    let (references, unresolved) = {
+        let s = store.lock().unwrap_or_else(|error| error.into_inner());
+        let unresolved: Vec<PathBuf> = s
+            .get_meta(EXTERNAL_UNRESOLVED_DIRS)?
+            .and_then(|value| serde_json::from_str(&value).ok())
+            .unwrap_or_default();
+        (s.external_references()?, unresolved)
+    };
+    if references.is_empty() && unresolved.is_empty() {
         return Ok(());
     }
     let roots: Vec<_> = travsr_store::registry::all_repos()?
@@ -4945,6 +4961,28 @@ fn refresh_external_dependencies(
             Some((root, db))
         })
         .collect();
+    let rerun = |why: &str| -> anyhow::Result<()> {
+        let mut source = store.lock().unwrap_or_else(|error| error.into_inner());
+        if !scheduler.is_running() && source.get_meta("last_commit")?.is_some() {
+            source.delete_meta("phase_b_commit")?;
+            scheduler.mark_dirty();
+            tracing::info!("{why}; semantic refresh scheduled");
+        }
+        Ok(())
+    };
+    // A provider registered after the last capture: its calls were skipped.
+    let complete = |db: &Path| {
+        SqliteStore::open_read_only(db).is_ok_and(|p| {
+            p.get_meta("last_commit").ok().flatten() == p.get_meta("phase_b_commit").ok().flatten()
+                && p.get_meta("phase_b_dirty").ok().flatten().as_deref() != Some("1")
+        })
+    };
+    if roots
+        .iter()
+        .any(|(root, db)| unresolved.iter().any(|dir| dir.starts_with(root)) && complete(db))
+    {
+        return rerun("external dependency registered");
+    }
     let mut checked = std::collections::HashSet::new();
     for reference in references {
         let target = Path::new(&reference.definition_path);
@@ -4985,12 +5023,7 @@ fn refresh_external_dependencies(
         if manifest_changed
             || disk_hash(target).as_deref() != Some(reference.definition_hash.as_str())
         {
-            let mut source = store.lock().unwrap_or_else(|error| error.into_inner());
-            if !scheduler.is_running() && source.get_meta("last_commit")?.is_some() {
-                source.delete_meta("phase_b_commit")?;
-                scheduler.mark_dirty();
-                tracing::info!("external dependency changed; semantic refresh scheduled");
-            }
+            rerun("external dependency changed")?;
             break;
         }
     }
@@ -11428,6 +11461,56 @@ mod tests {
         assert_eq!(after[0].0, "github.com/acme/foo");
     }
 
+    /// #1171: a provider registered after the consumer's last capture holds
+    /// definitions that capture skipped, so the consumer reruns Phase B once the
+    /// provider's own index is complete, instead of waiting for a commit.
+    #[test]
+    fn a_provider_registered_later_reruns_phase_b() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home_tmp = tempfile::tempdir().unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", home_tmp.path());
+        std::env::remove_var("TRAVSR_DISABLE_REGISTRY");
+
+        let provider = home_tmp.path().join("provider");
+        std::fs::create_dir_all(provider.join("src")).unwrap();
+        let provider = provider.canonicalize().unwrap();
+        let consumer = std::sync::Mutex::new(SqliteStore::open_in_memory().unwrap());
+        {
+            let mut s = consumer.lock().unwrap();
+            s.set_meta("last_commit", "c1").unwrap();
+            s.set_meta("phase_b_commit", "c1").unwrap();
+            let skipped = vec![provider.join("src")];
+            s.set_meta(
+                EXTERNAL_UNRESOLVED_DIRS,
+                &serde_json::to_string(&skipped).unwrap(),
+            )
+            .unwrap();
+        }
+        let sched = phase_b_sched::PhaseBScheduler::new(std::time::Duration::from_secs(30));
+
+        refresh_external_dependencies(&consumer, &sched).unwrap();
+        assert!(!sched.is_pending(), "nothing registered yet");
+
+        std::fs::create_dir_all(provider.join(".travsr")).unwrap();
+        let db = provider.join(".travsr/graph.db");
+        {
+            let mut p = SqliteStore::open(&db).unwrap();
+            p.set_meta("last_commit", "p1").unwrap();
+            p.set_meta("phase_b_commit", "p1").unwrap();
+        }
+        travsr_store::registry::register(provider.to_str().unwrap(), &db).unwrap();
+        refresh_external_dependencies(&consumer, &sched).unwrap();
+        let rearmed = consumer.lock().unwrap().get_meta("phase_b_commit").unwrap();
+
+        match old_home {
+            Some(h) => std::env::set_var("HOME", h),
+            None => std::env::remove_var("HOME"),
+        }
+        assert!(sched.is_pending(), "the late provider must rerun Phase B");
+        assert_eq!(rearmed, None);
+    }
+
     /// #1118: a second background Phase B waits for the first to release the
     /// machine-wide lock, then proceeds.
     #[test]
@@ -14942,6 +15025,35 @@ mod tests {
         );
     }
 
+    /// #1171: a single save in a plain folder stamps the tree and arms Phase B,
+    /// as a burst does, so its `phase_b_dirty` is cleared by the rerun instead
+    /// of staying set until a manual `travsr init`. A git repo is left alone.
+    #[test]
+    fn a_plain_save_arms_phase_b_and_a_git_save_does_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = travsr_store::SqliteStore::open(&tmp.path().join("graph.db")).unwrap();
+        store
+            .set_signature_format_version(travsr_core::SIGNATURE_FORMAT_VERSION)
+            .unwrap();
+        store.set_meta("vcs", "git").unwrap();
+        store.set_meta("last_commit", "abc123").unwrap();
+        let store = std::sync::Mutex::new(store);
+        let sched = phase_b_sched::PhaseBScheduler::new(std::time::Duration::from_secs(30));
+        let last_commit = |store: &std::sync::Mutex<SqliteStore>| {
+            let s = store.lock().unwrap_or_else(|e| e.into_inner());
+            s.get_meta("last_commit").unwrap().unwrap_or_default()
+        };
+
+        arm_plain_phase_b(&store, &sched);
+        assert!(!sched.is_pending());
+        assert_eq!(last_commit(&store), "abc123");
+
+        store.lock().unwrap().set_meta("vcs", "none").unwrap();
+        arm_plain_phase_b(&store, &sched);
+        assert!(sched.is_pending(), "a plain save must arm Phase B");
+        assert!(last_commit(&store).starts_with("plain-"));
+    }
+
     /// RFC-031 D2: a plain folder (`vcs = none`) reconciles the walked tree on
     /// the startup tick and after the watcher dropped events, not otherwise.
     /// The walk honors the root's own `.gitignore` without git, and ignores one
@@ -16711,6 +16823,7 @@ impl Daemon {
                                     &lsp_sessions_worker,
                                 );
                             }
+                            arm_plain_phase_b(&store_worker, &sched_worker);
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                             if worker_stop_inner.load(std::sync::atomic::Ordering::Acquire) {
@@ -16968,8 +17081,13 @@ impl Daemon {
                                     dropped,
                                     &seen,
                                 );
-                                if let Err(error) = refresh_external_dependencies(&store_rc, &sched_rc) {
-                                    tracing::warn!(%error, "checking external dependency freshness");
+                                let refreshed =
+                                    refresh_external_dependencies(&store_rc, &sched_rc);
+                                if let Err(error) = refreshed {
+                                    tracing::warn!(
+                                        %error,
+                                        "checking external dependency freshness"
+                                    );
                                 }
                                 flag.store(false, std::sync::atomic::Ordering::Release);
                             });
@@ -17156,8 +17274,13 @@ impl Daemon {
                                     dropped,
                                     &seen,
                                 );
-                                if let Err(error) = refresh_external_dependencies(&store_rc, &sched_rc) {
-                                    tracing::warn!(%error, "checking external dependency freshness");
+                                let refreshed =
+                                    refresh_external_dependencies(&store_rc, &sched_rc);
+                                if let Err(error) = refreshed {
+                                    tracing::warn!(
+                                        %error,
+                                        "checking external dependency freshness"
+                                    );
                                 }
                                 flag.store(false, std::sync::atomic::Ordering::Release);
                             });
@@ -17619,11 +17742,6 @@ fn handle_watch_burst(
             }
         };
     let corpus = s.get_meta("corpus").ok().flatten().unwrap_or_default();
-    let plain = s.get_meta("vcs").ok().flatten().as_deref() == Some("none");
-    // Same guard as `reconcile_on_tick`'s stamp.
-    if plain && s.get_signature_format_version().ok() == Some(SIGNATURE_FORMAT_VERSION) {
-        let _ = s.set_meta("last_commit", &plain_tree_stamp());
-    }
     drop(s);
     // One file per lock, so `status` and `stop` get in during a long burst.
     for p in changed {
@@ -17638,10 +17756,28 @@ fn handle_watch_burst(
         let occ = changed_occ.iter().find(|(f, _)| *f == rel);
         let _ = s.record_pending_changed_occurrences(occ.map_or(&[], |(_, o)| o.as_slice()));
     }
-    if plain {
-        phase_b_scheduler.mark_dirty();
-    }
+    arm_plain_phase_b(store, phase_b_scheduler);
     enqueue_dirty_callers(callers, repo_root, index_tx);
+}
+
+/// A plain folder (RFC-031, `vcs = none`) has no commit to rerun Phase B on,
+/// so a change the watcher indexed stamps the tree and arms Phase B the way a
+/// new commit does. Without it one save left `phase_b_dirty` set, and every
+/// later answer said calls were dropped, until a manual `travsr init` (#1171).
+fn arm_plain_phase_b(
+    store: &std::sync::Mutex<SqliteStore>,
+    phase_b_scheduler: &phase_b_sched::PhaseBScheduler,
+) {
+    let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
+    if s.get_meta("vcs").ok().flatten().as_deref() != Some("none") {
+        return;
+    }
+    // Same guard as `reconcile_on_tick`'s stamp.
+    if s.get_signature_format_version().ok() == Some(SIGNATURE_FORMAT_VERSION) {
+        let _ = s.set_meta("last_commit", &plain_tree_stamp());
+    }
+    drop(s);
+    phase_b_scheduler.mark_dirty();
 }
 
 /// Normalize the `query` field of NL tool args so punctuation variants like
