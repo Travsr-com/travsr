@@ -10963,11 +10963,11 @@ fn overview_graph(
         };
         repo_overview_graph(&file_nodes, &pairs, token_budget)
     } else {
-        // #1054: the package drill labels every edge "imports", so it must be fed
-        // import-resolution pairs only. `resolved_dep_pairs` also folds in `ref/call`
+        // #1054: the package drill must be fed import-resolution pairs, not
+        // `resolved_dep_pairs(provenance)`, which also folds in tree-sitter `ref/call`
         // edges, and a Phase A bare-name call collision (e.g. `settle()` resolving to
         // `bench/*.mjs:settle`) then surfaced as a ghost "imports" edge to pkg:bench.
-        let mut pairs = match store.file_import_pairs(provenance) {
+        let imports = match store.file_import_pairs(provenance) {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!("overview_graph: file_import_pairs error: {e}");
@@ -10977,15 +10977,16 @@ fn overview_graph(
         // Rust files link through calls, not imports that resolve to a file, so
         // imports alone left a crate's drill with no edges at all. Compiler-resolved
         // calls are added; the bare-name tree-sitter ones stay out, as above.
+        let mut calls = Vec::new();
         for source in ["lsif", "scip"] {
             if provenance_allowed(provenance, source) {
                 match store.resolved_dep_pairs(source) {
-                    Ok(p) => pairs.extend(p),
+                    Ok(p) => calls.extend(p),
                     Err(e) => tracing::warn!("overview_graph: resolved_dep_pairs error: {e}"),
                 }
             }
         }
-        package_drill_graph(&file_nodes, &pairs, path_prefix, token_budget)
+        package_drill_graph(&file_nodes, &imports, &calls, path_prefix, token_budget)
     }
 }
 
@@ -11170,7 +11171,8 @@ fn file_symbol_graph(store: &SqliteStore, path: &str, provenance: &str, budget: 
 // O(F + P) where F = file nodes, P = import pairs
 fn package_drill_graph(
     file_nodes: &[String],
-    pairs: &[(String, String)],
+    imports: &[(String, String)],
+    calls: &[(String, String)],
     path_prefix: &str,
     token_budget: usize,
 ) -> String {
@@ -11215,7 +11217,13 @@ fn package_drill_graph(
     let mut edges_out: Vec<serde_json::Value> = Vec::new();
     let mut edge_seen: HashSet<(String, String)> = HashSet::new();
 
-    for (src_path, dst_path) in pairs {
+    // One edge per file pair: imports go first, so a pair linked by both an
+    // import and a call keeps "imports" and its link is not counted twice.
+    let tagged = imports
+        .iter()
+        .map(|p| (p, "imports"))
+        .chain(calls.iter().map(|p| (p, "calls")));
+    for ((src_path, dst_path), kind) in tagged {
         // src must be inside the prefix (src_path may be a function path — check prefix match)
         if !prefix_paths.contains(src_path.as_str()) {
             continue;
@@ -11237,7 +11245,7 @@ fn package_drill_graph(
                 edges_out.push(serde_json::json!({
                     "source": format!("file:{src_file}"),
                     "target": format!("file:{dst_path}"),
-                    "kind":   "imports",
+                    "kind":   kind,
                 }));
             }
         } else {
@@ -11264,7 +11272,7 @@ fn package_drill_graph(
                 edges_out.push(serde_json::json!({
                     "source": format!("file:{src_file}"),
                     "target": ghost_id,
-                    "kind":   "imports",
+                    "kind":   kind,
                 }));
             }
         }
@@ -15698,11 +15706,22 @@ mod tests {
             func("crate/src/a.rs", "fn:a"),
             func("crate/src/b.rs", "fn:b"),
         );
-        for n in [&fa, &fb, &ca, &cb] {
+        let fc = file("crate/src/c.rs");
+        let imp = Node::new(
+            VName::new("", "", "crate/src/a.rs", "rust", "use:c"),
+            "import",
+        );
+        for n in [&fa, &fb, &ca, &cb, &fc, &imp] {
             store.put_node(n).unwrap();
         }
         store
             .put_edge_lsif(&Edge::new(ca.id, cb.id, EdgeKind::RefCall))
+            .unwrap();
+        store
+            .put_edge(&Edge::new(fa.id, imp.id, EdgeKind::Depends))
+            .unwrap();
+        store
+            .put_edge(&Edge::new(imp.id, fc.id, EdgeKind::ResolvesTo))
             .unwrap();
         let raw = get_graph_json(
             &store,
@@ -15719,19 +15738,28 @@ mod tests {
         );
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         let edges = v["edges"].as_array().unwrap();
-        assert!(
+        let kind_to = |dst: &str| {
             edges
                 .iter()
-                .any(|e| e["source"] == "file:crate/src/a.rs"
-                    && e["target"] == "file:crate/src/b.rs"),
-            "a compiler-resolved call between two files must be a drill edge: {edges:?}"
+                .find(|e| e["source"] == "file:crate/src/a.rs" && e["target"] == dst)
+                .map(|e| e["kind"].clone())
+        };
+        assert_eq!(
+            kind_to("file:crate/src/b.rs"),
+            Some(serde_json::json!("calls")),
+            "a compiler-resolved call between two files must be a calls edge: {edges:?}"
+        );
+        assert_eq!(
+            kind_to("file:crate/src/c.rs"),
+            Some(serde_json::json!("imports")),
+            "an import between two files must stay an imports edge: {edges:?}"
         );
     }
 
-    // #1054 P1: the package drill labels every edge "imports", so a Phase A
-    // `ref/call` name-collision edge crossing the prefix boundary (e.g. a bare
-    // `settle()` resolving to `bench/run.mjs:settle`) must NOT surface as a ghost
-    // "imports" edge. Only depends->resolves-to import pairs may produce edges.
+    // #1054 P1: a Phase A `ref/call` name-collision edge crossing the prefix
+    // boundary (e.g. a bare `settle()` resolving to `bench/run.mjs:settle`) must
+    // NOT surface as a ghost edge. Only import pairs and compiler-resolved calls
+    // may produce edges.
     #[test]
     fn package_drill_graph_excludes_refcall_ghost_edges() {
         use travsr_core::{Edge, EdgeKind, Node, VName};
