@@ -134,6 +134,12 @@ pub fn init(root: &Path, opts: &Opts) -> anyhow::Result<bool> {
         }
     }
     if managed && d.members.is_empty() {
+        if !opts.quiet {
+            eprintln!(
+                "{} is a workspace with no repos yet; add one with `travsr workspace add <path>`",
+                root.display()
+            );
+        }
         return Ok(true);
     }
     if d.members.is_empty() {
