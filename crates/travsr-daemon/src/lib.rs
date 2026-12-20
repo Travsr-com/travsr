@@ -13890,6 +13890,38 @@ mod tests {
         assert!(s.get_file_hash("back/c.ts").unwrap().is_some());
     }
 
+    /// A save that changed no bytes, and the Remove of a path never indexed,
+    /// report no change, so a plain folder does not rerun Phase B for them.
+    #[test]
+    fn a_watch_event_reports_whether_it_changed_the_index() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        git_init(tmp.path());
+        let a = tmp.path().join("a.ts");
+        std::fs::write(&a, "export function a() {}\n").unwrap();
+        std::env::set_var("TRAVSR_DISABLE_REGISTRY", "1");
+        init_repo(tmp.path()).unwrap();
+
+        let store = std::sync::Mutex::new(
+            travsr_store::SqliteStore::open(&tmp.path().join(".travsr/graph.db")).unwrap(),
+        );
+        let (index_tx, _index_rx) =
+            std::sync::mpsc::sync_channel::<watcher::WatchEvent>(INDEX_QUEUE_CAP);
+        let sessions = std::sync::Mutex::new(EditorPlane::default());
+        let handle = |ev| handle_watch_event(ev, tmp.path(), &store, &index_tx, &sessions);
+
+        assert!(
+            !handle(watcher::WatchEvent::Upsert(a.clone())),
+            "same bytes"
+        );
+        std::fs::write(&a, "export function b() {}\n").unwrap();
+        assert!(handle(watcher::WatchEvent::Upsert(a.clone())), "edited");
+        let never = tmp.path().join("never.ts");
+        assert!(!handle(watcher::WatchEvent::Remove(never)), "never indexed");
+        std::fs::remove_file(&a).unwrap();
+        assert!(handle(watcher::WatchEvent::Remove(a.clone())), "deleted");
+    }
+
     /// A burst is indexed as one batch, and its files' calls are traced as a
     /// save traces them, not left until the next commit.
     #[test]
@@ -16814,8 +16846,9 @@ impl Daemon {
                                 std::thread::sleep(std::time::Duration::from_millis(5));
                                 continue;
                             }
+                            let mut changed = false;
                             for ev in evs {
-                                handle_watch_event(
+                                changed |= handle_watch_event(
                                     ev,
                                     &repo_worker,
                                     &store_worker,
@@ -16823,7 +16856,9 @@ impl Daemon {
                                     &lsp_sessions_worker,
                                 );
                             }
-                            arm_plain_phase_b(&store_worker, &sched_worker);
+                            if changed {
+                                arm_plain_phase_b(&store_worker, &sched_worker);
+                            }
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                             if worker_stop_inner.load(std::sync::atomic::Ordering::Acquire) {
@@ -17529,13 +17564,16 @@ fn file_matches_index(store: &SqliteStore, repo_root: &Path, path: &Path) -> boo
 /// file would re-record as `pending` the references the editor has meanwhile
 /// answered, and re-stashing would drop the changed region an in-flight report
 /// is still validated against.
+///
+/// Returns whether this call folded in a change, so a plain folder reruns
+/// Phase B for a real edit and not for a save that changed no bytes.
 fn process_saved_file(
     path: &Path,
     repo_root: &Path,
     store: &std::sync::Mutex<SqliteStore>,
     index_tx: &std::sync::mpsc::SyncSender<watcher::WatchEvent>,
     lsp_sessions: &std::sync::Mutex<EditorPlane>,
-) {
+) -> bool {
     let batch = [path.to_path_buf()];
     let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
     let already_indexed = file_matches_index(&s, repo_root, path);
@@ -17545,7 +17583,7 @@ fn process_saved_file(
                 // This save is already folded in, so the reindex above was a
                 // no-op (`callers` is empty) and the live lane has nothing new
                 // to say. Leaving the overlay and the stash alone is the point.
-                return;
+                return false;
             }
             // RFC-027 sections 6 and 7.3a: refresh this file's live
             // overlay, and on an interface edit the overlay of the files
@@ -17648,9 +17686,13 @@ fn process_saved_file(
                     .map(|(_, set)| set);
                 plane.stash_changed_occurrences(saved_vname, occ, scope_owned);
             }
-            enqueue_dirty_callers(callers, repo_root, index_tx)
+            enqueue_dirty_callers(callers, repo_root, index_tx);
+            true
         }
-        Err(e) => tracing::warn!(path=%path.display(), err=%e, "watcher reindex failed"),
+        Err(e) => {
+            tracing::warn!(path=%path.display(), err=%e, "watcher reindex failed");
+            false
+        }
     }
 }
 
@@ -17662,7 +17704,7 @@ fn handle_watch_event(
     // RFC-027 #813 P2: the editor plane, so a save can stash its changed-def
     // committed occurrences for the target request that follows it.
     lsp_sessions: &std::sync::Mutex<EditorPlane>,
-) {
+) -> bool {
     use watcher::WatchEvent;
 
     match ev {
@@ -17681,9 +17723,11 @@ fn handle_watch_event(
             // A directory removed or renamed away arrives as one event for
             // itself, none for its files: remove the indexed files under it.
             let mut gone = vec![vname_path.clone()];
-            if !path.exists() && s.get_file_hash(&vname_path).ok().flatten().is_none() {
+            let indexed = s.get_file_hash(&vname_path).ok().flatten().is_some();
+            if !path.exists() && !indexed {
                 gone.extend(s.file_paths_under(&vname_path).unwrap_or_default());
             }
+            let changed = indexed || gone.len() > 1;
             for p in gone {
                 match s.delete_file(&corpus, &p) {
                     Ok(callers) => enqueue_dirty_callers(callers, repo_root, index_tx),
@@ -17692,6 +17736,7 @@ fn handle_watch_event(
                     }
                 }
             }
+            changed
         }
     }
 }
@@ -17724,9 +17769,10 @@ fn handle_watch_burst(
         .collect();
     let (present, gone): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.is_file());
+    let mut removed = false;
     for p in gone {
         let ev = watcher::WatchEvent::Remove(p);
-        handle_watch_event(ev, repo_root, store, index_tx, lsp_sessions);
+        removed |= handle_watch_event(ev, repo_root, store, index_tx, lsp_sessions);
     }
     let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
     let changed: Vec<&PathBuf> = present
@@ -17743,6 +17789,7 @@ fn handle_watch_burst(
         };
     let corpus = s.get_meta("corpus").ok().flatten().unwrap_or_default();
     drop(s);
+    let any_change = removed || !changed.is_empty();
     // One file per lock, so `status` and `stop` get in during a long burst.
     for p in changed {
         let rel = p
@@ -17756,7 +17803,9 @@ fn handle_watch_burst(
         let occ = changed_occ.iter().find(|(f, _)| *f == rel);
         let _ = s.record_pending_changed_occurrences(occ.map_or(&[], |(_, o)| o.as_slice()));
     }
-    arm_plain_phase_b(store, phase_b_scheduler);
+    if any_change {
+        arm_plain_phase_b(store, phase_b_scheduler);
+    }
     enqueue_dirty_callers(callers, repo_root, index_tx);
 }
 
@@ -18259,8 +18308,12 @@ fn handle_control_message(
             // pass that arrives second finds the work done (`process_saved_file`).
             // Only for a file that is there to read: a deleted path is the
             // watcher's Remove event to handle, not this request's.
-            if abs_path.is_file() {
-                process_saved_file(&abs_path, repo_root, store, index_tx, lsp_sessions);
+            // The watcher's event for this save then finds it done and arms
+            // nothing, so a plain folder's Phase B is armed here.
+            if abs_path.is_file()
+                && process_saved_file(&abs_path, repo_root, store, index_tx, lsp_sessions)
+            {
+                arm_plain_phase_b(store, phase_b_scheduler);
             }
 
             let s = store.lock().unwrap_or_else(|e| e.into_inner());
