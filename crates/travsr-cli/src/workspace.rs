@@ -124,7 +124,9 @@ pub fn init(root: &Path, opts: &Opts) -> anyhow::Result<bool> {
     let discovered: Vec<String> = d.members.iter().map(|member| rel(root, member)).collect();
     let explicit = travsr_store::workspace::explicit_members(root)?;
     for member in explicit {
-        if !excluded.contains(&member)
+        // A folder that is gone is dropped from the manifest below, not initialized.
+        if member.is_dir()
+            && !excluded.contains(&member)
             && !d
                 .members
                 .iter()
@@ -134,6 +136,16 @@ pub fn init(root: &Path, opts: &Opts) -> anyhow::Result<bool> {
         }
     }
     if managed && d.members.is_empty() {
+        let gone = gone_members(root);
+        if !opts.dry_run && !gone.is_empty() {
+            travsr_store::workspace::write_manifest(root, &discovered)?;
+            if !opts.quiet {
+                eprintln!(
+                    "No longer found, so dropped from the workspace: {}.",
+                    gone.join(", ")
+                );
+            }
+        }
         if !opts.quiet {
             eprintln!(
                 "{} is a workspace with no repos yet; add one with `travsr workspace add <path>`",
@@ -413,6 +425,16 @@ pub fn run(action: WorkspaceAction) -> anyhow::Result<()> {
                 !directory.join(store::MANIFEST).exists(),
                 "workspace already exists"
             );
+            // As `init` does: the manifest would hide the folder's own index
+            // from every command while its daemon kept indexing the folder.
+            if directory.join(".travsr/graph.db").is_file() {
+                let exe = std::env::current_exe().context("finding current exe path")?;
+                retire_plain_index(&directory, &exe)?;
+                eprintln!(
+                    "Retired {}'s own index; its repos are indexed as workspace members.",
+                    directory.display()
+                );
+            }
             store::create(&directory)?;
         }
         WorkspaceAction::Add {
@@ -558,6 +580,26 @@ mod tests {
         assert!(tmp.path().join(travsr_store::workspace::MANIFEST).is_file());
         assert!(!init(tmp.path(), &opts()).unwrap());
         assert!(!tmp.path().join(travsr_store::workspace::MANIFEST).exists());
+    }
+
+    /// A repo added with `workspace add` and then deleted does not fail `init`,
+    /// which drops it from the manifest as `status` says it will.
+    #[test]
+    fn init_drops_an_explicit_member_whose_folder_is_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gone = tmp.path().join("gone").to_string_lossy().replace('\\', "/");
+        let manifest = tmp.path().join(travsr_store::workspace::MANIFEST);
+        std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        std::fs::write(
+            &manifest,
+            format!("members = []\nexplicit_members = [\"{gone}\"]\nmanaged = true\n"),
+        )
+        .unwrap();
+        assert!(init(tmp.path(), &opts()).unwrap());
+        assert!(travsr_store::workspace::explicit_members(tmp.path())
+            .unwrap()
+            .is_empty());
+        assert!(gone_members(tmp.path()).is_empty());
     }
 
     /// A member whose folder is gone is named, so its index can be pruned.

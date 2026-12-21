@@ -228,6 +228,18 @@ pub fn write_manifest(root: &Path, members: &[String]) -> anyhow::Result<()> {
         );
         membership.explicit.sort();
         membership.explicit.dedup();
+        // An explicit member whose folder is gone is dropped, as `init` reports.
+        let locations = member_locations(membership)?;
+        let gone: Vec<String> = membership
+            .explicit
+            .iter()
+            .filter(|m| !member_location(root, membership, &locations, m).is_dir())
+            .cloned()
+            .collect();
+        membership.explicit.retain(|m| !gone.contains(m));
+        for m in &gone {
+            membership.member_ids.remove(m);
+        }
         membership.discovered = members.to_vec();
         Ok(())
     })
@@ -386,6 +398,28 @@ mod tests {
         assert_eq!(
             excluded_members(&root).unwrap(),
             vec![outside.canonicalize().unwrap()]
+        );
+    }
+
+    /// An explicit member whose folder is gone is dropped on the next refresh.
+    #[test]
+    fn refresh_drops_explicit_members_whose_folder_is_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("collection");
+        let (kept, gone) = (tmp.path().join("kept"), tmp.path().join("gone"));
+        std::fs::create_dir_all(&kept).unwrap();
+        create(&root).unwrap();
+        update_manifest(&root, |manifest| {
+            for m in [&kept, &gone] {
+                manifest.explicit.push(m.to_string_lossy().into_owned());
+            }
+            Ok(())
+        })
+        .unwrap();
+        write_manifest(&root, &[]).unwrap();
+        assert_eq!(
+            explicit_members(&root).unwrap(),
+            vec![kept.canonicalize().unwrap()]
         );
     }
 

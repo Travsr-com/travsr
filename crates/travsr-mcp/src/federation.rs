@@ -48,7 +48,8 @@ fn relationships_from(
 ) -> (Vec<Relationship>, Vec<String>) {
     let mut manifests = BTreeMap::new();
     let mut unavailable = Vec::new();
-    let mut ordered: Vec<_> = repos.iter().collect();
+    // A registry entry whose index is gone is not a repo this scope holds.
+    let mut ordered: Vec<_> = repos.iter().filter(|(_, db)| db.exists()).collect();
     ordered.sort_by_key(|(name, _)| *name);
     for (repo, db) in ordered {
         match read_manifests(repo, db, &mut manifests) {
@@ -650,7 +651,9 @@ fn connection_sites(
             .into_iter()
             .filter_map(|node| {
                 let name = node.vname.signature.rsplit('/').next()?.to_owned();
-                Some((node.vname.path, name))
+                // An external test package (`package sdk_test` in `_test.go`)
+                // shares its directory with the package and cannot be imported.
+                (!name.ends_with("_test")).then_some((node.vname.path, name))
             })
             .collect()
     } else {
@@ -752,7 +755,9 @@ fn connection_sites(
                 continue;
             }
         };
-        let text = std::str::from_utf8(&bytes)?;
+        // Lossy: the uses are parsed from the bytes, and one file that is not
+        // UTF-8 must not cost the relation every other file's sites.
+        let text = String::from_utf8_lossy(&bytes);
         let lines: Vec<_> = text.lines().collect();
         let definitions = source.store.nodes_at_path(&file)?;
         let uses = match manifest_name {
@@ -871,7 +876,8 @@ impl SemanticGraph {
         let repos = catalog.paths();
         let mut repositories = BTreeMap::new();
         let mut unavailable = Vec::new();
-        for (name, db) in repos {
+        // A registry entry whose index is gone is not a repo this scope holds.
+        for (name, db) in repos.iter().filter(|(_, db)| db.exists()) {
             let Some(root) = db
                 .parent()
                 .and_then(Path::parent)
@@ -2151,6 +2157,46 @@ mod tests {
         assert_eq!(
             symbols,
             [module, "New", &format!("{module}/client"), "Dial"]
+        );
+        // An external test package beside `client`, and a consumer file that is
+        // not UTF-8, cost no site.
+        SqliteStore::open(&provider_db)
+            .unwrap()
+            .put_node(&Node::new(
+                VName::new("sdk", "", "client", "go", "go-pkg:client/client_test"),
+                "go-pkg",
+            ))
+            .unwrap();
+        let mut latin = b"package main\n// caf\xe9\n".to_vec();
+        latin.extend(format!("import \"{module}/client\"\nfunc l() {{ client.Dial() }}\n").bytes());
+        std::fs::write(consumer.join("latin.go"), &latin).unwrap();
+        let mut store = SqliteStore::open(&consumer_db).unwrap();
+        store.put_file_hash("latin.go", &hash(&latin)).unwrap();
+        store
+            .put_node(&Node::new(
+                VName::new(
+                    "app",
+                    "",
+                    "latin.go",
+                    "go",
+                    format!("import:{module}/client"),
+                ),
+                "import",
+            ))
+            .unwrap();
+        drop(store);
+        let details = repository_connection(&repos, "app", "sdk").unwrap();
+        let symbols: Vec<_> = details["sites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|site| site["source"]["symbol"].as_str().unwrap().to_owned())
+            .collect();
+        let client = format!("{module}/client");
+        assert_eq!(
+            symbols,
+            [&client, "Dial", module, "New", &client, "Dial"],
+            "{details}"
         );
         write_consumer("v1.2.0");
         assert!(relationships(&repos).0.is_empty());

@@ -123,7 +123,7 @@ fn resolve_repo_root(start: &Path, mode: WorktreeMode) -> anyhow::Result<PathBuf
             // members, unless a registered root sits below it.
             // Both are ancestors of `start`, so they compare as spelled:
             // canonicalizing one side alone breaks the match on Windows (`\\?\`).
-            let registered = registered_ancestor(start);
+            let registered = plain_index_ancestor(start).or_else(|| registered_ancestor(start));
             if let Some(ws) = travsr_store::workspace::find_workspace_root(start) {
                 if !registered
                     .as_ref()
@@ -362,6 +362,25 @@ pub(crate) fn worktree_note_suppressed() -> bool {
 
 /// Find the deepest registered repo root that is an ancestor of (or equal to)
 /// `start`. Registry values are `<root>/.travsr/graph.db` paths.
+/// The nearest folder at or above `start` holding a plain-mode index (RFC-031
+/// D1, `vcs = none`). A plain folder has no `.git` to be found by, and a
+/// `TRAVSR_DISABLE_REGISTRY=1` init, or one whose registration failed, left it
+/// out of the registry, so its own index is what marks it.
+fn plain_index_ancestor(start: &Path) -> Option<PathBuf> {
+    start
+        .ancestors()
+        .find(|dir| {
+            let db = dir.join(".travsr/graph.db");
+            db.is_file()
+                && travsr_store::SqliteStore::open_read_only(&db)
+                    .ok()
+                    .and_then(|s| s.get_meta("vcs").ok().flatten())
+                    .as_deref()
+                    == Some("none")
+        })
+        .map(Path::to_path_buf)
+}
+
 fn registered_ancestor(start: &Path) -> Option<PathBuf> {
     let repos = registry::all_repos().ok()?;
     let mut best: Option<PathBuf> = None;
@@ -388,6 +407,23 @@ fn registered_ancestor(start: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    /// A plain folder is found by its own index, so it works below its root
+    /// with no registry entry (`TRAVSR_DISABLE_REGISTRY=1 travsr init`).
+    #[test]
+    fn plain_folder_resolves_without_a_registry_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("notes");
+        std::fs::create_dir_all(root.join(".travsr")).unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let mut store = travsr_store::SqliteStore::open(&root.join(".travsr/graph.db")).unwrap();
+        store.set_meta("vcs", "none").unwrap();
+        drop(store);
+        assert_eq!(
+            resolve_repo_root(&root.join("sub"), WorktreeMode::StayInWorktree).unwrap(),
+            root
+        );
+    }
 
     fn git(dir: &Path, args: &[&str]) -> bool {
         Command::new("git")

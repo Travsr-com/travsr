@@ -7161,7 +7161,7 @@ fn plain_tree_files(repo_root: &Path) -> Vec<PathBuf> {
 /// folder, recorded as `vcs = none` at init, has no HEAD, so it reconciles the
 /// whole walked tree at daemon start, and again on any tick after the watcher
 /// dropped events (#736): `dropped` is the running total, and `seen` the total
-/// at the last reconcile (`u64::MAX` before the first one). RFC-031 D2.
+/// at the last reconcile that succeeded (`u64::MAX` before one has). RFC-031 D2.
 fn reconcile_on_tick(
     repo_root: &Path,
     store: &std::sync::Mutex<SqliteStore>,
@@ -7177,7 +7177,7 @@ fn reconcile_on_tick(
     if !plain {
         return reconcile_head_drift(repo_root, store, phase_b_scheduler, index_tx);
     }
-    if seen.swap(dropped, std::sync::atomic::Ordering::AcqRel) == dropped {
+    if seen.load(std::sync::atomic::Ordering::Acquire) == dropped {
         return false;
     }
     let paths = plain_tree_files(repo_root);
@@ -7186,10 +7186,12 @@ fn reconcile_on_tick(
     let (dirty, files) = match reconcile_tracked_tree(repo_root, &mut s, paths) {
         Ok(r) => r,
         Err(e) => {
+            // `seen` stays put, so the next tick retries.
             tracing::warn!(err = %e, "plain reconcile: reindex failed");
             return false;
         }
     };
+    seen.store(dropped, std::sync::atomic::Ordering::Release);
     // Nothing changed on disk: the graph, and its Phase B, are already current,
     // so re-stamping would only rerun Phase B and report calls as untraced
     // while it runs.
@@ -15086,6 +15088,46 @@ mod tests {
         assert!(last_commit(&store).starts_with("plain-"));
     }
 
+    /// A plain reconcile that fails is retried on the next tick, though no more
+    /// events were dropped, instead of leaving the folder unindexed.
+    #[test]
+    fn reconcile_on_tick_plain_retries_after_a_failed_reconcile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("plain");
+        std::fs::create_dir_all(root.join(".travsr")).unwrap();
+        std::fs::write(root.join("a.ts"), "export function a() {}").unwrap();
+        let db = root.join(".travsr/graph.db");
+        let mut store = travsr_store::SqliteStore::open(&db).unwrap();
+        store
+            .set_signature_format_version(travsr_core::SIGNATURE_FORMAT_VERSION)
+            .unwrap();
+        store.set_meta("vcs", "none").unwrap();
+        let store = std::sync::Mutex::new(store);
+        let sched = phase_b_sched::PhaseBScheduler::new(std::time::Duration::from_secs(30));
+        let (index_tx, _index_rx) =
+            std::sync::mpsc::sync_channel::<watcher::WatchEvent>(INDEX_QUEUE_CAP);
+        let seen = std::sync::atomic::AtomicU64::new(u64::MAX);
+        let files_table = |sql: &str| {
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute_batch(sql)
+                .unwrap();
+        };
+
+        // With the files table gone the reindex fails.
+        files_table("ALTER TABLE files RENAME TO files_away");
+        assert!(!reconcile_on_tick(
+            &root, &store, &sched, &index_tx, 0, &seen
+        ));
+        files_table("ALTER TABLE files_away RENAME TO files");
+        assert!(
+            reconcile_on_tick(&root, &store, &sched, &index_tx, 0, &seen),
+            "the failed reconcile must be retried"
+        );
+        let s = store.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(s.get_all_file_hashes().unwrap().contains_key("a.ts"));
+    }
+
     /// RFC-031 D2: a plain folder (`vcs = none`) reconciles the walked tree on
     /// the startup tick and after the watcher dropped events, not otherwise.
     /// The walk honors the root's own `.gitignore` without git, and ignores one
@@ -17783,7 +17825,22 @@ fn handle_watch_burst(
         match reindex_files_reporting(&present, repo_root, &mut s) {
             Ok(r) => r,
             Err(e) => {
-                tracing::warn!(files = present.len(), err = %e, "watcher burst reindex failed");
+                drop(s);
+                tracing::warn!(
+                    files = present.len(),
+                    err = %e,
+                    "watcher burst reindex failed; indexing its files one save at a time"
+                );
+                // A failed batch must not lose its events: take each file as a
+                // single save, the path a burst replaces.
+                let mut any_change = removed;
+                for p in &present {
+                    let ev = watcher::WatchEvent::Upsert(p.clone());
+                    any_change |= handle_watch_event(ev, repo_root, store, index_tx, lsp_sessions);
+                }
+                if any_change {
+                    arm_plain_phase_b(store, phase_b_scheduler);
+                }
                 return;
             }
         };

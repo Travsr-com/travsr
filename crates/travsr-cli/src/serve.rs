@@ -28,6 +28,7 @@ pub async fn run(host: String, port: u16, tenants_dir: PathBuf) -> anyhow::Resul
                 tenants_dir.display()
             )
         })?;
+        let canonical_tenants = tenants_dir.canonicalize()?;
 
         for entry in read_dir.flatten() {
             let path = entry.path();
@@ -53,10 +54,16 @@ pub async fn run(host: String, port: u16, tenants_dir: PathBuf) -> anyhow::Resul
                 continue;
             }
 
-            let canonical_tenants = tenants_dir.canonicalize()?;
-            let canonical_tenant = path.canonicalize()?;
+            // A tenant directory that cannot be read now is skipped, as below.
+            let (canonical_tenant, file_type) = match (path.canonicalize(), entry.file_type()) {
+                (Ok(canonical), Ok(file_type)) => (canonical, file_type),
+                (Err(error), _) | (_, Err(error)) => {
+                    tracing::warn!(tenant = %tenant_id, %error, "skipping tenant directory");
+                    continue;
+                }
+            };
             if canonical_tenant.parent() != Some(canonical_tenants.as_path())
-                || entry.file_type()?.is_symlink()
+                || file_type.is_symlink()
             {
                 tracing::warn!(tenant = %tenant_id, "tenant directory escapes catalog");
                 continue;

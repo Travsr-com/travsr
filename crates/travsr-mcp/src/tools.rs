@@ -1505,7 +1505,7 @@ pub fn get_callers_global(
         let head = repos
             .get(repo_name)
             .and_then(|db| repo_head_from_registry_path(db));
-        let raw = get_callers_raw_scoped(store, symbol, path, repos.len() > 1, &mut local_count);
+        let raw = get_callers_raw_scoped(store, symbol, path, multi_repo(repos), &mut local_count);
         answered |= !raw.is_empty();
         let has_live = raw.contains(LIVE_MARKER);
         let result = append_read_notes(store, raw, head.as_deref(), has_live);
@@ -1547,7 +1547,7 @@ pub fn get_callers_global(
             .collect::<Vec<_>>()
             .join("\n")
     };
-    let raw = if external_count > 0 || (repos.len() > 1 && local_count > 0) {
+    let raw = if external_count > 0 || (multi_repo(repos) && local_count > 0) {
         let total = local_count + external_count;
         format!(
             "[note: {total} recorded call locations ({local_count} repository-local recorded \
@@ -3240,7 +3240,7 @@ pub fn find_references_global(
     let mut answered = external_count + candidate_count > 0;
     let raw = collect_global(repos, repo, |store, repo_name, single| {
         let result =
-            find_references_raw_scoped(store, symbol, path, repos.len() > 1, &mut local_count);
+            find_references_raw_scoped(store, symbol, path, multi_repo(repos), &mut local_count);
         answered |= !result.is_empty();
         let result = if result.is_empty() || single {
             result
@@ -3278,7 +3278,7 @@ pub fn find_references_global(
             .collect::<Vec<_>>()
             .join("\n")
     };
-    let raw = if external_count > 0 || (repos.len() > 1 && local_count > 0) {
+    let raw = if external_count > 0 || (multi_repo(repos) && local_count > 0) {
         let total = local_count + external_count;
         format!(
             "[note: {total} recorded reference locations ({local_count} repository-local \
@@ -4433,6 +4433,12 @@ fn resolve_repo_db_path<'a>(
     }
 }
 
+/// Whether more than one registry entry still has its index: an entry whose
+/// graph.db is gone is not a repo a fan-out answers for.
+fn multi_repo(repos: &HashMap<String, PathBuf>) -> bool {
+    repos.values().filter(|db| db.exists()).nth(1).is_some()
+}
+
 fn collect_global(
     repos: &HashMap<String, PathBuf>,
     target_repo: Option<&str>,
@@ -4464,7 +4470,14 @@ fn collect_global(
         None => repos.iter().map(|(k, v)| (k.as_str(), v)).collect(),
     };
 
-    let mut candidates = candidates;
+    // Filter stale entries before computing `single` so that a registry with
+    // one live repo and one deleted-db repo is treated as single-repo (no
+    // per-repo prefix on the output), and a deleted index is not reported as
+    // one that could not be opened.
+    let mut candidates: Vec<(&str, &PathBuf)> = candidates
+        .into_iter()
+        .filter(|(_, db)| db.exists())
+        .collect();
     candidates.sort_by_key(|(name, _)| *name);
     let single = candidates.len() == 1;
     let mut parts = Vec::new();
@@ -5005,7 +5018,7 @@ pub fn get_blast_radius_global(
                 .join("\n")
         }
     });
-    let mut raw = if repos.len() > 1 && !raw.is_empty() {
+    let mut raw = if multi_repo(repos) && !raw.is_empty() {
         format!("Repository-local impact:\n{raw}")
     } else {
         raw
@@ -7009,6 +7022,7 @@ pub fn search_symbol_global(
         }
         let mut candidates: Vec<(&str, &PathBuf)> =
             repos.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        candidates.retain(|(_, db)| db.exists());
         candidates.sort_by_key(|(name, _)| *name);
         let single = candidates.len() == 1;
 
@@ -8184,7 +8198,7 @@ pub fn get_execution_path_global(
         tracing::warn!("get_execution_path_global rejected invalid sink: {reason}");
         return String::new();
     }
-    if repo.is_none() && repos.len() > 1 {
+    if repo.is_none() && multi_repo(repos) {
         if let Some(path) = federated_execution_path(catalog, source, sink, None, None, filter) {
             return sanitize_for_mcp(&path);
         }
@@ -10605,7 +10619,7 @@ pub fn get_context_global(
     // sidecar, so `get_callers` and friends never pay for a model load. With a
     // single candidate the per-repo `[repo: ...]` header never applied, so it is
     // not reproduced here.
-    if repo.is_none() && repos.len() > 1 {
+    if repo.is_none() && multi_repo(repos) {
         if let Some(result) = crate::federation::linked_context(
             repos,
             seed_query,
@@ -10639,7 +10653,9 @@ pub fn get_context_global(
     } else {
         let mut candidates = Vec::new();
         let mut skipped = Vec::new();
-        for (name, db) in repos {
+        let live: Vec<_> = repos.iter().filter(|(_, db)| db.exists()).collect();
+        let single = live.len() == 1;
+        for (name, db) in live {
             match SqliteStore::open_read_only(db) {
                 Ok(store) => {
                     let exact = store
@@ -10679,7 +10695,7 @@ pub fn get_context_global(
                     if result.contains("[note: no grounded match") {
                         abstention.get_or_insert(result);
                     } else if !result.is_empty() {
-                        parts.push(if repos.len() == 1 {
+                        parts.push(if single {
                             result
                         } else {
                             format!("[repo: {name}]\n{result}")
@@ -11910,7 +11926,8 @@ pub fn get_graph_json_global(
         return graph.to_string();
     }
     let overview = matches!(params.mode, "overview" | "file-symbols");
-    if let Some(name) = repo.filter(|_| overview || repos.len() < 2 || params.kind_filter == "file")
+    if let Some(name) =
+        repo.filter(|_| overview || !multi_repo(repos) || params.kind_filter == "file")
     {
         if crate::sanitize::validate_mcp_repo_key_arg(name).is_err() {
             return "{}".to_owned();
@@ -11938,7 +11955,7 @@ pub fn get_graph_json_global(
     }
     let mut candidates: Vec<_> = repos
         .iter()
-        .filter(|(name, _)| repo.map_or(true, |selected| selected == name.as_str()))
+        .filter(|(name, db)| repo.map_or(true, |selected| selected == name.as_str()) && db.exists())
         .collect();
     candidates.sort_by_key(|(name, _)| *name);
     let mut seen_repos = HashSet::new();
@@ -12014,7 +12031,7 @@ pub fn get_graph_json_global(
     if !overview
         && params.kind_filter.is_empty()
         && !nodes.is_empty()
-        && repos.len() > 1
+        && multi_repo(repos)
         && provenance_allowed(params.provenance, "lsif")
     {
         let graph = crate::federation::SemanticGraph::open(catalog);
@@ -12987,6 +13004,40 @@ mod tests {
             result.contains("badrepo"),
             "the skipped repo must be named in the payload, got: {result}"
         );
+    }
+
+    /// A registry entry whose graph.db is gone (a deleted checkout, a test temp
+    /// dir) is not a repo the fan-out could not open: one live repo next to it
+    /// answers as the only repo, with no partial note and no `[repo]` prefix.
+    #[test]
+    fn global_fanouts_leave_out_entries_whose_index_is_gone() {
+        let good_dir = tempfile::tempdir().unwrap();
+        let good = seed_fanout_repo(good_dir.path(), 3);
+        let repos: HashMap<String, PathBuf> = [
+            ("goodrepo".to_string(), good),
+            (
+                "gonerepo".to_string(),
+                good_dir.path().join("gone/graph.db"),
+            ),
+        ]
+        .into();
+        for (tool, out) in [
+            ("get_repo_map", get_repo_map_global(&repos, None)),
+            (
+                "search_symbol",
+                search_symbol_global(&repos, "Widget", None, false),
+            ),
+        ] {
+            assert!(out.contains("Widget0"), "{tool} must answer, got: {out}");
+            assert!(
+                !out.contains("gonerepo"),
+                "{tool} named the gone entry: {out}"
+            );
+            assert!(
+                !out.contains("[goodrepo]"),
+                "{tool} prefixed one repo: {out}"
+            );
+        }
     }
 
     #[test]
