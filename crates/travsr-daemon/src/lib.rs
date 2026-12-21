@@ -3986,6 +3986,19 @@ fn write_phase_b_results(
     // Dropped outright — node, inbound refs, and edges — so they stop
     // surviving as orphan duplicates that steal spec-file reference edges.
     let dropped = unify.dropped;
+    // Unified and dropped nodes are never written, so a stored copy is an orphan
+    // left by an older build, which skipped unification for a run with no
+    // references. Removing it heals such an index on its next Phase B run.
+    let stale: Vec<travsr_core::NodeId> = alias_map
+        .iter()
+        .filter(|(scip, ts)| scip != ts)
+        .map(|(scip, _)| *scip)
+        .chain(dropped.iter().copied())
+        .collect();
+    if let Err(e) = store.delete_nodes_by_id(&stale) {
+        write_failures += 1;
+        tracing::warn!("semantic analysis orphan cleanup error: {e:#}");
+    }
 
     // Refs whose callee is a dropped synthetic node would write an edge onto
     // a node that no longer exists (a dangling/ghost edge). Drop them: the
@@ -9860,6 +9873,57 @@ mod tests {
             .map(|n| n.vname.signature)
             .collect();
         assert_eq!(defs, vec!["fn:GoProvide".to_string()]);
+    }
+
+    /// An index from a build that skipped unification for a run with no
+    /// references holds the definition twice. The next run removes the stored
+    /// copy and its edges, and leaves the tree-sitter node alone.
+    #[test]
+    fn phase_b_removes_a_duplicate_an_older_run_stored() {
+        use travsr_core::{Edge, EdgeKind, Node, VName};
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let file = Node::new(VName::new("c", "", "prov.go", "go", "prov.go"), "file");
+        let ts = Node::new(
+            VName::new("c", "", "prov.go", "go", "fn:GoProvide"),
+            "function",
+        )
+        .with_line(3)
+        .with_end_line(3);
+        let scip = Node::new(
+            VName::new(
+                "c",
+                "",
+                "prov.go",
+                "go",
+                "scip:prov.go:scip-go gomod github.com/acme/goprov . goprov/GoProvide().",
+            ),
+            "function",
+        )
+        .with_line(3);
+        let defines = |dst| Edge::new(file.id, dst, EdgeKind::DefinesBinding);
+        store
+            .write_phase_b_batch(
+                &[file.clone(), ts.clone()],
+                &[defines(ts.id)],
+                "tree-sitter",
+            )
+            .unwrap();
+        store
+            .write_phase_b_batch(std::slice::from_ref(&scip), &[defines(scip.id)], "scip")
+            .unwrap();
+        write_phase_b_results(
+            &mut store,
+            "c",
+            vec![scip.clone()],
+            vec![],
+            vec![],
+            travsr_plugin_host::PhaseBOutcome::default(),
+            (0, 0),
+        );
+        assert!(store.get_node(scip.id).unwrap().is_none());
+        assert!(store.iter_edges_to(scip.id).unwrap().is_empty());
+        assert!(store.get_node(ts.id).unwrap().is_some());
+        assert_eq!(store.iter_edges_to(ts.id).unwrap().len(), 1);
     }
 
     #[test]

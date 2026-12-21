@@ -2925,6 +2925,67 @@ impl SqliteStore {
         .map_err(|e| StoreError::Database(e.to_string()))
     }
 
+    /// Delete the stored nodes among `ids`, with their edges and FTS rows, as
+    /// [`Self::delete_nodes_for_path`] does for a path. An id that is not stored
+    /// costs one lookup. Returns the number of nodes removed.
+    pub fn delete_nodes_by_id(&mut self, ids: &[NodeId]) -> Result<u64, StoreError> {
+        (|| -> AnyResult<u64> {
+            let tx = self
+                .conn
+                .transaction()
+                .context("starting delete transaction")?;
+            let mut removed = 0u64;
+            for id in ids {
+                let id = node_id_to_i64(*id);
+                let stored = tx
+                    .prepare_cached("SELECT 1 FROM nodes WHERE id = ?1")?
+                    .exists(params![id])
+                    .context("looking up node to delete")?;
+                if !stored {
+                    continue;
+                }
+                tx.execute("DELETE FROM edges WHERE src = ?1 OR dst = ?1", params![id])
+                    .context("deleting edges for node")?;
+                let tokens: Option<String> = tx
+                    .query_row(
+                        "SELECT tokens FROM nodes_fts_map WHERE node_id = ?1",
+                        params![id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .context("loading FTS tokens for node")?;
+                if let Some(tokens) = tokens {
+                    tx.execute(
+                        "INSERT INTO nodes_fts(nodes_fts, rowid, tokens) VALUES('delete', ?1, ?2)",
+                        params![id, tokens],
+                    )
+                    .context("retracting FTS row for node")?;
+                    tx.execute("DELETE FROM nodes_fts_map WHERE node_id = ?1", params![id])
+                        .context("removing nodes_fts_map row for node")?;
+                    Self::vocab_decrement(&tx, &tokens)?;
+                }
+                tx.execute(
+                    "INSERT INTO nodes_fts_words(nodes_fts_words, rowid, sig, path) \
+                     SELECT 'delete', node_id, sig_words, path_words \
+                     FROM nodes_fts_words_map WHERE node_id = ?1",
+                    params![id],
+                )
+                .context("retracting FTS word row for node")?;
+                tx.execute(
+                    "DELETE FROM nodes_fts_words_map WHERE node_id = ?1",
+                    params![id],
+                )
+                .context("removing nodes_fts_words_map row for node")?;
+                removed += tx
+                    .execute("DELETE FROM nodes WHERE id = ?1", params![id])
+                    .context("deleting node")? as u64;
+            }
+            tx.commit().context("committing delete transaction")?;
+            Ok(removed)
+        })()
+        .map_err(|e| StoreError::Database(format!("{e:#}")))
+    }
+
     /// True file-deletion GC: removes all nodes, both-direction edges, FTS rows,
     /// and the `files` hash row for `path`. Returns the set of caller file paths
     /// that had inbound edges to the deleted nodes so the daemon can enqueue them
