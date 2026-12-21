@@ -63,6 +63,15 @@ pub fn path_parts(path: &str) -> Vec<&str> {
         .collect()
 }
 
+/// The components of a relative repo name (`core`, `teamA/core`), which may
+/// match the trailing components of a registry key. `None` for a full path,
+/// rooted or with a drive, which names one key and must match it whole.
+pub fn tail_parts(name: &str) -> Option<Vec<&str>> {
+    let full = name.starts_with(['/', '\\']) || name.as_bytes().get(1) == Some(&b':');
+    let parts = path_parts(name);
+    (!full && !parts.is_empty()).then_some(parts)
+}
+
 /// Outcome of [`unregister_resolving`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum UnregisterResult {
@@ -390,10 +399,14 @@ pub fn unregister_resolving(name: &str) -> anyhow::Result<UnregisterResult> {
     }
 
     // 3. A trailing part of the path, such as the name `repos_list` prints — unambiguous only.
-    let wanted = path_parts(name);
+    // A full path that missed steps 1 and 2 is not registered: it never falls
+    // through to a different checkout that ends the same way.
+    let Some(wanted) = tail_parts(name) else {
+        return Ok(UnregisterResult::NotFound);
+    };
     let base_matches: Vec<String> = repos
         .keys()
-        .filter(|k| !wanted.is_empty() && path_parts(k).ends_with(&wanted))
+        .filter(|k| path_parts(k).ends_with(&wanted))
         .cloned()
         .collect();
     match base_matches.len() {
@@ -778,6 +791,30 @@ mod tests {
             }
             // Nothing removed on an ambiguous match.
             assert_eq!(all_repos().unwrap().len(), 2);
+        });
+    }
+
+    /// A relative name removes the one repo whose path ends with it, but a full
+    /// path that is not registered removes nothing, even when a registered path
+    /// ends with the same components.
+    #[test]
+    fn unregister_resolving_matches_tails_of_relative_names_only() {
+        with_temp_home(|home| {
+            register("/mnt/backup/a/core", &home.join("a/graph.db")).unwrap();
+            assert_eq!(
+                unregister_resolving("/a/core").unwrap(),
+                UnregisterResult::NotFound
+            );
+            assert_eq!(
+                unregister_resolving(r"C:\a\core").unwrap(),
+                UnregisterResult::NotFound
+            );
+            assert_eq!(all_repos().unwrap().len(), 1);
+            assert_eq!(
+                unregister_resolving("a/core").unwrap(),
+                UnregisterResult::Removed
+            );
+            assert!(all_repos().unwrap().is_empty());
         });
     }
 

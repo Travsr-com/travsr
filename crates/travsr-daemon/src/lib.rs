@@ -3989,11 +3989,18 @@ fn write_phase_b_results(
     // Unified and dropped nodes are never written, so a stored copy is an orphan
     // left by an older build, which skipped unification for a run with no
     // references. Removing it heals such an index on its next Phase B run.
-    let stale: Vec<travsr_core::NodeId> = alias_map
+    // Only a SCIP or SemanticDB signature (`scip:`, `sdb:`) is sure to name a
+    // Phase B row: the Kotlin, Swift and Dart sidecars emit Phase-A-style
+    // signatures, so their id can be a tree-sitter node's own.
+    let stale: Vec<travsr_core::NodeId> = pb_nodes
         .iter()
-        .filter(|(scip, ts)| scip != ts)
-        .map(|(scip, _)| *scip)
-        .chain(dropped.iter().copied())
+        .filter(|n| {
+            ["scip:", "sdb:"]
+                .iter()
+                .any(|p| n.vname.signature.starts_with(p))
+        })
+        .filter(|n| alias_map.get(&n.id).is_some_and(|ts| *ts != n.id) || dropped.contains(&n.id))
+        .map(|n| n.id)
         .collect();
     if let Err(e) = store.delete_nodes_by_id(&stale) {
         write_failures += 1;
@@ -9924,6 +9931,37 @@ mod tests {
         assert!(store.iter_edges_to(scip.id).unwrap().is_empty());
         assert!(store.get_node(ts.id).unwrap().is_some());
         assert_eq!(store.iter_edges_to(ts.id).unwrap().len(), 1);
+    }
+
+    /// A Kotlin sidecar node carries a Phase-A-style signature, so its id can
+    /// be a tree-sitter node's own. Unified onto a different tree-sitter node,
+    /// it must not take the one it shares an id with down in the cleanup.
+    #[test]
+    fn phase_b_cleanup_keeps_a_tree_sitter_node_sharing_a_sidecar_id() {
+        use travsr_core::{Node, VName};
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let ts = |sig: &str, line| {
+            Node::new(VName::new("c", "", "a.kt", "kotlin", sig), "function")
+                .with_line(line)
+                .with_end_line(line)
+        };
+        let (method, twin) = (ts("method:Foo.foo", 3), ts("fn:Foo.foo", 9));
+        store
+            .write_phase_b_batch(&[method.clone(), twin.clone()], &[], "tree-sitter")
+            .unwrap();
+        let sidecar = ts("fn:Foo.foo", 3);
+        assert_eq!(sidecar.id, twin.id);
+        write_phase_b_results(
+            &mut store,
+            "c",
+            vec![sidecar],
+            vec![],
+            vec![],
+            travsr_plugin_host::PhaseBOutcome::default(),
+            (0, 0),
+        );
+        assert!(store.get_node(method.id).unwrap().is_some());
+        assert!(store.get_node(twin.id).unwrap().is_some());
     }
 
     #[test]

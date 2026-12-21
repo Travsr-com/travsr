@@ -2946,6 +2946,13 @@ impl SqliteStore {
                 }
                 tx.execute("DELETE FROM edges WHERE src = ?1 OR dst = ?1", params![id])
                     .context("deleting edges for node")?;
+                // #299 F7: `edge_sites` has no FK cascade; as in `delete_file`,
+                // a site into or out of a node that is gone for good goes too.
+                tx.execute(
+                    "DELETE FROM edge_sites WHERE src = ?1 OR dst = ?1",
+                    params![id],
+                )
+                .context("deleting edge_sites for node")?;
                 let tokens: Option<String> = tx
                     .query_row(
                         "SELECT tokens FROM nodes_fts_map WHERE node_id = ?1",
@@ -12907,6 +12914,42 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM edge_sites", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 0, "zero-line and self-loop rows are skipped");
+    }
+
+    /// A node deleted by id takes its occurrence sites, call and field, in
+    /// both directions with it, as `delete_file` does; other sites stay.
+    #[test]
+    fn delete_nodes_by_id_removes_its_sites() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let mut node = |sig: &str| {
+            let n = travsr_core::Node::new(
+                travsr_core::VName::new("c", "", "a.rs", "rust", sig),
+                "function",
+            );
+            store.put_node(&n).unwrap();
+            n.id
+        };
+        let (gone, caller, callee, other) = (
+            node("fn:gone"),
+            node("fn:caller"),
+            node("fn:callee"),
+            node("fn:other"),
+        );
+        store
+            .record_edge_sites(&[(caller, gone, 3, None), (gone, callee, 4, None)])
+            .unwrap();
+        store
+            .record_field_sites(&[(caller, gone, 5, None)])
+            .unwrap();
+        store
+            .record_edge_sites(&[(caller, other, 6, None)])
+            .unwrap();
+        assert_eq!(store.delete_nodes_by_id(&[gone]).unwrap(), 1);
+        let count: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM edge_sites", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1, "only the site between surviving nodes is left");
     }
 
     #[test]

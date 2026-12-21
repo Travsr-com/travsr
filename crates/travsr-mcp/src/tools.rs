@@ -1400,7 +1400,7 @@ pub fn get_dependencies_global(
         let result = if result.is_empty() || single {
             result
         } else {
-            let label = repo_short_name(repo_name, repos.keys().map(String::as_str));
+            let label = repo_short_name(repo_name, repos);
             result
                 .lines()
                 .map(|l| format!("[{label}] {l}"))
@@ -1454,7 +1454,7 @@ pub fn get_callers_global(
         if result.is_empty() || single {
             result
         } else {
-            let label = repo_short_name(repo_name, repos.keys().map(String::as_str));
+            let label = repo_short_name(repo_name, repos);
             result
                 .lines()
                 .map(|l| format!("[{label}] {l}"))
@@ -2998,7 +2998,7 @@ pub fn find_references_global(
         let result = if result.is_empty() || single {
             result
         } else {
-            let label = repo_short_name(repo_name, repos.keys().map(String::as_str));
+            let label = repo_short_name(repo_name, repos);
             result
                 .lines()
                 .map(|l| format!("[{label}] {l}"))
@@ -4119,7 +4119,7 @@ pub fn find_pattern_global(
         if result.is_empty() || single {
             result
         } else {
-            let label = repo_short_name(repo_name, repos.keys().map(String::as_str));
+            let label = repo_short_name(repo_name, repos);
             result
                 .lines()
                 .map(|l| format!("[{label}] {l}"))
@@ -4748,7 +4748,7 @@ pub fn get_blast_radius_global(
         if result.is_empty() || single {
             result
         } else {
-            let label = repo_short_name(repo_name, repos.keys().map(String::as_str));
+            let label = repo_short_name(repo_name, repos);
             result
                 .lines()
                 .map(|l| format!("[{label}] {l}"))
@@ -6678,7 +6678,7 @@ pub fn search_symbol_global(
             if result.is_empty() || single {
                 result
             } else {
-                let label = repo_short_name(repo_name, repos.keys().map(String::as_str));
+                let label = repo_short_name(repo_name, repos);
                 result
                     .lines()
                     .map(|l| format!("[{label}] {l}"))
@@ -6709,8 +6709,7 @@ pub fn search_symbol_global(
                         let text = if single {
                             result
                         } else {
-                            let label =
-                                repo_short_name(repo_name, repos.keys().map(String::as_str));
+                            let label = repo_short_name(repo_name, repos);
                             result
                                 .lines()
                                 .map(|l| format!("[{label}] {l}"))
@@ -7363,26 +7362,21 @@ pub fn synonym_list(store: &SqliteStore) -> String {
 // are valid on the stdio server regardless of which repo it was started for.
 
 /// The name a repo is shown by: the shortest trailing part of its registry key
-/// `name` that no other key in `keys` ends with, or the basename when none is
-/// unique. `repos_list` lists repos by it and global results are labelled with
-/// it; `resolve_repo_arg` and `repos_remove` take it back.
-pub(crate) fn repo_short_name<'a>(
-    name: &str,
-    keys: impl Iterator<Item = &'a str> + Clone,
-) -> String {
-    let parts = travsr_store::registry::path_parts(name);
+/// `name` that `resolve_repo_arg` takes back to this repo's graph.db among all
+/// of `repos`, or the verbatim-stripped key when no trailing part does. Global
+/// results are labelled with it and `repos_list` lists repos by it, so every
+/// label works as the `repo` argument.
+pub(crate) fn repo_short_name(name: &str, repos: &HashMap<String, PathBuf>) -> String {
+    let full = travsr_store::registry::strip_verbatim_prefix(name).into_owned();
+    let db = repos.get(name);
+    let parts = travsr_store::registry::path_parts(&full);
     (1..=parts.len())
-        .map(|n| &parts[parts.len() - n..])
+        .map(|n| parts[parts.len() - n..].join("/"))
         .find(|tail| {
-            keys.clone()
-                .filter(|other| travsr_store::registry::path_parts(other).ends_with(tail))
-                .count()
-                == 1
+            crate::server::resolve_repo_name(repos, tail, &|_| true)
+                .is_ok_and(|key| repos.get(&key) == db)
         })
-        .map_or_else(
-            || travsr_store::registry::display_name(name),
-            |tail| tail.join("/"),
-        )
+        .unwrap_or(full)
 }
 
 /// List registry entries as TSV: `name\tdb_path\t{0|1}\tstatus`, where the
@@ -7400,6 +7394,10 @@ pub fn repos_list() -> String {
     };
     let mut rows: Vec<(String, travsr_store::registry::RepoEntry)> = repos.into_iter().collect();
     rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let dbs: HashMap<String, PathBuf> = rows
+        .iter()
+        .map(|(k, entry)| (k.clone(), entry.db_path.clone()))
+        .collect();
     rows.iter()
         .map(|(name, entry)| {
             let status = entry.index_status();
@@ -7411,7 +7409,7 @@ pub fn repos_list() -> String {
             // UX-018: emit the basename as the display Name and the verbatim-
             // stripped full path, matching the CLI `repos` table. `repos_remove`
             // resolves either back to the registry key.
-            let display = repo_short_name(name, rows.iter().map(|(k, _)| k.as_str()));
+            let display = repo_short_name(name, &dbs);
             let path =
                 travsr_store::registry::strip_verbatim_prefix(&entry.db_path.to_string_lossy())
                     .into_owned();
@@ -7884,7 +7882,7 @@ pub fn get_execution_path_global(
         if result.is_empty() || single {
             result
         } else {
-            let label = repo_short_name(repo_name, repos.keys().map(String::as_str));
+            let label = repo_short_name(repo_name, repos);
             result
                 .lines()
                 .map(|l| format!("[{label}] {l}"))
@@ -7902,7 +7900,7 @@ pub fn get_repo_map_global(repos: &HashMap<String, PathBuf>, repo: Option<&str>)
         // Multi-repo mode prefixes every line with `[repo] `; reserve those bytes
         // in the render so a prefixed section is not truncated mid-line by the
         // per-response cap. Single-repo mode adds no prefix, so it reserves none.
-        let label = repo_short_name(repo_name, repos.keys().map(String::as_str));
+        let label = repo_short_name(repo_name, repos);
         let reserve_per_line = if single { 0 } else { label.len() + 3 };
         let result = get_repo_map_raw(store, reserve_per_line);
         if result.is_empty() || single {
@@ -10251,10 +10249,7 @@ pub fn get_context_global(
                         let text = if single {
                             result
                         } else {
-                            format!(
-                                "[repo: {}]\n{result}",
-                                repo_short_name(repo_name, repos.keys().map(String::as_str))
-                            )
+                            format!("[repo: {}]\n{result}", repo_short_name(repo_name, repos))
                         };
                         parts.push((count, text));
                     }
@@ -17383,10 +17378,7 @@ pub fn get_snippets_global(
         if result.is_empty() || single {
             result
         } else {
-            format!(
-                "[{}]\n{result}",
-                repo_short_name(repo_name, repos.keys().map(String::as_str))
-            )
+            format!("[{}]\n{result}", repo_short_name(repo_name, repos))
         }
     });
     sanitize_for_mcp(&raw)
