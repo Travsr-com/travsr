@@ -13849,6 +13849,64 @@ mod tests {
         );
     }
 
+    /// The same call, settled when its definition arrives in a burst.
+    #[test]
+    fn a_burst_that_defines_a_call_settles_it() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        git_init(tmp.path());
+        std::fs::write(tmp.path().join("tsconfig.json"), "{}").unwrap();
+        let a = tmp.path().join("a.ts");
+        let b = tmp.path().join("b.ts");
+        std::fs::write(&a, "export function alpha(): number { return 1; }\n").unwrap();
+        std::fs::write(
+            &b,
+            "import { alpha } from \"./a\";\nexport function beta(): number { return alpha(); }\n",
+        )
+        .unwrap();
+        std::env::set_var("TRAVSR_DISABLE_REGISTRY", "1");
+        init_repo(tmp.path()).unwrap();
+
+        let store = std::sync::Mutex::new(
+            travsr_store::SqliteStore::open(&tmp.path().join(".travsr/graph.db")).unwrap(),
+        );
+        let (index_tx, _index_rx) =
+            std::sync::mpsc::sync_channel::<watcher::WatchEvent>(INDEX_QUEUE_CAP);
+        let sessions = std::sync::Mutex::new(EditorPlane::default());
+        let sched = phase_b_sched::PhaseBScheduler::new(std::time::Duration::from_secs(30));
+        let pending_in_b = || {
+            let s = store.lock().unwrap_or_else(|e| e.into_inner());
+            let corpus = s.get_meta("corpus").unwrap().unwrap_or_default();
+            s.pending_refs_in_file(&corpus, "b.ts").unwrap()
+        };
+
+        std::fs::write(
+            &b,
+            "import { alpha, zeta } from \"./a\";\nexport function beta(): number { return alpha() + zeta(); }\n",
+        )
+        .unwrap();
+        process_saved_file(&b, tmp.path(), &store, &index_tx, &sessions);
+        assert!(pending_in_b().iter().any(|(n, _)| n == "zeta"));
+
+        std::fs::write(
+            &a,
+            "export function alpha(): number { return 1; }\nexport function zeta(): number { return 8; }\n",
+        )
+        .unwrap();
+        let mut evs = vec![watcher::WatchEvent::Upsert(a.clone())];
+        evs.extend((0..WATCH_BURST).map(|i| {
+            let p = tmp.path().join(format!("g{i}.ts"));
+            std::fs::write(&p, format!("export function g{i}() {{}}\n")).unwrap();
+            watcher::WatchEvent::Upsert(p)
+        }));
+        handle_watch_burst(evs, tmp.path(), &store, &index_tx, &sessions, &sched);
+        assert!(
+            !pending_in_b().iter().any(|(n, _)| n == "zeta"),
+            "a burst defining zeta must settle b.ts's call: {:?}",
+            pending_in_b()
+        );
+    }
+
     /// A directory removed or renamed away arrives as one Remove for the
     /// directory itself: every indexed file under it must go, and nothing else.
     #[test]
@@ -17893,6 +17951,10 @@ fn handle_watch_burst(
     let corpus = s.get_meta("corpus").ok().flatten().unwrap_or_default();
     drop(s);
     let any_change = removed || !changed.is_empty();
+    // Files outside the burst holding a call one of its files now defines, as
+    // `process_saved_file` settles them for one save; each resolved once.
+    let mut settled: std::collections::HashSet<PathBuf> =
+        changed.iter().map(|p| (*p).clone()).collect();
     // One file per lock, so `status` and `stop` get in during a long burst.
     for p in changed {
         let rel = p
@@ -17905,6 +17967,17 @@ fn handle_watch_burst(
         live_resolve_file(&mut s, &corpus, repo_root, p, scope);
         let occ = changed_occ.iter().find(|(f, _)| *f == rel);
         let _ = s.record_pending_changed_occurrences(occ.map_or(&[], |(_, o)| o.as_slice()));
+        if let Some((lang, _)) = live_language(p) {
+            let pending = s
+                .dependents_pending_on_file(&corpus, &rel, lang.as_str(), LIVE_CLOSURE_FILE_CAP)
+                .unwrap_or_default();
+            for dependent in pending {
+                let abs = repo_root.join(&dependent);
+                if abs.is_file() && settled.insert(abs.clone()) {
+                    live_resolve_file(&mut s, &corpus, repo_root, &abs, None);
+                }
+            }
+        }
     }
     if any_change {
         arm_plain_phase_b(store, phase_b_scheduler);

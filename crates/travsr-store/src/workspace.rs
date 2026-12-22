@@ -302,16 +302,27 @@ pub fn add_member(root: &Path, member: &Path) -> anyhow::Result<()> {
 
 /// Remove a member from the workspace manifest without changing its index.
 pub fn remove_member(root: &Path, member: &Path) -> anyhow::Result<()> {
-    let member = member
-        .canonicalize()
-        .unwrap_or_else(|_| member.to_path_buf());
+    // A deleted member cannot be canonicalized; its nearest existing folder
+    // can, so both sides compare in the same spelling.
+    fn canon(path: &Path) -> PathBuf {
+        path.canonicalize().unwrap_or_else(|_| {
+            match (
+                path.parent().filter(|p| !p.as_os_str().is_empty()),
+                path.file_name(),
+            ) {
+                (Some(parent), Some(name)) => canon(parent).join(name),
+                _ => path.to_path_buf(),
+            }
+        })
+    }
+    let member = canon(member);
     update_manifest(root, |membership| {
         let locations = member_locations(membership)?;
         let removed: Vec<_> = membership
             .discovered
             .iter()
             .chain(&membership.explicit)
-            .filter(|path| member_location(root, membership, &locations, path) == member)
+            .filter(|path| canon(&member_location(root, membership, &locations, path)) == member)
             .cloned()
             .collect();
         let before = membership.discovered.len() + membership.explicit.len();

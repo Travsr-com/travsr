@@ -447,14 +447,24 @@ pub fn run(action: WorkspaceAction) -> anyhow::Result<()> {
                 "{} is a git repository; create the workspace in the folder that holds its repos",
                 directory.display()
             );
-            // The roots `init` refuses: home, `/`, a folder holding home.
-            crate::repo::find_root_for_init(&directory)?;
-            // As in `init`: a second workspace inside one.
             let absolute = if directory.is_absolute() {
                 directory.clone()
             } else {
                 std::env::current_dir()?.join(&directory)
             };
+            // The roots `init` refuses (home, `/`, a folder holding home), and
+            // a folder inside a repo or indexed folder, which every command
+            // resolves to that root instead of the workspace.
+            let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+            let root = crate::repo::find_root_for_init(&absolute)?;
+            anyhow::ensure!(
+                canon(&root) == canon(&absolute),
+                "{} is inside {}, which travsr indexes as one repo or folder; create the \
+                 workspace in a folder outside it",
+                directory.display(),
+                root.display()
+            );
+            // As in `init`: a second workspace inside one.
             if let Some(ws) = absolute.parent().and_then(store::find_workspace_root) {
                 anyhow::bail!(
                     "{} is inside the workspace {}; add its repos there with \
