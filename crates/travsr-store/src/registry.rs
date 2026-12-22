@@ -67,7 +67,11 @@ pub fn path_parts(path: &str) -> Vec<&str> {
 /// match the trailing components of a registry key. `None` for a full path,
 /// rooted or with a drive, which names one key and must match it whole.
 pub fn tail_parts(name: &str) -> Option<Vec<&str>> {
-    let full = name.starts_with(['/', '\\']) || name.as_bytes().get(1) == Some(&b':');
+    // A drive is a letter, `:`, then a separator or nothing (`C:`, `C:\x`),
+    // not any name with a colon second (`a:b` is a folder name).
+    let drive = matches!(name.as_bytes(), [l, b':', rest @ ..]
+        if l.is_ascii_alphabetic() && matches!(rest.first(), None | Some(b'/' | b'\\')));
+    let full = name.starts_with(['/', '\\']) || drive;
     let parts = path_parts(name);
     (!full && !parts.is_empty()).then_some(parts)
 }
@@ -570,6 +574,15 @@ mod tests {
     // Rust tests run in parallel; HOME is process-global. Serialize all
     // registry tests through this lock so HOME mutations don't race.
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn tail_parts_tells_a_drive_from_a_colon_in_a_folder_name() {
+        assert_eq!(tail_parts("a:b"), Some(vec!["a:b"]));
+        assert_eq!(tail_parts("C:"), None);
+        assert_eq!(tail_parts("C:\\src\\core"), None);
+        assert_eq!(tail_parts("c:/src/core"), None);
+        assert_eq!(tail_parts("teamA/core"), Some(vec!["teamA", "core"]));
+    }
 
     fn with_temp_home(f: impl FnOnce(&Path)) {
         let _guard = ENV_LOCK.lock().unwrap();
