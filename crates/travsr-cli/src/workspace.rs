@@ -471,18 +471,24 @@ pub fn run(action: WorkspaceAction) -> anyhow::Result<()> {
                 "git clone failed"
             );
             if let Some(revision) = revision {
-                let commit = std::process::Command::new("git")
-                    .args([
-                        "rev-parse",
-                        "--verify",
-                        "--end-of-options",
-                        &format!("{revision}^{{commit}}"),
-                    ])
-                    .current_dir(&destination)
-                    .output()?;
+                // A fresh clone has only the default branch locally; any other
+                // branch is `origin/<name>`.
+                let resolve = |spec: String| {
+                    std::process::Command::new("git")
+                        .args(["rev-parse", "--verify", "--end-of-options"])
+                        .arg(format!("{spec}^{{commit}}"))
+                        .current_dir(&destination)
+                        .output()
+                };
+                let mut commit = resolve(revision.clone())?;
+                if !commit.status.success() {
+                    commit = resolve(format!("origin/{revision}"))?;
+                }
                 anyhow::ensure!(
                     commit.status.success(),
-                    "could not resolve requested revision"
+                    "could not resolve revision {revision:?} in {}; check it out there, \
+                     then run `travsr init` in it and `travsr workspace add` it",
+                    destination.display()
                 );
                 let commit = std::str::from_utf8(&commit.stdout)?.trim();
                 anyhow::ensure!(

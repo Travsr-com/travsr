@@ -3773,6 +3773,9 @@ fn capture_external_references(
 /// the last capture. A repo registered later that contains one has calls into
 /// it that only a Phase B rerun can trace (#1171).
 const EXTERNAL_UNRESOLVED_DIRS: &str = "external_unresolved_dirs_v1";
+/// `phase_b_commit` while a rerun for a changed external dependency is due:
+/// never a commit or plain stamp, so it always differs from `last_commit`.
+const EXTERNAL_DEPENDENCY_CHANGED: &str = "external-dependency-changed";
 
 /// Factored out of `init_repo_with_progress` so the background refresh
 /// (#318 O3, [`run_background_phase_b`]) writes results through the exact same
@@ -4964,7 +4967,10 @@ fn refresh_external_dependencies(
     let rerun = |why: &str| -> anyhow::Result<()> {
         let mut source = store.lock().unwrap_or_else(|error| error.into_inner());
         if !scheduler.is_running() && source.get_meta("last_commit")?.is_some() {
-            source.delete_meta("phase_b_commit")?;
+            // Behind, not absent: absent reads as "never ran" and the call
+            // tools then answer pending with no results, though every edge is
+            // still there until the rerun replaces it.
+            source.set_meta("phase_b_commit", EXTERNAL_DEPENDENCY_CHANGED)?;
             scheduler.mark_dirty();
             tracing::info!("{why}; semantic refresh scheduled");
         }
@@ -6510,12 +6516,15 @@ pub fn reconcile_tracked_tree(
         })
         .collect();
     let corpus = store.get_meta("corpus").ok().flatten().unwrap_or_default();
-    match store.reconcile(
-        &walked,
-        &travsr_core::SafetyPolicy::default(),
-        repo_root,
-        &corpus,
-    ) {
+    // A plain folder has no `git ls-files` prune: a file still on disk that the
+    // walk left out is now ignored, so it goes too. The caller walks under the
+    // store lock, so no save lands between the walk and this prune.
+    let plain = store.get_meta("vcs").ok().flatten().as_deref() == Some("none");
+    let policy = travsr_core::SafetyPolicy {
+        toctou_recheck: !plain,
+        ..Default::default()
+    };
+    match store.reconcile(&walked, &policy, repo_root, &corpus) {
         Ok(report) if report.aborted => tracing::warn!(
             reason = report.abort_reason.as_deref().unwrap_or(""),
             "tree reconcile: ghost prune tripped the mass-delete circuit breaker, \
@@ -7180,8 +7189,8 @@ fn reconcile_on_tick(
     if seen.load(std::sync::atomic::Ordering::Acquire) == dropped {
         return false;
     }
-    let paths = plain_tree_files(repo_root);
     let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
+    let paths = plain_tree_files(repo_root);
     let before = s.get_all_file_hashes().ok();
     let (dirty, files) = match reconcile_tracked_tree(repo_root, &mut s, paths) {
         Ok(r) => r,
@@ -11510,7 +11519,7 @@ mod tests {
             None => std::env::remove_var("HOME"),
         }
         assert!(sched.is_pending(), "the late provider must rerun Phase B");
-        assert_eq!(rearmed, None);
+        assert_eq!(rearmed.as_deref(), Some(EXTERNAL_DEPENDENCY_CHANGED));
     }
 
     /// #1118: a second background Phase B waits for the first to release the
@@ -15359,6 +15368,43 @@ mod tests {
         assert!(
             files >= 1,
             "the reindex should have visited the tracked set"
+        );
+    }
+
+    /// RFC-031 D2: in a plain folder a file that becomes ignored leaves the
+    /// graph on the next re-scan, though it is still on disk.
+    #[test]
+    fn plain_reconcile_prunes_a_file_that_became_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("gen")).unwrap();
+        std::fs::write(tmp.path().join("kept.ts"), "export class Kept { go() {} }").unwrap();
+        std::fs::write(
+            tmp.path().join("gen/out.ts"),
+            "export class Out { go() {} }",
+        )
+        .unwrap();
+        std::fs::create_dir_all(tmp.path().join(".travsr")).unwrap();
+        let mut store =
+            travsr_store::SqliteStore::open(&tmp.path().join(".travsr/graph.db")).unwrap();
+        store
+            .set_signature_format_version(travsr_core::SIGNATURE_FORMAT_VERSION)
+            .unwrap();
+        store.set_meta("vcs", "none").unwrap();
+
+        reconcile_tracked_tree(tmp.path(), &mut store, plain_tree_files(tmp.path())).unwrap();
+        assert!(store
+            .get_all_file_hashes()
+            .unwrap()
+            .contains_key("gen/out.ts"));
+
+        std::fs::write(tmp.path().join(".gitignore"), "gen/\n").unwrap();
+        reconcile_tracked_tree(tmp.path(), &mut store, plain_tree_files(tmp.path())).unwrap();
+        let hashes = store.get_all_file_hashes().unwrap();
+        assert!(hashes.contains_key("kept.ts"));
+        assert!(
+            !hashes.contains_key("gen/out.ts"),
+            "an ignored file must leave the graph: {:?}",
+            hashes.keys().collect::<Vec<_>>()
         );
     }
 

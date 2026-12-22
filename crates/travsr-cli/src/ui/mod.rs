@@ -216,9 +216,21 @@ pub async fn run(
         None
     } else {
         workspace.or_else(|| {
-            std::env::current_dir()
+            let root = std::env::current_dir()
                 .ok()
-                .and_then(|cwd| travsr_store::workspace::find_workspace_root(&cwd))
+                .and_then(|cwd| travsr_store::workspace::find_workspace_root(&cwd))?;
+            // Started in a repo the workspace does not hold (a linked worktree,
+            // a removed member): serve that repo, as `travsr mcp` does.
+            let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+            match &current {
+                Some(cur)
+                    if !travsr_store::workspace::read_members(&root)
+                        .is_ok_and(|m| m.iter().any(|p| canon(p) == canon(&cur.root))) =>
+                {
+                    None
+                }
+                _ => Some(root),
+            }
         })
     };
     if let Some(root) = &workspace {

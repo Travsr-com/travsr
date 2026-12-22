@@ -304,7 +304,8 @@ fn read_manifests(
 
 pub(crate) fn repository_graph(catalog: &impl CatalogView) -> serde_json::Value {
     let repos = catalog.paths();
-    let mut entries: Vec<_> = repos.iter().collect();
+    // As in `SemanticGraph::open_for`: an entry whose index is gone is not a repo.
+    let mut entries: Vec<_> = repos.iter().filter(|(_, db)| db.exists()).collect();
     entries.sort_by_key(|(name, _)| *name);
     let mut seen = HashSet::new();
     entries.retain(|(name, db)| {
@@ -1157,9 +1158,20 @@ impl SemanticGraph {
         symbol: &str,
         path: Option<&str>,
         repo: Option<&str>,
+        relations: &[Relationship],
     ) -> Vec<NodeRef> {
+        // Only a repo another one links into can hold a cross-repository
+        // target; resolving in the rest repeats the local search for nothing.
+        let linked: HashSet<_> = self
+            .references
+            .iter()
+            .map(|reference| &reference.target.repository)
+            .collect();
         self.repositories
             .iter()
+            .filter(|(id, r)| {
+                linked.contains(id) || relations.iter().any(|relation| relation.target == r.name)
+            })
             .filter(|(_, r)| repo.map_or(true, |name| name == r.name))
             .flat_map(|(id, r)| {
                 use crate::tools::RefTarget;
@@ -1517,11 +1529,12 @@ pub(crate) fn linked_context(
                     &HashMap::new(),
                     None,
                 );
+                // Weak seeds are left to the per-repo path, which abstains on
+                // them where a single repo would.
                 let confidence = match seeds.confidence {
                     crate::seed::Confidence::Exact => 1.0,
                     crate::seed::Confidence::Strong => 0.75,
-                    crate::seed::Confidence::Weak => 0.35,
-                    crate::seed::Confidence::None => 0.0,
+                    crate::seed::Confidence::Weak | crate::seed::Confidence::None => 0.0,
                 };
                 let total: f32 = seeds.seeds.iter().map(|seed| seed.weight).sum();
                 seeds

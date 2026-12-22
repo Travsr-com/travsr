@@ -3113,8 +3113,9 @@ fn external_reference_lines(
         return (String::new(), 0, 0);
     }
     let graph = crate::federation::SemanticGraph::open(catalog);
+    let (relations, _) = crate::federation::relationships(catalog.paths());
     let targets: HashSet<_> = graph
-        .resolve_unambiguous(symbol, path, repo)
+        .resolve_unambiguous(symbol, path, repo, &relations)
         .into_iter()
         .collect();
     let rows: Vec<_> = graph
@@ -3153,7 +3154,6 @@ fn external_reference_lines(
             "[truncated: showing {MAX_REFERENCE_SITES} of {total} cross-repository occurrences]"
         ));
     }
-    let (relations, _) = crate::federation::relationships(catalog.paths());
     let mut candidates = Vec::new();
     for target in &targets {
         let Some((provider, node)) = graph.node(target) else {
