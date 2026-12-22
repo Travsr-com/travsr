@@ -13907,6 +13907,50 @@ mod tests {
         );
     }
 
+    /// A burst that re-parses a definition drops its callers' edges into it;
+    /// a caller outside the burst is re-resolved, as after a single save.
+    #[test]
+    fn a_burst_re_resolves_the_callers_of_its_files() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        git_init(tmp.path());
+        std::fs::write(tmp.path().join("tsconfig.json"), "{}").unwrap();
+        let a = tmp.path().join("a.ts");
+        std::fs::write(&a, "export function charge(): number { return 1; }\n").unwrap();
+        std::fs::write(
+            tmp.path().join("b.ts"),
+            "import { charge } from \"./a\";\nexport function pay(): number { return charge(); }\n",
+        )
+        .unwrap();
+        std::env::set_var("TRAVSR_DISABLE_REGISTRY", "1");
+        init_repo(tmp.path()).unwrap();
+
+        let store = std::sync::Mutex::new(
+            travsr_store::SqliteStore::open(&tmp.path().join(".travsr/graph.db")).unwrap(),
+        );
+        let (index_tx, _index_rx) =
+            std::sync::mpsc::sync_channel::<watcher::WatchEvent>(INDEX_QUEUE_CAP);
+        let sessions = std::sync::Mutex::new(EditorPlane::default());
+        let sched = phase_b_sched::PhaseBScheduler::new(std::time::Duration::from_secs(30));
+
+        // `charge` is renamed away: b.ts's call must read as pending, not vanish.
+        std::fs::write(&a, "export function bill(): number { return 1; }\n").unwrap();
+        let mut evs = vec![watcher::WatchEvent::Upsert(a.clone())];
+        evs.extend((0..WATCH_BURST).map(|i| {
+            let p = tmp.path().join(format!("g{i}.ts"));
+            std::fs::write(&p, format!("export function g{i}() {{}}\n")).unwrap();
+            watcher::WatchEvent::Upsert(p)
+        }));
+        handle_watch_burst(evs, tmp.path(), &store, &index_tx, &sessions, &sched);
+        let s = store.lock().unwrap_or_else(|e| e.into_inner());
+        let corpus = s.get_meta("corpus").unwrap().unwrap_or_default();
+        let pending = s.pending_refs_in_file(&corpus, "b.ts").unwrap();
+        assert!(
+            pending.iter().any(|(n, _)| n == "charge"),
+            "b.ts's call to the renamed charge must be pending: {pending:?}"
+        );
+    }
+
     /// A directory removed or renamed away arrives as one Remove for the
     /// directory itself: every indexed file under it must go, and nothing else.
     #[test]
@@ -17977,6 +18021,25 @@ fn handle_watch_burst(
                     live_resolve_file(&mut s, &corpus, repo_root, &abs, None);
                 }
             }
+        }
+        drop(s);
+        // As `process_saved_file` does, for the editor's target request.
+        let scope = changed_defs
+            .iter()
+            .find(|(f, _)| *f == rel)
+            .map(|(_, d)| d.clone());
+        lsp_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stash_changed_occurrences(rel, occ.map(|(_, o)| o.clone()).unwrap_or_default(), scope);
+    }
+    // Files calling into the burst lost those edges in the reindex, and their
+    // own bytes are unchanged, so the re-queue below would skip them.
+    for dependent in callers.iter().take(LIVE_CLOSURE_FILE_CAP) {
+        let abs = repo_root.join(dependent);
+        if abs.is_file() && settled.insert(abs.clone()) {
+            let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
+            live_resolve_file(&mut s, &corpus, repo_root, &abs, None);
         }
     }
     if any_change {

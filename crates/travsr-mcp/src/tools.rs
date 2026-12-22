@@ -10683,25 +10683,23 @@ pub fn get_context_global(
             candidates.truncate(exact_count);
         }
         let count = candidates.len().min(token_budget);
-        let mut parts = Vec::new();
+        let mut answered = Vec::new();
         let mut abstention = None;
-        for (index, (_, name, db)) in candidates.into_iter().take(count).enumerate() {
-            let allocation = token_budget / count + usize::from(index < token_budget % count);
-            let snippets =
-                snippet_budget.map(|budget| budget / count + usize::from(index < budget % count));
+        for (_, name, db) in candidates.into_iter().take(count) {
             match SqliteStore::open_read_only(db) {
                 Ok(mut store) => {
                     crate::inject_cached_embed_hook(&mut store, db);
-                    let result =
-                        get_context_raw(&store, seed_query, allocation, include_snippets, snippets);
+                    let result = get_context_raw(
+                        &store,
+                        seed_query,
+                        token_budget,
+                        include_snippets,
+                        snippet_budget,
+                    );
                     if result.contains("[note: no grounded match") {
                         abstention.get_or_insert(result);
                     } else if !result.is_empty() {
-                        parts.push(if single {
-                            result
-                        } else {
-                            format!("[repo: {name}]\n{result}")
-                        });
+                        answered.push((name, store, result));
                     }
                 }
                 Err(error) => {
@@ -10709,6 +10707,31 @@ pub fn get_context_global(
                     skipped.push(name.as_str());
                 }
             }
+        }
+        // The budget is shared only by the repos that answered, in proportion
+        // to what each filled given all of it: a lone answer keeps the whole
+        // budget, and a small answer does not hold back half of it.
+        let filled: usize = answered.iter().map(|(_, _, r)| r.len()).sum();
+        let share = |budget: usize, used: usize| budget * used / filled.max(1);
+        let mut parts = Vec::new();
+        for (name, store, result) in answered.into_iter() {
+            let result = if result.len() == filled {
+                result
+            } else {
+                let used = result.len();
+                get_context_raw(
+                    &store,
+                    seed_query,
+                    share(token_budget, used),
+                    include_snippets,
+                    snippet_budget.map(|budget| share(budget, used)),
+                )
+            };
+            parts.push(if single {
+                result
+            } else {
+                format!("[repo: {name}]\n{result}")
+            });
         }
         if parts.is_empty() {
             if let Some(message) = abstention {

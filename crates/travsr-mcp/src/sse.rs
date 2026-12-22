@@ -778,7 +778,8 @@ async fn rpc_handler(
 /// The global tools SSE serves, and so advertises in `tools/list` (#1134).
 /// RFC-007 makes SSE a transport shim over the same tools. Left out:
 /// `repos_list` and `get_daemon_logs` read the host's own registry and logs,
-/// not the tenant's, and the registry-mutating tools are stdio only.
+/// not the tenant's, the registry-mutating tools are stdio only, and
+/// `get_graph_json` returns raw JSON for renderers, not an enveloped answer.
 const SSE_TOOLS: &[&str] = &[
     "get_dependencies",
     "get_repository_connection",
@@ -789,7 +790,6 @@ const SSE_TOOLS: &[&str] = &[
     "get_lang_status",
     "search_symbol",
     "get_repo_map",
-    "get_graph_json",
     "get_execution_path",
     "get_context",
     "get_snippets",
@@ -1013,6 +1013,7 @@ mod tests {
         // Spelled out here, not derived from SSE_TOOLS, so exposing one of these
         // over SSE (or a new stdio tool) fails this test until it is decided.
         const NOT_OVER_SSE: &[&str] = &[
+            "get_graph_json",
             "repos_list",
             "repos_remove",
             "repos_prune",
