@@ -1303,6 +1303,18 @@ pub fn browse_global_tool_call(
     {
         return Err(format!("unknown tool: {tool}"));
     }
+    // The CLI and the ui parse this page as JSON, so they get it unenveloped.
+    if tool == "get_repository_connection" {
+        let args = check_tool_args(&tools_list_global(), tool, &args)?;
+        return repository_connection(repos, &args)
+            .map(|value| value.to_string())
+            .map_err(|result| {
+                result["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            });
+    }
     let response = dispatch_global_tool(
         repos,
         serde_json::json!(1),
@@ -1321,6 +1333,36 @@ pub fn browse_global_tool_call(
         return Err(message.to_owned());
     }
     Ok(text.to_owned())
+}
+
+/// One page of `get_repository_connection`, as JSON, or the error result.
+fn repository_connection(
+    catalog: &impl CatalogView,
+    args: &serde_json::Value,
+) -> Result<serde_json::Value, serde_json::Value> {
+    let endpoint = |key: &str| {
+        resolve_repo_arg(catalog, args[key].as_str())
+            .and_then(|repo| repo.ok_or_else(|| format!("missing {key}")))
+    };
+    let (source, target) = match (endpoint("source_repo"), endpoint("target_repo")) {
+        (Ok(source), Ok(target)) => (source, target),
+        (Err(message), _) | (_, Err(message)) => return Err(repo_error_result(&message)),
+    };
+    if source == target {
+        return Err(invalid_args_result("select two different repositories"));
+    }
+    let query = crate::federation::ConnectionQuery {
+        offset: args["offset"].as_u64().unwrap_or(0) as usize,
+        limit: args["limit"].as_u64().map(|n| n as usize),
+        token_budget: args["token_budget"].as_u64().map(|n| n as usize),
+        evidence: args["evidence"].as_str(),
+        source_path: args["source_path"].as_str(),
+        target_symbol: args["target_symbol"].as_str(),
+        source_symbol: args["source_symbol"].as_str(),
+        target_path: args["target_path"].as_str(),
+    };
+    crate::federation::repository_connection_page(catalog, &source, &target, &query)
+        .map_err(|error| repo_error_result(&error.to_string()))
 }
 
 pub(crate) fn dispatch_global_tool(
@@ -1373,38 +1415,17 @@ pub(crate) fn dispatch_global_tool(
     }
     let text = match tool_name {
         "get_repository_connection" => {
-            let endpoint = |key: &str| {
-                resolve_repo_arg(catalog, args[key].as_str())
-                    .and_then(|repo| repo.ok_or_else(|| format!("missing {key}")))
-            };
-            let (source, target) = match (endpoint("source_repo"), endpoint("target_repo")) {
-                (Ok(source), Ok(target)) => (source, target),
-                (Err(message), _) | (_, Err(message)) => {
-                    return ok_response(id, repo_error_result(&message))
-                }
-            };
-            if source == target {
-                return ok_response(id, invalid_args_result("select two different repositories"));
-            }
-            let query = crate::federation::ConnectionQuery {
-                offset: args["offset"].as_u64().unwrap_or(0) as usize,
-                limit: args["limit"].as_u64().map(|n| n as usize),
-                token_budget: args["token_budget"].as_u64().map(|n| n as usize),
-                evidence: args["evidence"].as_str(),
-                source_path: args["source_path"].as_str(),
-                target_symbol: args["target_symbol"].as_str(),
-                source_symbol: args["source_symbol"].as_str(),
-                target_path: args["target_path"].as_str(),
-            };
-            match crate::federation::repository_connection_page(catalog, &source, &target, &query) {
-                Ok(value) => {
-                    return ok_response(
-                        id,
-                        serde_json::json!({"content": [{"type": "text", "text": value.to_string()}], "structuredContent": value}),
-                    )
-                }
-                Err(error) => return ok_response(id, repo_error_result(&error.to_string())),
-            }
+            return ok_response(
+                id,
+                match repository_connection(catalog, args) {
+                    // SEC-001: source lines and names reach a model here, so
+                    // they are sanitized and enveloped like every other tool.
+                    Ok(value) => {
+                        serde_json::json!({"content": [{"type": "text", "text": crate::sanitize::sanitize_for_mcp(&value.to_string())}]})
+                    }
+                    Err(result) => result,
+                },
+            );
         }
         "get_dependencies" => {
             tools::get_dependencies_global(repos, args["file"].as_str().unwrap_or(""), repo_arg)

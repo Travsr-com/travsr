@@ -1981,6 +1981,20 @@ mod tests {
         assert_eq!(page["compiler_sites"], 2);
         assert_eq!(page["sites"].as_array().unwrap().len(), 1);
         assert_eq!(page["next_offset"], 1);
+        // SEC-001: what an MCP client receives is enveloped, never raw source.
+        let mcp: serde_json::Value = serde_json::from_str(&crate::server::dispatch_global_tool(
+            &catalog,
+            serde_json::json!(1),
+            serde_json::json!({"name": "get_repository_connection", "arguments": args.clone()}),
+            false,
+        ))
+        .unwrap();
+        let text = mcp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.starts_with("<travsr-data>") && text.ends_with("</travsr-data>"),
+            "{text}"
+        );
+        assert!(mcp["result"]["structuredContent"].is_null(), "{mcp}");
         let mut next = args.clone();
         next["offset"] = serde_json::json!(1);
         let page_two: serde_json::Value = serde_json::from_str(

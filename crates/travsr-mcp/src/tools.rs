@@ -1176,7 +1176,9 @@ fn get_callers_raw_scoped(
                     None => Vec::new(),
                 }
             } else {
-                recorded
+                // Every site is counted above; one caller still renders at most
+                // MAX_SITES_PER_CALLER rows, so it cannot crowd out the others.
+                recorded.into_iter().take(MAX_SITES_PER_CALLER).collect()
             };
             if !sites.is_empty() {
                 for line in sites {
@@ -13800,6 +13802,38 @@ mod tests {
             2,
             "one edge → two call sites: {result}"
         );
+    }
+
+    /// One caller with many recorded sites renders at most 50 rows, so it
+    /// cannot push the other callers past the row cap.
+    #[test]
+    fn get_callers_caps_recorded_sites_per_caller() {
+        use travsr_core::{Edge, EdgeKind, Node, VName};
+        let callee = Node::new(VName::new("", "", "lib.rs", "rust", "fn:hub"), "function");
+        let noisy = Node::new(
+            VName::new("", "", "noisy.rs", "rust", "fn:noisy"),
+            "function",
+        );
+        let quiet = Node::new(
+            VName::new("", "", "quiet.rs", "rust", "fn:quiet"),
+            "function",
+        );
+        let mut store = travsr_store::SqliteStore::open_in_memory().unwrap();
+        for node in [&callee, &noisy, &quiet] {
+            store.put_node(node).unwrap();
+        }
+        for caller in [&noisy, &quiet] {
+            store
+                .put_edge(&Edge::new(caller.id, callee.id, EdgeKind::RefCall))
+                .unwrap();
+        }
+        let mut sites: Vec<_> = (1..=600).map(|l| (noisy.id, callee.id, l, None)).collect();
+        sites.push((quiet.id, callee.id, 7, None));
+        store.record_edge_sites(&sites).unwrap();
+
+        let result = get_callers(&store, "hub", None);
+        assert_eq!(result.matches("noisy.rs:").count(), 50, "{result}");
+        assert!(result.contains("quiet.rs:7"), "{result}");
     }
 
     /// A recorded occurrence suppresses the textual re-scan for that edge.
