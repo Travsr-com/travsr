@@ -2935,6 +2935,15 @@ impl SqliteStore {
                 .transaction()
                 .context("starting delete transaction")?;
             let mut removed = 0u64;
+            // #299 F7: `edge_sites` has no FK cascade; as in `delete_file`, a
+            // site into or out of a node that is gone for good goes too. It has
+            // no index on `dst`, so the ids go in a temp table and one delete
+            // scans it once, not once per node.
+            tx.execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS _deleted_nodes(id INTEGER PRIMARY KEY); \
+                 DELETE FROM _deleted_nodes;",
+            )
+            .context("creating _deleted_nodes temp table")?;
             for id in ids {
                 let id = node_id_to_i64(*id);
                 let stored = tx
@@ -2946,13 +2955,9 @@ impl SqliteStore {
                 }
                 tx.execute("DELETE FROM edges WHERE src = ?1 OR dst = ?1", params![id])
                     .context("deleting edges for node")?;
-                // #299 F7: `edge_sites` has no FK cascade; as in `delete_file`,
-                // a site into or out of a node that is gone for good goes too.
-                tx.execute(
-                    "DELETE FROM edge_sites WHERE src = ?1 OR dst = ?1",
-                    params![id],
-                )
-                .context("deleting edge_sites for node")?;
+                tx.prepare_cached("INSERT OR IGNORE INTO _deleted_nodes(id) VALUES(?1)")?
+                    .execute(params![id])
+                    .context("recording deleted node id")?;
                 let tokens: Option<String> = tx
                     .query_row(
                         "SELECT tokens FROM nodes_fts_map WHERE node_id = ?1",
@@ -2986,6 +2991,15 @@ impl SqliteStore {
                 removed += tx
                     .execute("DELETE FROM nodes WHERE id = ?1", params![id])
                     .context("deleting node")? as u64;
+            }
+            if removed > 0 {
+                tx.execute(
+                    "DELETE FROM edge_sites \
+                     WHERE src IN (SELECT id FROM _deleted_nodes) \
+                        OR dst IN (SELECT id FROM _deleted_nodes)",
+                    [],
+                )
+                .context("deleting edge_sites for nodes")?;
             }
             tx.commit().context("committing delete transaction")?;
             Ok(removed)
