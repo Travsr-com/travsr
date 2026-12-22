@@ -115,7 +115,8 @@ pub fn init(root: &Path, opts: &Opts) -> anyhow::Result<bool> {
     let manifest = root.join(travsr_store::workspace::MANIFEST);
     let managed = travsr_store::workspace::is_managed(root)?;
     let excluded = travsr_store::workspace::excluded_members(root)?;
-    let found_repos = !d.members.is_empty();
+    // Linked worktrees count: the plain fallback would index each one in full.
+    let found_repos = !d.members.is_empty() || !d.worktrees.is_empty();
     d.members.retain(|member| {
         !excluded.contains(&member.canonicalize().unwrap_or_else(|_| member.clone()))
     });
@@ -149,7 +150,16 @@ pub fn init(root: &Path, opts: &Opts) -> anyhow::Result<bool> {
                 );
             }
         }
-        if !opts.quiet {
+        if !opts.quiet && !managed && !manifest.is_file() {
+            for w in &d.worktrees {
+                eprintln!("  {} (linked worktree, skipped)", rel(root, w));
+            }
+            eprintln!(
+                "{} holds only linked worktrees, so nothing was indexed; run `travsr init` \
+                 inside one to index it",
+                root.display()
+            );
+        } else if !opts.quiet {
             eprintln!(
                 "{} is a workspace with no repos yet; add one with `travsr workspace add <path>`",
                 root.display()
@@ -200,9 +210,8 @@ pub fn init(root: &Path, opts: &Opts) -> anyhow::Result<bool> {
     }
 
     let exe = std::env::current_exe().context("finding current exe path")?;
-    if plain_index {
-        retire_plain_index(root, &exe)?;
-    }
+    // Registered first: an unreadable registry then stops init before the
+    // folder's own index is deleted.
     if std::env::var("TRAVSR_DISABLE_REGISTRY").as_deref() != Ok("1") {
         for member in &d.members {
             let canonical = member.canonicalize()?;
@@ -211,6 +220,9 @@ pub fn init(root: &Path, opts: &Opts) -> anyhow::Result<bool> {
                 &canonical.join(".travsr/graph.db"),
             )?;
         }
+    }
+    if plain_index {
+        retire_plain_index(root, &exe)?;
     }
     let mut failed = Vec::new();
     for m in &d.members {
@@ -435,6 +447,22 @@ pub fn run(action: WorkspaceAction) -> anyhow::Result<()> {
                 "{} is a git repository; create the workspace in the folder that holds its repos",
                 directory.display()
             );
+            // The roots `init` refuses: home, `/`, a folder holding home.
+            crate::repo::find_root_for_init(&directory)?;
+            // As in `init`: a second workspace inside one.
+            let absolute = if directory.is_absolute() {
+                directory.clone()
+            } else {
+                std::env::current_dir()?.join(&directory)
+            };
+            if let Some(ws) = absolute.parent().and_then(store::find_workspace_root) {
+                anyhow::bail!(
+                    "{} is inside the workspace {}; add its repos there with \
+                     `travsr workspace add <path>`",
+                    directory.display(),
+                    ws.display()
+                );
+            }
             // As `init` does: the manifest would hide the folder's own index
             // from every command while its daemon kept indexing the folder.
             if directory.join(".travsr/graph.db").is_file() {

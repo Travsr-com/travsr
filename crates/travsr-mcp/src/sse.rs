@@ -780,7 +780,6 @@ async fn rpc_handler(
 /// `repos_list` and `get_daemon_logs` read the host's own registry and logs,
 /// not the tenant's, and the registry-mutating tools are stdio only.
 const SSE_TOOLS: &[&str] = &[
-    "repos_list",
     "get_dependencies",
     "get_repository_connection",
     "get_callers",
@@ -1014,6 +1013,7 @@ mod tests {
         // Spelled out here, not derived from SSE_TOOLS, so exposing one of these
         // over SSE (or a new stdio tool) fails this test until it is decided.
         const NOT_OVER_SSE: &[&str] = &[
+            "repos_list",
             "repos_remove",
             "repos_prune",
             "get_daemon_logs",
