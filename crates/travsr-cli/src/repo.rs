@@ -74,6 +74,17 @@ fn refuse_unbounded_root(root: &Path, start: &Path, home: Option<&Path>) -> anyh
             root.display()
         );
     }
+    // A plain folder that holds the home directory (`/Users`, `/home`) is
+    // larger still than the home directory refused below.
+    if home.is_some_and(|h| canon(h).starts_with(&root_c) && canon(h) != root_c)
+        && !root.join(".git").exists()
+    {
+        anyhow::bail!(
+            "refusing to index {}, which holds your home directory; run `travsr init` inside a \
+             project folder",
+            root.display()
+        );
+    }
     if !home.is_some_and(|h| canon(h) == root_c) {
         return Ok(());
     }
@@ -451,6 +462,14 @@ mod tests {
 
         // A plain folder below $HOME is allowed.
         refuse_unbounded_root(&project, &project, Some(home.path())).unwrap();
+        // A plain folder that holds $HOME (`/Users`) is not.
+        let inner_home = project.join("me");
+        std::fs::create_dir(&inner_home).unwrap();
+        let err = refuse_unbounded_root(&project, &project, Some(&inner_home)).unwrap_err();
+        assert!(
+            err.to_string().contains("holds your home directory"),
+            "{err}"
+        );
         // A plain $HOME, and `/`, are not.
         let err = refuse_unbounded_root(home.path(), home.path(), Some(home.path())).unwrap_err();
         assert!(err.to_string().contains("home directory"), "{err}");

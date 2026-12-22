@@ -115,6 +115,7 @@ pub fn init(root: &Path, opts: &Opts) -> anyhow::Result<bool> {
     let manifest = root.join(travsr_store::workspace::MANIFEST);
     let managed = travsr_store::workspace::is_managed(root)?;
     let excluded = travsr_store::workspace::excluded_members(root)?;
+    let found_repos = !d.members.is_empty();
     d.members.retain(|member| {
         !excluded.contains(&member.canonicalize().unwrap_or_else(|_| member.clone()))
     });
@@ -135,7 +136,9 @@ pub fn init(root: &Path, opts: &Opts) -> anyhow::Result<bool> {
             d.members.push(member);
         }
     }
-    if managed && d.members.is_empty() {
+    // Repos that were all removed with `travsr workspace remove` leave an
+    // empty workspace, not a plain folder that would index them anyway.
+    if (managed || found_repos) && d.members.is_empty() {
         let gone = gone_members(root);
         if !opts.dry_run && !gone.is_empty() {
             travsr_store::workspace::write_manifest(root, &discovered)?;
@@ -425,6 +428,13 @@ pub fn run(action: WorkspaceAction) -> anyhow::Result<()> {
                 !directory.join(store::MANIFEST).exists(),
                 "workspace already exists"
             );
+            // `init` makes a workspace only of a folder that is not a repo, and
+            // the retirement below would delete a git repo's own index.
+            anyhow::ensure!(
+                !directory.join(".git").exists(),
+                "{} is a git repository; create the workspace in the folder that holds its repos",
+                directory.display()
+            );
             // As `init` does: the manifest would hide the folder's own index
             // from every command while its daemon kept indexing the folder.
             if directory.join(".travsr/graph.db").is_file() {
@@ -579,6 +589,35 @@ mod tests {
         assert!(!init(tmp.path(), &dry).unwrap());
         assert!(tmp.path().join(travsr_store::workspace::MANIFEST).is_file());
         assert!(!init(tmp.path(), &opts()).unwrap());
+        assert!(!tmp.path().join(travsr_store::workspace::MANIFEST).exists());
+    }
+
+    /// Repos all removed with `workspace remove` leave an empty workspace: the
+    /// manifest and its exclusions stay, and init does not fall to plain mode.
+    #[test]
+    fn init_keeps_a_workspace_whose_repos_are_all_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("a/.git")).unwrap();
+        travsr_store::workspace::write_manifest(tmp.path(), &["a".to_string()]).unwrap();
+        travsr_store::workspace::remove_member(tmp.path(), &tmp.path().join("a")).unwrap();
+        assert!(init(tmp.path(), &opts()).unwrap());
+        assert!(tmp.path().join(travsr_store::workspace::MANIFEST).is_file());
+        assert!(!tmp.path().join(".travsr/graph.db").exists());
+    }
+
+    /// `workspace create` in a git repo is refused and leaves its index alone.
+    #[test]
+    fn workspace_create_refuses_a_git_repo() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
+        std::fs::create_dir_all(tmp.path().join(".travsr")).unwrap();
+        std::fs::write(tmp.path().join(".travsr/graph.db"), "").unwrap();
+        let err = run(WorkspaceAction::Create {
+            directory: tmp.path().to_path_buf(),
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("is a git repository"), "{err}");
+        assert!(tmp.path().join(".travsr/graph.db").is_file());
         assert!(!tmp.path().join(travsr_store::workspace::MANIFEST).exists());
     }
 
