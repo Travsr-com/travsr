@@ -3989,16 +3989,20 @@ fn write_phase_b_results(
     // Unified and dropped nodes are never written, so a stored copy is an orphan
     // left by an older build, which skipped unification for a run with no
     // references. Removing it heals such an index on its next Phase B run.
-    // Only a SCIP or SemanticDB signature (`scip:`, `sdb:`) is sure to name a
-    // Phase B row: the Kotlin, Swift and Dart sidecars emit Phase-A-style
-    // signatures, so their id can be a tree-sitter node's own.
+    // Only a SCIP or SemanticDB signature (`scip:`, `sdb:`), or a Dart one
+    // (`package:...::name`, `file:///...::name`), is sure to name a Phase B
+    // row: the Kotlin and Swift sidecars emit Phase-A-style signatures, so
+    // their id can be a tree-sitter node's own. A language this run kept
+    // (#974) keeps its stored rows, as the attributed writer below does.
+    let keep_languages = unratified_languages(&pb_outcome, &collect_lsif_skips());
     let stale: Vec<travsr_core::NodeId> = pb_nodes
         .iter()
         .filter(|n| {
-            ["scip:", "sdb:"]
-                .iter()
-                .any(|p| n.vname.signature.starts_with(p))
+            let sig = &n.vname.signature;
+            ["scip:", "sdb:"].iter().any(|p| sig.starts_with(p))
+                || (["package:", "file:"].iter().any(|p| sig.starts_with(p)) && sig.contains("::"))
         })
+        .filter(|n| !keep_languages.contains(&n.vname.language))
         .filter(|n| alias_map.get(&n.id).is_some_and(|ts| *ts != n.id) || dropped.contains(&n.id))
         .map(|n| n.id)
         .collect();
@@ -4048,12 +4052,9 @@ fn write_phase_b_results(
         .collect();
 
     // G2 path: span-attributed ref/call edges.
-    if let Err(e) = store.write_scip_attributed_batch_keeping(
-        corpus,
-        &pb_nodes,
-        &pb_refs,
-        &unratified_languages(&pb_outcome, &collect_lsif_skips()),
-    ) {
+    if let Err(e) =
+        store.write_scip_attributed_batch_keeping(corpus, &pb_nodes, &pb_refs, &keep_languages)
+    {
         write_failures += 1;
         tracing::warn!("semantic analysis attributed write error: {e:#}");
     }
@@ -9931,6 +9932,97 @@ mod tests {
         assert!(store.iter_edges_to(scip.id).unwrap().is_empty());
         assert!(store.get_node(ts.id).unwrap().is_some());
         assert_eq!(store.iter_edges_to(ts.id).unwrap().len(), 1);
+    }
+
+    /// The Dart emitter's `package:` signature names a Phase B row too, so an
+    /// older build's stored copy is removed as the SCIP one is.
+    #[test]
+    fn phase_b_removes_a_dart_duplicate_an_older_run_stored() {
+        use travsr_core::{Edge, EdgeKind, Node, VName};
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let path = "lib/dprov.dart";
+        let file = Node::new(VName::new("c", "", path, "dart", path), "file");
+        let ts = Node::new(VName::new("c", "", path, "dart", "fn:dProvide"), "function")
+            .with_line(1)
+            .with_end_line(1);
+        let dart = Node::new(
+            VName::new("c", "", path, "dart", "package:dprov/dprov.dart::dProvide"),
+            "function",
+        )
+        .with_line(1);
+        let defines = |dst| Edge::new(file.id, dst, EdgeKind::DefinesBinding);
+        store
+            .write_phase_b_batch(
+                &[file.clone(), ts.clone()],
+                &[defines(ts.id)],
+                "tree-sitter",
+            )
+            .unwrap();
+        store
+            .write_phase_b_batch(std::slice::from_ref(&dart), &[defines(dart.id)], "scip")
+            .unwrap();
+        write_phase_b_results(
+            &mut store,
+            "c",
+            vec![dart.clone()],
+            vec![],
+            vec![],
+            travsr_plugin_host::PhaseBOutcome::default(),
+            (0, 0),
+        );
+        assert!(store.get_node(dart.id).unwrap().is_none());
+        assert!(store.get_node(ts.id).unwrap().is_some());
+    }
+
+    /// A language whose analyzer crashed this run keeps its stored rows (#974),
+    /// so the cleanup leaves its older copy and the edges into it alone.
+    #[test]
+    fn phase_b_cleanup_keeps_rows_of_a_crashed_language() {
+        use travsr_core::{Edge, EdgeKind, Node, VName};
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let file = Node::new(VName::new("c", "", "prov.go", "go", "prov.go"), "file");
+        let ts = Node::new(
+            VName::new("c", "", "prov.go", "go", "fn:GoProvide"),
+            "function",
+        )
+        .with_line(3)
+        .with_end_line(3);
+        let scip = Node::new(
+            VName::new(
+                "c",
+                "",
+                "prov.go",
+                "go",
+                "scip:prov.go:scip-go gomod x . goprov/GoProvide().",
+            ),
+            "function",
+        )
+        .with_line(3);
+        store
+            .write_phase_b_batch(&[file.clone(), ts.clone()], &[], "tree-sitter")
+            .unwrap();
+        store
+            .write_phase_b_batch(
+                std::slice::from_ref(&scip),
+                &[Edge::new(file.id, scip.id, EdgeKind::RefCall)],
+                "scip",
+            )
+            .unwrap();
+        let outcome = travsr_plugin_host::PhaseBOutcome {
+            crashed: vec!["go".into()],
+            ..Default::default()
+        };
+        write_phase_b_results(
+            &mut store,
+            "c",
+            vec![scip.clone()],
+            vec![],
+            vec![],
+            outcome,
+            (0, 0),
+        );
+        assert!(store.get_node(scip.id).unwrap().is_some());
+        assert_eq!(store.iter_edges_to(scip.id).unwrap().len(), 1);
     }
 
     /// A Kotlin sidecar node carries a Phase-A-style signature, so its id can
