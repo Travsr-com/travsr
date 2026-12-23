@@ -154,7 +154,7 @@ jobs:
             "emitter bundle (build + smoke) (ubuntu-latest)"
             "emitter bundle (build + smoke) (macos-latest)"
             "emitter bundle (build + smoke) (windows-latest)"
-            "MSRV (rust 1.88)"
+            "MSRV (rust 1.89)"
             "cargo-deny"
             "plugin-hashes.lock"
             "release/installer target maps"
@@ -318,7 +318,7 @@ jobs:
           echo "OK: dist/${STAGE}.tar.gz = ${SIZE} bytes (limit: ${MAX_BYTES})"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: travsr-${{ github.ref_name }}-${{ matrix.artifact }}
           path: dist/
