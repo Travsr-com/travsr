@@ -3958,108 +3958,112 @@ fn write_phase_b_results(
     // — acceptable for a best-effort surfacing feature, and it avoids paying the
     // scan on every non-Rust commit (e.g. a Go/k8s repo with zero crate nodes).
     let cycle_wrote_crate = pb_nodes.iter().any(|n| n.kind == "crate");
+    // G1: unify SCIP nodes (all languages) onto tree-sitter nodes before
+    // writing. Mutates pb_refs in-place to redirect callee_id to unified
+    // TS nodes, and returns the alias map (SCIP id → TS id). A run with
+    // definitions and no references unifies too: skipping it left every such
+    // definition as an orphan duplicate of its tree-sitter twin.
+    let mut pb_refs_mut = pb_refs;
+    let unify = crate::scip_unifier::unify_all(store, corpus, &pb_nodes, &mut pb_refs_mut);
+    // E6: SCIP def-unification attempt/miss counts, surfaced on the degradation
+    // channel below so silent non-unification (orphaned SCIP twins) is visible.
+    let scip_unify_attempted = unify.attempted;
+    let scip_unify_missed = unify.attempted.saturating_sub(unify.unified);
+    // #825: the actual unreconciled symbols behind the miss count, persisted so
+    // `travsr status` can name them instead of only reporting a rate.
+    let scip_unify_misses = unify.misses;
     // #299 F2: the alias map (SCIP id → unified TS id) produced by `unify_all`
     // must be returned so the caller can remap `resolved_sites.dst` — those sites
     // were resolved against the pre-unify store and may point at a SCIP node that
-    // unification drops. Empty for the no-attribution (old-style sidecar) path.
-    let mut alias_map: std::collections::HashMap<travsr_core::NodeId, travsr_core::NodeId> =
-        std::collections::HashMap::new();
+    // unification drops.
+    let alias_map = unify.alias_map;
     // #780: SCIP def nodes dropped by unification (synthetic DSL meta-scopes with
     // no twin). Returned to the caller so `remap_resolved_sites` can discard any
     // resolved occurrence whose `dst` was dropped — a dropped node has no alias
     // to remap onto, and `record_edge_sites`/`record_field_sites` are
     // `INSERT OR IGNORE` with no endpoint check, so the row would otherwise land
     // silently as a dangling site (`fsck` checks node files, not site endpoints).
-    let mut dropped: std::collections::HashSet<travsr_core::NodeId> =
-        std::collections::HashSet::new();
-    // E6: SCIP def-unification attempt/miss counts, surfaced on the degradation
-    // channel below so silent non-unification (orphaned SCIP twins) is visible.
-    let mut scip_unify_attempted: usize = 0;
-    let mut scip_unify_missed: usize = 0;
-    // #825: the actual unreconciled symbols behind the miss count, persisted so
-    // `travsr status` can name them instead of only reporting a rate.
-    let mut scip_unify_misses: Vec<crate::scip_unifier::UnifyMiss> = Vec::new();
-    if pb_refs.is_empty() {
-        // Old-style sidecar: no G2 attribution data — write nodes+edges directly.
-        // These are analyzer/SCIP-derived structural edges (E1: provenance 'scip').
-        if let Err(e) = store.write_phase_b_batch(&pb_nodes, &pb_edges, "scip") {
-            write_failures += 1;
-            tracing::warn!("semantic analysis batch write error: {e:#}");
-        }
-    } else {
-        // G1: unify SCIP nodes (all languages) onto tree-sitter nodes before
-        // writing. Mutates pb_refs in-place to redirect callee_id to unified
-        // TS nodes, and returns the alias map (SCIP id → TS id).
-        let mut pb_refs_mut = pb_refs;
-        let unify = crate::scip_unifier::unify_all(store, corpus, &pb_nodes, &mut pb_refs_mut);
-        scip_unify_attempted = unify.attempted;
-        scip_unify_missed = unify.attempted.saturating_sub(unify.unified);
-        scip_unify_misses = unify.misses;
-        alias_map = unify.alias_map;
-        // #780: synthetic DSL meta-scope def nodes (RSpec blocks) with no twin.
-        // Dropped outright — node, inbound refs, and edges — so they stop
-        // surviving as orphan duplicates that steal spec-file reference edges.
-        // Threaded out to the caller so resolved occurrence sites pointing at a
-        // dropped node are discarded too (see `dropped` decl above).
-        dropped = unify.dropped;
+    // Dropped outright — node, inbound refs, and edges — so they stop
+    // surviving as orphan duplicates that steal spec-file reference edges.
+    let dropped = unify.dropped;
+    // Unified and dropped nodes are never written, so a stored copy is an orphan
+    // left by an older build, which skipped unification for a run with no
+    // references. Removing it heals such an index on its next Phase B run.
+    // Only a SCIP or SemanticDB signature (`scip:`, `sdb:`), or a Dart one
+    // (`package:...::name`, `file:///...::name`), is sure to name a Phase B
+    // row: the Kotlin and Swift sidecars emit Phase-A-style signatures, so
+    // their id can be a tree-sitter node's own. A language this run kept
+    // (#974) keeps its stored rows, as the attributed writer below does.
+    let keep_languages = unratified_languages(&pb_outcome, &collect_lsif_skips());
+    let stale: Vec<travsr_core::NodeId> = pb_nodes
+        .iter()
+        .filter(|n| {
+            let sig = &n.vname.signature;
+            ["scip:", "sdb:"].iter().any(|p| sig.starts_with(p))
+                || (["package:", "file:"].iter().any(|p| sig.starts_with(p)) && sig.contains("::"))
+        })
+        .filter(|n| !keep_languages.contains(&n.vname.language))
+        .filter(|n| alias_map.get(&n.id).is_some_and(|ts| *ts != n.id) || dropped.contains(&n.id))
+        .map(|n| n.id)
+        .collect();
+    if let Err(e) = store.delete_nodes_by_id(&stale) {
+        write_failures += 1;
+        tracing::warn!("semantic analysis orphan cleanup error: {e:#}");
+    }
 
-        // Refs whose callee is a dropped synthetic node would write an edge onto
-        // a node that no longer exists (a dangling/ghost edge). Drop them: the
-        // "target" was never a real definition, so the reference correctly
-        // resolves to nothing rather than to a bogus duplicate.
-        let pb_refs: Vec<travsr_core::ScipRef> = pb_refs_mut
-            .into_iter()
-            .filter(|r| !dropped.contains(&r.callee_id))
-            .collect();
+    // Refs whose callee is a dropped synthetic node would write an edge onto
+    // a node that no longer exists (a dangling/ghost edge). Drop them: the
+    // "target" was never a real definition, so the reference correctly
+    // resolves to nothing rather than to a bogus duplicate.
+    let pb_refs: Vec<travsr_core::ScipRef> = pb_refs_mut
+        .into_iter()
+        .filter(|r| !dropped.contains(&r.callee_id))
+        .collect();
 
-        // Drop unified SCIP definition nodes: the tree-sitter node already
-        // represents them (symbol_aliases preserves scip_symbol → TS node
-        // resolution), and writing them would re-create the duplicate node
-        // + FTS rows that unification exists to eliminate. Also drop the
-        // synthetic DSL nodes (#780), which have no TS twin to alias onto.
-        let pb_nodes: Vec<travsr_core::Node> = pb_nodes
-            .into_iter()
-            .filter(|n| !alias_map.contains_key(&n.id) && !dropped.contains(&n.id))
-            .collect();
+    // Drop unified SCIP definition nodes: the tree-sitter node already
+    // represents them (symbol_aliases preserves scip_symbol → TS node
+    // resolution), and writing them would re-create the duplicate node
+    // + FTS rows that unification exists to eliminate. Also drop the
+    // synthetic DSL nodes (#780), which have no TS twin to alias onto.
+    let pb_nodes: Vec<travsr_core::Node> = pb_nodes
+        .into_iter()
+        .filter(|n| !alias_map.contains_key(&n.id) && !dropped.contains(&n.id))
+        .collect();
 
-        // Rewrite SCIP structural edges through the alias map so they land
-        // on the unified TS nodes instead of the dropped duplicates; an
-        // edge that collapses to a self-loop after rewriting carried no
-        // information beyond the node itself — drop it. An edge touching a
-        // dropped synthetic node (#780) has no valid endpoint — drop it too.
-        let pb_edges: Vec<travsr_core::Edge> = pb_edges
-            .into_iter()
-            .filter_map(|mut e| {
-                if dropped.contains(&e.src) || dropped.contains(&e.dst) {
-                    return None;
-                }
-                if let Some(&ts_id) = alias_map.get(&e.src) {
-                    e.src = ts_id;
-                }
-                if let Some(&ts_id) = alias_map.get(&e.dst) {
-                    e.dst = ts_id;
-                }
-                (e.src != e.dst).then_some(e)
-            })
-            .collect();
-
-        // G2 path: span-attributed ref/call edges.
-        if let Err(e) = store.write_scip_attributed_batch_keeping(
-            corpus,
-            &pb_nodes,
-            &pb_refs,
-            &unratified_languages(&pb_outcome, &collect_lsif_skips()),
-        ) {
-            write_failures += 1;
-            tracing::warn!("semantic analysis attributed write error: {e:#}");
-        }
-        // Structural edges from SCIP relationships (Pass 2 in scip-reader) still
-        // need to be written — they are not represented in ScipRef records.
-        if !pb_edges.is_empty() {
-            if let Err(e) = store.write_phase_b_batch(&[], &pb_edges, "scip") {
-                write_failures += 1;
-                tracing::warn!("semantic analysis structural edges write error: {e:#}");
+    // Rewrite SCIP structural edges through the alias map so they land
+    // on the unified TS nodes instead of the dropped duplicates; an
+    // edge that collapses to a self-loop after rewriting carried no
+    // information beyond the node itself — drop it. An edge touching a
+    // dropped synthetic node (#780) has no valid endpoint — drop it too.
+    let pb_edges: Vec<travsr_core::Edge> = pb_edges
+        .into_iter()
+        .filter_map(|mut e| {
+            if dropped.contains(&e.src) || dropped.contains(&e.dst) {
+                return None;
             }
+            if let Some(&ts_id) = alias_map.get(&e.src) {
+                e.src = ts_id;
+            }
+            if let Some(&ts_id) = alias_map.get(&e.dst) {
+                e.dst = ts_id;
+            }
+            (e.src != e.dst).then_some(e)
+        })
+        .collect();
+
+    // G2 path: span-attributed ref/call edges.
+    if let Err(e) =
+        store.write_scip_attributed_batch_keeping(corpus, &pb_nodes, &pb_refs, &keep_languages)
+    {
+        write_failures += 1;
+        tracing::warn!("semantic analysis attributed write error: {e:#}");
+    }
+    // Structural edges from SCIP relationships (Pass 2 in scip-reader) still
+    // need to be written — they are not represented in ScipRef records.
+    if !pb_edges.is_empty() {
+        if let Err(e) = store.write_phase_b_batch(&[], &pb_edges, "scip") {
+            write_failures += 1;
+            tracing::warn!("semantic analysis structural edges write error: {e:#}");
         }
     }
     if pb_node_count > 0 || pb_edge_count > 0 {
@@ -9831,6 +9835,225 @@ mod tests {
         assert!(store.get_node(outside.id).unwrap().is_none());
         assert!(store.iter_edges_to(outside.id).unwrap().is_empty());
         assert!(store.get_node(absolute.id).unwrap().is_none());
+    }
+
+    /// A run that defines a symbol and reports no reference to it (a package
+    /// with one function and no caller) must still unify the definition onto
+    /// its tree-sitter twin instead of storing both.
+    #[test]
+    fn phase_b_unifies_definitions_when_a_run_has_no_references() {
+        use travsr_core::{Node, VName};
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let ts = Node::new(
+            VName::new("c", "", "prov.go", "go", "fn:GoProvide"),
+            "function",
+        )
+        .with_line(3)
+        .with_end_line(3);
+        store
+            .write_phase_b_batch(std::slice::from_ref(&ts), &[], "tree-sitter")
+            .unwrap();
+        let scip = Node::new(
+            VName::new(
+                "c",
+                "",
+                "prov.go",
+                "go",
+                "scip:prov.go:scip-go gomod github.com/acme/goprov . goprov/GoProvide().",
+            ),
+            "function",
+        )
+        .with_line(3);
+        write_phase_b_results(
+            &mut store,
+            "c",
+            vec![scip.clone()],
+            vec![],
+            vec![],
+            travsr_plugin_host::PhaseBOutcome::default(),
+            (0, 0),
+        );
+        assert!(store.get_node(scip.id).unwrap().is_none());
+        let defs: Vec<_> = store
+            .nodes_at_path("prov.go")
+            .unwrap()
+            .into_iter()
+            .map(|n| n.vname.signature)
+            .collect();
+        assert_eq!(defs, vec!["fn:GoProvide".to_string()]);
+    }
+
+    /// An index from a build that skipped unification for a run with no
+    /// references holds the definition twice. The next run removes the stored
+    /// copy and its edges, and leaves the tree-sitter node alone.
+    #[test]
+    fn phase_b_removes_a_duplicate_an_older_run_stored() {
+        use travsr_core::{Edge, EdgeKind, Node, VName};
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let file = Node::new(VName::new("c", "", "prov.go", "go", "prov.go"), "file");
+        let ts = Node::new(
+            VName::new("c", "", "prov.go", "go", "fn:GoProvide"),
+            "function",
+        )
+        .with_line(3)
+        .with_end_line(3);
+        let scip = Node::new(
+            VName::new(
+                "c",
+                "",
+                "prov.go",
+                "go",
+                "scip:prov.go:scip-go gomod github.com/acme/goprov . goprov/GoProvide().",
+            ),
+            "function",
+        )
+        .with_line(3);
+        let defines = |dst| Edge::new(file.id, dst, EdgeKind::DefinesBinding);
+        store
+            .write_phase_b_batch(
+                &[file.clone(), ts.clone()],
+                &[defines(ts.id)],
+                "tree-sitter",
+            )
+            .unwrap();
+        store
+            .write_phase_b_batch(std::slice::from_ref(&scip), &[defines(scip.id)], "scip")
+            .unwrap();
+        write_phase_b_results(
+            &mut store,
+            "c",
+            vec![scip.clone()],
+            vec![],
+            vec![],
+            travsr_plugin_host::PhaseBOutcome::default(),
+            (0, 0),
+        );
+        assert!(store.get_node(scip.id).unwrap().is_none());
+        assert!(store.iter_edges_to(scip.id).unwrap().is_empty());
+        assert!(store.get_node(ts.id).unwrap().is_some());
+        assert_eq!(store.iter_edges_to(ts.id).unwrap().len(), 1);
+    }
+
+    /// The Dart emitter's `package:` signature names a Phase B row too, so an
+    /// older build's stored copy is removed as the SCIP one is.
+    #[test]
+    fn phase_b_removes_a_dart_duplicate_an_older_run_stored() {
+        use travsr_core::{Edge, EdgeKind, Node, VName};
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let path = "lib/dprov.dart";
+        let file = Node::new(VName::new("c", "", path, "dart", path), "file");
+        let ts = Node::new(VName::new("c", "", path, "dart", "fn:dProvide"), "function")
+            .with_line(1)
+            .with_end_line(1);
+        let dart = Node::new(
+            VName::new("c", "", path, "dart", "package:dprov/dprov.dart::dProvide"),
+            "function",
+        )
+        .with_line(1);
+        let defines = |dst| Edge::new(file.id, dst, EdgeKind::DefinesBinding);
+        store
+            .write_phase_b_batch(
+                &[file.clone(), ts.clone()],
+                &[defines(ts.id)],
+                "tree-sitter",
+            )
+            .unwrap();
+        store
+            .write_phase_b_batch(std::slice::from_ref(&dart), &[defines(dart.id)], "scip")
+            .unwrap();
+        write_phase_b_results(
+            &mut store,
+            "c",
+            vec![dart.clone()],
+            vec![],
+            vec![],
+            travsr_plugin_host::PhaseBOutcome::default(),
+            (0, 0),
+        );
+        assert!(store.get_node(dart.id).unwrap().is_none());
+        assert!(store.get_node(ts.id).unwrap().is_some());
+    }
+
+    /// A language whose analyzer crashed this run keeps its stored rows (#974),
+    /// so the cleanup leaves its older copy and the edges into it alone.
+    #[test]
+    fn phase_b_cleanup_keeps_rows_of_a_crashed_language() {
+        use travsr_core::{Edge, EdgeKind, Node, VName};
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let file = Node::new(VName::new("c", "", "prov.go", "go", "prov.go"), "file");
+        let ts = Node::new(
+            VName::new("c", "", "prov.go", "go", "fn:GoProvide"),
+            "function",
+        )
+        .with_line(3)
+        .with_end_line(3);
+        let scip = Node::new(
+            VName::new(
+                "c",
+                "",
+                "prov.go",
+                "go",
+                "scip:prov.go:scip-go gomod x . goprov/GoProvide().",
+            ),
+            "function",
+        )
+        .with_line(3);
+        store
+            .write_phase_b_batch(&[file.clone(), ts.clone()], &[], "tree-sitter")
+            .unwrap();
+        store
+            .write_phase_b_batch(
+                std::slice::from_ref(&scip),
+                &[Edge::new(file.id, scip.id, EdgeKind::RefCall)],
+                "scip",
+            )
+            .unwrap();
+        let outcome = travsr_plugin_host::PhaseBOutcome {
+            crashed: vec!["go".into()],
+            ..Default::default()
+        };
+        write_phase_b_results(
+            &mut store,
+            "c",
+            vec![scip.clone()],
+            vec![],
+            vec![],
+            outcome,
+            (0, 0),
+        );
+        assert!(store.get_node(scip.id).unwrap().is_some());
+        assert_eq!(store.iter_edges_to(scip.id).unwrap().len(), 1);
+    }
+
+    /// A Kotlin sidecar node carries a Phase-A-style signature, so its id can
+    /// be a tree-sitter node's own. Unified onto a different tree-sitter node,
+    /// it must not take the one it shares an id with down in the cleanup.
+    #[test]
+    fn phase_b_cleanup_keeps_a_tree_sitter_node_sharing_a_sidecar_id() {
+        use travsr_core::{Node, VName};
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let ts = |sig: &str, line| {
+            Node::new(VName::new("c", "", "a.kt", "kotlin", sig), "function")
+                .with_line(line)
+                .with_end_line(line)
+        };
+        let (method, twin) = (ts("method:Foo.foo", 3), ts("fn:Foo.foo", 9));
+        store
+            .write_phase_b_batch(&[method.clone(), twin.clone()], &[], "tree-sitter")
+            .unwrap();
+        let sidecar = ts("fn:Foo.foo", 3);
+        assert_eq!(sidecar.id, twin.id);
+        write_phase_b_results(
+            &mut store,
+            "c",
+            vec![sidecar],
+            vec![],
+            vec![],
+            travsr_plugin_host::PhaseBOutcome::default(),
+            (0, 0),
+        );
+        assert!(store.get_node(method.id).unwrap().is_some());
+        assert!(store.get_node(twin.id).unwrap().is_some());
     }
 
     #[test]

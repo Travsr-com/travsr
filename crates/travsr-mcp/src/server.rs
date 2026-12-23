@@ -1169,8 +1169,9 @@ fn handle_request_global(req: RpcRequest) -> Option<String> {
 }
 
 /// Map the `repo` argument to the registry key every `*_global` tool looks up
-/// by exact match (#1117). Accepts the key itself, the verbatim-stripped key,
-/// or the basename `repos_list` prints, like `registry::unregister_resolving`.
+/// by exact match (#1117). Accepts the key itself or the verbatim-stripped key
+/// as a full path, or a relative trailing part of it such as the label
+/// `repos_list` prints, like `registry::unregister_resolving`.
 /// Only live entries count, and entries sharing one graph.db (a legacy
 /// bare-name key next to its path key) count once. A name matching several
 /// distinct checkouts is an error listing them (#1110), never a silent pick.
@@ -1185,27 +1186,54 @@ pub(crate) fn resolve_repo_arg(
     let Some(name) = repo else {
         return Ok(None);
     };
+    resolve_repo_name(repos, name, &|db| db.exists()).map(Some)
+}
+
+/// [`resolve_repo_arg`] for a given `name`, counting only the entries whose
+/// graph.db `counts`. `repo_short_name` counts every entry, so the label it
+/// picks for one is unique among all of them, live or not.
+pub(crate) fn resolve_repo_name(
+    repos: &HashMap<String, PathBuf>,
+    name: &str,
+    counts: &dyn Fn(&std::path::Path) -> bool,
+) -> Result<String, String> {
     let root_of = |db: &PathBuf| {
         let root = db.parent().and_then(std::path::Path::parent).unwrap_or(db);
         registry::strip_verbatim_prefix(&root.to_string_lossy()).into_owned()
     };
-    let mut matches: Vec<(&PathBuf, &String)> = repos
-        .iter()
-        .filter(|(k, db)| {
-            (k.as_str() == name
-                || registry::strip_verbatim_prefix(k) == name
-                || registry::display_name(k) == name
-                || root_of(db) == name)
-                && db.exists()
-        })
-        .map(|(k, db)| (db, k))
-        .collect();
-    // Sorted so the dedup keeps the path key ('/' sorts before letters).
-    matches.sort();
-    matches.dedup_by(|a, b| a.0 == b.0);
+    let matching = |hit: &dyn Fn(&str, &str) -> bool| {
+        let hit_dbs: std::collections::HashSet<&PathBuf> = repos
+            .iter()
+            .filter(|(k, db)| hit(k, &root_of(db)))
+            .map(|(_, db)| db)
+            .collect();
+        // Every key of a matched graph.db, so the dedup below can keep its path
+        // key even when only a legacy bare key matched.
+        let mut matches: Vec<(&PathBuf, &String)> = repos
+            .iter()
+            .filter(|(_, db)| hit_dbs.contains(db) && counts(db))
+            .map(|(k, db)| (db, k))
+            .collect();
+        // Sorted so the dedup keeps the path key ('/' sorts before letters).
+        matches.sort();
+        matches.dedup_by(|a, b| a.0 == b.0);
+        matches
+    };
+    // A full path names one checkout: it matches a whole key or root, never one
+    // that only ends the same way. A relative name, such as the label
+    // `repos_list` prints, matches the trailing components of a key or root.
+    let matches = match registry::tail_parts(name) {
+        None => matching(&|k, root| {
+            k == name || registry::strip_verbatim_prefix(k) == name || root == name
+        }),
+        Some(wanted) => matching(&|k, root| {
+            registry::path_parts(&registry::strip_verbatim_prefix(k)).ends_with(&wanted)
+                || registry::path_parts(root).ends_with(&wanted)
+        }),
+    };
     match matches.as_slice() {
         [] => Err(crate::observability::UNKNOWN_REPO_ERR.to_owned()),
-        [(_, key)] => Ok(Some((*key).clone())),
+        [(_, key)] => Ok((*key).clone()),
         many => {
             let roots: Vec<String> = many.iter().map(|(db, _)| root_of(db)).collect();
             Err(format!(
@@ -1800,6 +1828,79 @@ mod tests {
             resolve_repo_arg(&repos, Some(&legacy_root)),
             Ok(Some("demo".to_string()))
         );
+    }
+
+    /// Global results are labelled with a repo's short name: the basename when
+    /// it is unique, else the shortest unique trailing path. Every label must
+    /// work as the `repo` argument.
+    #[test]
+    fn repo_short_names_are_unique_and_resolve_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut repos = HashMap::new();
+        for rel in ["dup/teamA/core", "dup/teamB/core", "solo"] {
+            let db = tmp.path().join(rel).join(".travsr/graph.db");
+            std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+            std::fs::write(&db, b"x").unwrap();
+            repos.insert(tmp.path().join(rel).to_string_lossy().into_owned(), db);
+        }
+        let label = |rel: &str| {
+            let key = tmp.path().join(rel).to_string_lossy().into_owned();
+            let label = crate::tools::repo_short_name(&key, &repos);
+            assert_eq!(resolve_repo_arg(&repos, Some(&label)), Ok(Some(key)));
+            label
+        };
+        assert_eq!(label("dup/teamA/core"), "teamA/core");
+        assert_eq!(label("dup/teamB/core"), "teamB/core");
+        assert_eq!(label("solo"), "solo");
+    }
+
+    /// A full path selects its own checkout even when another one's path ends
+    /// with the same components, and never a checkout it is only the tail of.
+    /// A repo with no unique trailing part is labelled by its full path, a
+    /// verbatim key by its stripped path, and keys sharing one graph.db count
+    /// once. Every label resolves back.
+    #[test]
+    fn full_paths_match_whole_and_every_label_resolves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let live_db = |rel: &str| {
+            let db = tmp.path().join(rel).join(".travsr/graph.db");
+            std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+            std::fs::write(&db, b"x").unwrap();
+            db
+        };
+        let repos: HashMap<String, PathBuf> = [
+            ("/a/core", live_db("1")),
+            ("/x/a/core", live_db("2")),
+            (r"\\?\C:\x\lib", live_db("3")),
+            (r"D:\x\lib", live_db("4")),
+            ("/p/tool", live_db("5")),
+            ("tool", live_db("5")),
+        ]
+        .into_iter()
+        .map(|(k, db)| (k.to_owned(), db))
+        .collect();
+        assert_eq!(
+            resolve_repo_arg(&repos, Some("/a/core")),
+            Ok(Some("/a/core".to_owned()))
+        );
+        assert_eq!(
+            resolve_repo_arg(&repos, Some("/core")),
+            Err(crate::observability::UNKNOWN_REPO_ERR.to_string())
+        );
+        for (key, want) in [
+            ("/a/core", "/a/core"),
+            ("/x/a/core", "x/a/core"),
+            (r"\\?\C:\x\lib", r"C:\x\lib"),
+            (r"D:\x\lib", r"D:\x\lib"),
+            ("/p/tool", "tool"),
+        ] {
+            let label = crate::tools::repo_short_name(key, &repos);
+            assert_eq!(label, want);
+            assert_eq!(
+                resolve_repo_arg(&repos, Some(&label)),
+                Ok(Some(key.to_owned()))
+            );
+        }
     }
 
     /// #1111: an unknown `repo` got an empty envelope from most tools,

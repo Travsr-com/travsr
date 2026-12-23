@@ -2925,6 +2925,88 @@ impl SqliteStore {
         .map_err(|e| StoreError::Database(e.to_string()))
     }
 
+    /// Delete the stored nodes among `ids`, with their edges and FTS rows, as
+    /// [`Self::delete_nodes_for_path`] does for a path. An id that is not stored
+    /// costs one lookup. Returns the number of nodes removed.
+    pub fn delete_nodes_by_id(&mut self, ids: &[NodeId]) -> Result<u64, StoreError> {
+        (|| -> AnyResult<u64> {
+            let tx = self
+                .conn
+                .transaction()
+                .context("starting delete transaction")?;
+            let mut removed = 0u64;
+            // #299 F7: `edge_sites` has no FK cascade; as in `delete_file`, a
+            // site into or out of a node that is gone for good goes too. It has
+            // no index on `dst`, so the ids go in a temp table and one delete
+            // scans it once, not once per node.
+            tx.execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS _deleted_nodes(id INTEGER PRIMARY KEY); \
+                 DELETE FROM _deleted_nodes;",
+            )
+            .context("creating _deleted_nodes temp table")?;
+            for id in ids {
+                let id = node_id_to_i64(*id);
+                let stored = tx
+                    .prepare_cached("SELECT 1 FROM nodes WHERE id = ?1")?
+                    .exists(params![id])
+                    .context("looking up node to delete")?;
+                if !stored {
+                    continue;
+                }
+                tx.execute("DELETE FROM edges WHERE src = ?1 OR dst = ?1", params![id])
+                    .context("deleting edges for node")?;
+                tx.prepare_cached("INSERT OR IGNORE INTO _deleted_nodes(id) VALUES(?1)")?
+                    .execute(params![id])
+                    .context("recording deleted node id")?;
+                let tokens: Option<String> = tx
+                    .query_row(
+                        "SELECT tokens FROM nodes_fts_map WHERE node_id = ?1",
+                        params![id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .context("loading FTS tokens for node")?;
+                if let Some(tokens) = tokens {
+                    tx.execute(
+                        "INSERT INTO nodes_fts(nodes_fts, rowid, tokens) VALUES('delete', ?1, ?2)",
+                        params![id, tokens],
+                    )
+                    .context("retracting FTS row for node")?;
+                    tx.execute("DELETE FROM nodes_fts_map WHERE node_id = ?1", params![id])
+                        .context("removing nodes_fts_map row for node")?;
+                    Self::vocab_decrement(&tx, &tokens)?;
+                }
+                tx.execute(
+                    "INSERT INTO nodes_fts_words(nodes_fts_words, rowid, sig, path) \
+                     SELECT 'delete', node_id, sig_words, path_words \
+                     FROM nodes_fts_words_map WHERE node_id = ?1",
+                    params![id],
+                )
+                .context("retracting FTS word row for node")?;
+                tx.execute(
+                    "DELETE FROM nodes_fts_words_map WHERE node_id = ?1",
+                    params![id],
+                )
+                .context("removing nodes_fts_words_map row for node")?;
+                removed += tx
+                    .execute("DELETE FROM nodes WHERE id = ?1", params![id])
+                    .context("deleting node")? as u64;
+            }
+            if removed > 0 {
+                tx.execute(
+                    "DELETE FROM edge_sites \
+                     WHERE src IN (SELECT id FROM _deleted_nodes) \
+                        OR dst IN (SELECT id FROM _deleted_nodes)",
+                    [],
+                )
+                .context("deleting edge_sites for nodes")?;
+            }
+            tx.commit().context("committing delete transaction")?;
+            Ok(removed)
+        })()
+        .map_err(|e| StoreError::Database(format!("{e:#}")))
+    }
+
     /// True file-deletion GC: removes all nodes, both-direction edges, FTS rows,
     /// and the `files` hash row for `path`. Returns the set of caller file paths
     /// that had inbound edges to the deleted nodes so the daemon can enqueue them
@@ -12846,6 +12928,42 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM edge_sites", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 0, "zero-line and self-loop rows are skipped");
+    }
+
+    /// A node deleted by id takes its occurrence sites, call and field, in
+    /// both directions with it, as `delete_file` does; other sites stay.
+    #[test]
+    fn delete_nodes_by_id_removes_its_sites() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let mut node = |sig: &str| {
+            let n = travsr_core::Node::new(
+                travsr_core::VName::new("c", "", "a.rs", "rust", sig),
+                "function",
+            );
+            store.put_node(&n).unwrap();
+            n.id
+        };
+        let (gone, caller, callee, other) = (
+            node("fn:gone"),
+            node("fn:caller"),
+            node("fn:callee"),
+            node("fn:other"),
+        );
+        store
+            .record_edge_sites(&[(caller, gone, 3, None), (gone, callee, 4, None)])
+            .unwrap();
+        store
+            .record_field_sites(&[(caller, gone, 5, None)])
+            .unwrap();
+        store
+            .record_edge_sites(&[(caller, other, 6, None)])
+            .unwrap();
+        assert_eq!(store.delete_nodes_by_id(&[gone]).unwrap(), 1);
+        let count: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM edge_sites", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1, "only the site between surviving nodes is left");
     }
 
     #[test]

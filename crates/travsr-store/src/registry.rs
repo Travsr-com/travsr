@@ -56,6 +56,26 @@ pub fn display_name(key: &str) -> String {
         .unwrap_or(cleaned)
 }
 
+/// Path components of a registry key or a repo name, on either separator.
+pub fn path_parts(path: &str) -> Vec<&str> {
+    path.split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+/// The components of a relative repo name (`core`, `teamA/core`), which may
+/// match the trailing components of a registry key. `None` for a full path,
+/// rooted or with a drive, which names one key and must match it whole.
+pub fn tail_parts(name: &str) -> Option<Vec<&str>> {
+    // A drive is a letter, `:`, then a separator or nothing (`C:`, `C:\x`),
+    // not any name with a colon second (`a:b` is a folder name).
+    let drive = matches!(name.as_bytes(), [l, b':', rest @ ..]
+        if l.is_ascii_alphabetic() && matches!(rest.first(), None | Some(b'/' | b'\\')));
+    let full = name.starts_with(['/', '\\']) || drive;
+    let parts = path_parts(name);
+    (!full && !parts.is_empty()).then_some(parts)
+}
+
 /// Outcome of [`unregister_resolving`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum UnregisterResult {
@@ -382,10 +402,15 @@ pub fn unregister_resolving(name: &str) -> anyhow::Result<UnregisterResult> {
         return Ok(UnregisterResult::Removed);
     }
 
-    // 3. Display basename — unambiguous only.
+    // 3. A trailing part of the path, such as the name `repos_list` prints — unambiguous only.
+    // A full path that missed steps 1 and 2 is not registered: it never falls
+    // through to a different checkout that ends the same way.
+    let Some(wanted) = tail_parts(name) else {
+        return Ok(UnregisterResult::NotFound);
+    };
     let base_matches: Vec<String> = repos
         .keys()
-        .filter(|k| display_name(k) == name)
+        .filter(|k| path_parts(k).ends_with(&wanted))
         .cloned()
         .collect();
     match base_matches.len() {
@@ -549,6 +574,15 @@ mod tests {
     // Rust tests run in parallel; HOME is process-global. Serialize all
     // registry tests through this lock so HOME mutations don't race.
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn tail_parts_tells_a_drive_from_a_colon_in_a_folder_name() {
+        assert_eq!(tail_parts("a:b"), Some(vec!["a:b"]));
+        assert_eq!(tail_parts("C:"), None);
+        assert_eq!(tail_parts("C:\\src\\core"), None);
+        assert_eq!(tail_parts("c:/src/core"), None);
+        assert_eq!(tail_parts("teamA/core"), Some(vec!["teamA", "core"]));
+    }
 
     fn with_temp_home(f: impl FnOnce(&Path)) {
         let _guard = ENV_LOCK.lock().unwrap();
@@ -770,6 +804,30 @@ mod tests {
             }
             // Nothing removed on an ambiguous match.
             assert_eq!(all_repos().unwrap().len(), 2);
+        });
+    }
+
+    /// A relative name removes the one repo whose path ends with it, but a full
+    /// path that is not registered removes nothing, even when a registered path
+    /// ends with the same components.
+    #[test]
+    fn unregister_resolving_matches_tails_of_relative_names_only() {
+        with_temp_home(|home| {
+            register("/mnt/backup/a/core", &home.join("a/graph.db")).unwrap();
+            assert_eq!(
+                unregister_resolving("/a/core").unwrap(),
+                UnregisterResult::NotFound
+            );
+            assert_eq!(
+                unregister_resolving(r"C:\a\core").unwrap(),
+                UnregisterResult::NotFound
+            );
+            assert_eq!(all_repos().unwrap().len(), 1);
+            assert_eq!(
+                unregister_resolving("a/core").unwrap(),
+                UnregisterResult::Removed
+            );
+            assert!(all_repos().unwrap().is_empty());
         });
     }
 
