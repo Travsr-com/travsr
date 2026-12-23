@@ -77,14 +77,17 @@ fn normalize(root: &Path, member: &str) -> PathBuf {
 /// is under it, as `members` is, so the entry survives the folder moving.
 fn manifest_entry(root: &Path, member: &Path) -> anyhow::Result<String> {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let entry = match member.strip_prefix(&root) {
-        Ok(rel) if !rel.as_os_str().is_empty() => rel,
-        _ => member,
+    let text = |path: &Path| {
+        path.to_str()
+            .map(str::to_owned)
+            .context("repository path is not UTF-8")
     };
-    Ok(entry
-        .to_str()
-        .context("repository path is not UTF-8")?
-        .replace('\\', "/"))
+    // Only a relative entry takes `/`: a Windows verbatim path (`\\?\C:\...`)
+    // with forward slashes is no longer verbatim.
+    Ok(match member.strip_prefix(&root) {
+        Ok(rel) if !rel.as_os_str().is_empty() => text(rel)?.replace('\\', "/"),
+        _ => text(member)?,
+    })
 }
 
 fn member_locations(membership: &Membership) -> anyhow::Result<BTreeMap<String, PathBuf>> {
@@ -476,6 +479,26 @@ mod tests {
         assert_eq!(
             excluded_members(&moved).unwrap(),
             vec![moved.join("alpha").canonicalize().unwrap()]
+        );
+    }
+
+    /// An entry outside the root keeps its spelling: a Windows verbatim path
+    /// with `/` is no longer verbatim, and on Unix `\` is a name character.
+    #[test]
+    fn an_outside_entry_keeps_its_spelling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("ws");
+        let outside = tmp.path().join(if cfg!(windows) {
+            "elsewhere"
+        } else {
+            "else\\where"
+        });
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside = outside.canonicalize().unwrap();
+        assert_eq!(
+            manifest_entry(&root, &outside).unwrap(),
+            outside.to_str().unwrap()
         );
     }
 

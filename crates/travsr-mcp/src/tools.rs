@@ -10782,7 +10782,11 @@ pub fn get_context_global(
                 0,
                 format!(
                     "[note: this cross-repo answer is partial: unavailable repositories: {}]",
-                    skipped.join(", ")
+                    skipped
+                        .iter()
+                        .map(|name| repo_short_name(name, repos))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ),
             );
         }
@@ -13102,6 +13106,23 @@ mod tests {
                 "{tool} prefixed one repo: {out}"
             );
         }
+    }
+
+    /// get_context's partial note names a skipped repo by the short label its
+    /// `[repo: ...]` rows use, not by the registry's full path.
+    #[test]
+    fn get_context_partial_note_uses_short_labels() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("goodrepo")).unwrap();
+        let good = seed_fanout_repo(&tmp.path().join("goodrepo"), 3);
+        let bad = tmp.path().join("badrepo/graph.db");
+        std::fs::create_dir_all(bad.parent().unwrap()).unwrap();
+        std::fs::write(&bad, b"this is not a sqlite database").unwrap();
+        let key = |db: &PathBuf| db.parent().unwrap().to_string_lossy().into_owned();
+        let repos: HashMap<String, PathBuf> = [(key(&good), good), (key(&bad), bad)].into();
+        let out = get_context_global(&repos, "Widget0", 2000, None, false, None);
+        assert!(out.contains("unavailable repositories: badrepo]"), "{out}");
+        assert!(!out.contains(&tmp.path().display().to_string()), "{out}");
     }
 
     #[test]
