@@ -1623,7 +1623,17 @@ pub fn init_repo_with_progress(
         }
     }
 
-    install_hook(repo_root)?;
+    // RFC-031 D1: a plain folder gets no hooks (installing them would create
+    // `.git/hooks` and make it look like a repo). The mode is recorded so the
+    // daemon keeps it fresh the plain way until the next `travsr init`, even if
+    // the folder gains a `.git` meanwhile.
+    let plain = is_plain_root(repo_root);
+    if !plain {
+        install_hook(repo_root)?;
+    }
+    store
+        .set_meta("vcs", if plain { "none" } else { "git" })
+        .context("recording the folder's version control mode")?;
 
     // GHOST-NODE PURGE: directories added to SKIP_DIRS after a previous run may
     // have left stale nodes in graph.db. The hash-delta loop skips files that
@@ -1856,6 +1866,9 @@ pub fn init_repo_with_progress(
     let walker = WalkBuilder::new(repo_root)
         .hidden(false)
         .git_ignore(true)
+        // RFC-031 D2: see `is_plain_root`.
+        .require_git(!plain)
+        .parents(!plain)
         .follow_links(false)
         // T3 (1a): honor .travsrignore (gitignore-syntax) in addition to .gitignore.
         // Precedence: SKIP_DIRS (hard) < .gitignore < .travsrignore (user wins).
@@ -2174,7 +2187,11 @@ pub fn init_repo_with_progress(
     //     Skipped when Phase B already covers HEAD (`phase_b_inline_needed`).
     //   • No commit: `run_background_phase_b` bails when `last_commit` is empty,
     //     so there is no deferred path available for fresh repos.
-    let current_sha = read_head_commit_sha(repo_root).unwrap_or_default();
+    let current_sha = if plain {
+        plain_tree_stamp()
+    } else {
+        read_head_commit_sha(repo_root).unwrap_or_default()
+    };
     let has_commit = !current_sha.is_empty();
     let phase_b_commit_stored = store
         .get_meta("phase_b_commit")
@@ -2350,6 +2367,12 @@ pub fn init_repo_with_progress(
                 (lsif_parsed, lsif_resolved),
             );
             // WS-2: flag Dart packages indexed without resolved dependencies.
+            if let Err(error) = capture_external_references(&mut store, repo_root, &pb_positional) {
+                tracing::warn!(%error, "external semantic references unavailable");
+                if let Err(error) = store.replace_external_references(&[]) {
+                    tracing::warn!(%error, "could not invalidate external references");
+                }
+            }
             record_dart_resolution_state(&mut store, repo_root, present_languages.contains("dart"));
             // E1: edges resolved by native leaf-name heuristics are tree-sitter,
             // not compiler-derived — write them separately with truthful
@@ -2441,7 +2464,12 @@ pub fn init_repo_with_progress(
     // Always stamp last_commit after init — independent of whether any file
     // changed. Fixes the regression where reindex_files's any_changed guard
     // suppressed the stamp on clean re-runs (PR #207).
-    if let Ok(sha) = read_head_commit_sha(repo_root) {
+    let head = if plain {
+        Ok(current_sha.clone())
+    } else {
+        read_head_commit_sha(repo_root)
+    };
+    if let Ok(sha) = head {
         let _ = store.set_meta("last_commit", &sha);
         // #712 (supersedes C4): stamp phase_b_commit when Phase B ran inline and
         // made progress — either every language was clean, or at least one
@@ -3615,6 +3643,140 @@ fn resolve_unresolved_calls(
     (edges, sites)
 }
 
+fn capture_external_references(
+    store: &mut SqliteStore,
+    root: &Path,
+    references: &[travsr_core::LsifPositionalRef],
+) -> anyhow::Result<()> {
+    if references.is_empty() || std::env::var("TRAVSR_DISABLE_REGISTRY").as_deref() == Ok("1") {
+        store.replace_external_references(&[])?;
+        store.set_meta(EXTERNAL_UNRESOLVED_DIRS, "[]")?;
+        return Ok(());
+    }
+    let root = root.canonicalize()?;
+    let roots: Vec<_> = travsr_store::registry::all_repos()?
+        .into_values()
+        .filter_map(|db| db.parent()?.parent()?.canonicalize().ok())
+        .filter(|path| path != &root)
+        .collect();
+    let mut hashes: std::collections::HashMap<PathBuf, String> = std::collections::HashMap::new();
+    let mut nodes = std::collections::HashMap::new();
+    let mut external = Vec::new();
+    let mut unresolved = std::collections::BTreeSet::new();
+    let mut read_hash = |path: &Path| -> Option<String> {
+        if let Some(value) = hashes.get(path) {
+            return Some(value.clone());
+        }
+        if std::fs::metadata(path).ok()?.len() > 4 * 1024 * 1024 {
+            return None;
+        }
+        let value = hex_encode(&hash_bytes(&std::fs::read(path).ok()?));
+        hashes.insert(path.to_path_buf(), value.clone());
+        Some(value)
+    };
+    for reference in references {
+        let target = Path::new(&reference.callee_def_path);
+        if !target.is_absolute()
+            || reference.callee_name.is_none()
+            || reference.caller_col.is_none()
+        {
+            continue;
+        }
+        let Ok(target) = target.canonicalize() else {
+            continue;
+        };
+        if target.starts_with(&root) {
+            continue;
+        }
+        let Some(provider_root) = roots
+            .iter()
+            .filter(|r| target.starts_with(r))
+            .max_by_key(|r| r.components().count())
+        else {
+            unresolved.extend(target.parent().map(Path::to_path_buf));
+            continue;
+        };
+        let Ok(source) = root.join(&reference.caller_path).canonicalize() else {
+            continue;
+        };
+        if !source.starts_with(&root) {
+            continue;
+        }
+        let Some(caller_hash) = read_hash(&source) else {
+            continue;
+        };
+        if store.get_file_hash(&reference.caller_path)?.as_deref() != Some(&caller_hash) {
+            continue;
+        }
+        let Some(definition_hash) = read_hash(&target) else {
+            continue;
+        };
+        if !nodes.contains_key(&reference.caller_path) {
+            nodes.insert(
+                reference.caller_path.clone(),
+                store.nodes_at_path(&reference.caller_path)?,
+            );
+        }
+        let caller = nodes[&reference.caller_path]
+            .iter()
+            .filter(|node| {
+                matches!(node.kind.as_str(), "function" | "method")
+                    && node.line.is_some_and(|line| line <= reference.caller_line)
+                    && node
+                        .end_line
+                        .is_some_and(|line| line >= reference.caller_line)
+            })
+            .min_by_key(|node| {
+                node.end_line
+                    .unwrap_or(0)
+                    .saturating_sub(node.line.unwrap_or(0))
+            });
+        let Some(caller) = caller else { continue };
+        let definition_manifest = target
+            .ancestors()
+            .take_while(|dir| dir.starts_with(provider_root))
+            .map(|dir| dir.join("Cargo.toml"))
+            .find(|path| path.is_file())
+            .and_then(|path| {
+                let path = path.canonicalize().ok()?;
+                if !path.starts_with(provider_root) {
+                    return None;
+                }
+                Some((path.to_str()?.to_owned(), read_hash(&path)?))
+            });
+        let Some(definition_path) = target.to_str() else {
+            continue;
+        };
+        external.push(travsr_core::ExternalReference {
+            caller: caller.id,
+            caller_path: reference.caller_path.clone(),
+            caller_hash,
+            caller_line: reference.caller_line,
+            caller_col: reference.caller_col,
+            definition_path: definition_path.to_owned(),
+            definition_hash,
+            definition_manifest,
+            definition_line: reference.callee_def_line,
+            definition_name: reference.callee_name.clone().unwrap_or_default(),
+            is_call: reference.is_call,
+        });
+    }
+    store.replace_external_references(&external)?;
+    store.set_meta(
+        EXTERNAL_UNRESOLVED_DIRS,
+        &serde_json::to_string(&unresolved)?,
+    )?;
+    Ok(())
+}
+
+/// Folders holding external definitions that no registered repo contained at
+/// the last capture. A repo registered later that contains one has calls into
+/// it that only a Phase B rerun can trace (#1171).
+const EXTERNAL_UNRESOLVED_DIRS: &str = "external_unresolved_dirs_v1";
+/// `phase_b_commit` while a rerun for a changed external dependency is due:
+/// never a commit or plain stamp, so it always differs from `last_commit`.
+const EXTERNAL_DEPENDENCY_CHANGED: &str = "external-dependency-changed";
+
 /// Factored out of `init_repo_with_progress` so the background refresh
 /// (#318 O3, [`run_background_phase_b`]) writes results through the exact same
 /// unification + attribution path as a full init — there is one and only one
@@ -4328,9 +4490,13 @@ fn collect_present_languages_and_paths(
     use ignore::WalkBuilder;
     let mut langs = std::collections::HashSet::new();
     let mut paths = Vec::new();
+    let plain = is_plain_root(repo_root);
     for entry in WalkBuilder::new(repo_root)
         .hidden(false)
         .git_ignore(true)
+        // RFC-031 D2: see `is_plain_root`.
+        .require_git(!plain)
+        .parents(!plain)
         .follow_links(false)
         .add_custom_ignore_filename(".travsrignore")
         .build()
@@ -4775,6 +4941,103 @@ fn maybe_spawn_invalidation_pass(db_path: &Path, store: &std::sync::Mutex<Sqlite
     if travsr_plugin_host::spawn_background_reindex_all(db_path) {
         LAST_INVALIDATION_PENDING.store(pending, Ordering::Relaxed);
     }
+}
+
+fn refresh_external_dependencies(
+    store: &std::sync::Mutex<SqliteStore>,
+    scheduler: &phase_b_sched::PhaseBScheduler,
+) -> anyhow::Result<()> {
+    if scheduler.is_running() || scheduler.is_pending() {
+        return Ok(());
+    }
+    let (references, unresolved) = {
+        let s = store.lock().unwrap_or_else(|error| error.into_inner());
+        let unresolved: Vec<PathBuf> = s
+            .get_meta(EXTERNAL_UNRESOLVED_DIRS)?
+            .and_then(|value| serde_json::from_str(&value).ok())
+            .unwrap_or_default();
+        (s.external_references()?, unresolved)
+    };
+    if references.is_empty() && unresolved.is_empty() {
+        return Ok(());
+    }
+    let roots: Vec<_> = travsr_store::registry::all_repos()?
+        .into_values()
+        .filter_map(|db| {
+            let root = db.parent()?.parent()?.canonicalize().ok()?;
+            Some((root, db))
+        })
+        .collect();
+    let rerun = |why: &str| -> anyhow::Result<()> {
+        let mut source = store.lock().unwrap_or_else(|error| error.into_inner());
+        if !scheduler.is_running() && source.get_meta("last_commit")?.is_some() {
+            // Behind, not absent: absent reads as "never ran" and the call
+            // tools then answer pending with no results, though every edge is
+            // still there until the rerun replaces it.
+            source.set_meta("phase_b_commit", EXTERNAL_DEPENDENCY_CHANGED)?;
+            scheduler.mark_dirty();
+            tracing::info!("{why}; semantic refresh scheduled");
+        }
+        Ok(())
+    };
+    // A provider registered after the last capture: its calls were skipped.
+    let complete = |db: &Path| {
+        SqliteStore::open_read_only(db).is_ok_and(|p| {
+            p.get_meta("last_commit").ok().flatten() == p.get_meta("phase_b_commit").ok().flatten()
+                && p.get_meta("phase_b_dirty").ok().flatten().as_deref() != Some("1")
+        })
+    };
+    if roots
+        .iter()
+        .any(|(root, db)| unresolved.iter().any(|dir| dir.starts_with(root)) && complete(db))
+    {
+        return rerun("external dependency registered");
+    }
+    let mut checked = std::collections::HashSet::new();
+    for reference in references {
+        let target = Path::new(&reference.definition_path);
+        if !checked.insert(target.to_path_buf()) {
+            continue;
+        }
+        let Some((_, db)) = roots
+            .iter()
+            .filter(|(root, _)| target.starts_with(root))
+            .max_by_key(|(root, _)| root.components().count())
+        else {
+            continue;
+        };
+        let provider = match SqliteStore::open_read_only(db) {
+            Ok(provider) => provider,
+            Err(error) => {
+                tracing::debug!(%error, "external provider unavailable");
+                continue;
+            }
+        };
+        if provider.get_meta("last_commit")? != provider.get_meta("phase_b_commit")?
+            || provider.get_meta("phase_b_dirty")?.as_deref() == Some("1")
+        {
+            continue;
+        }
+        let disk_hash = |path: &Path| {
+            std::fs::read(path)
+                .ok()
+                .map(|bytes| hex_encode(&hash_bytes(&bytes)))
+        };
+        let manifest_changed =
+            reference
+                .definition_manifest
+                .as_ref()
+                .is_some_and(|(path, hash)| {
+                    disk_hash(Path::new(path)).as_deref() != Some(hash.as_str())
+                });
+        if manifest_changed
+            || disk_hash(target).as_deref() != Some(reference.definition_hash.as_str())
+        {
+            rerun("external dependency changed")?;
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn arm_phase_b_if_pending(
@@ -6056,6 +6319,12 @@ fn run_background_phase_b_inner(
         (lsif_parsed, lsif_resolved),
     );
     // WS-2: flag Dart packages indexed without resolved dependencies.
+    if let Err(error) = capture_external_references(&mut s, repo_root, &pb_positional) {
+        tracing::warn!(%error, "external semantic references unavailable");
+        if let Err(error) = s.replace_external_references(&[]) {
+            tracing::warn!(%error, "could not invalidate external references");
+        }
+    }
     record_dart_resolution_state(&mut s, repo_root, dart_present);
     // E1: native leaf-name resolved edges are tree-sitter-heuristic — truthful
     // provenance, not the SCIP batch's 'lsif'.
@@ -6221,14 +6490,16 @@ fn run_background_phase_b_inner(
 /// afterwards, over `db_file_paths − tracked`, which is the same reconcile
 /// `fsck --fix` uses and carries the same mass-delete circuit breaker.
 ///
+/// `paths` is the whole tree as absolute paths: [`tracked_files_from_git`] in a
+/// git repo, [`plain_tree_files`] in a plain folder (RFC-031 D2).
+///
 /// Returns the Tier-0 callers the reindex left dirty, and how many files were
 /// visited.
 pub fn reconcile_tracked_tree(
     repo_root: &Path,
     store: &mut SqliteStore,
+    mut paths: Vec<PathBuf>,
 ) -> anyhow::Result<(travsr_core::DirtySet, usize)> {
-    let mut paths = tracked_files_from_git(repo_root)
-        .context("enumerating tracked files for a whole-tree reconcile")?;
     // Same ignore rules as init / the watcher / the hook path (#403).
     let ignore = watcher::build_ignore_matcher(repo_root);
     paths.retain(|p| !watcher::should_skip_all(p, repo_root, &ignore));
@@ -6249,12 +6520,15 @@ pub fn reconcile_tracked_tree(
         })
         .collect();
     let corpus = store.get_meta("corpus").ok().flatten().unwrap_or_default();
-    match store.reconcile(
-        &walked,
-        &travsr_core::SafetyPolicy::default(),
-        repo_root,
-        &corpus,
-    ) {
+    // A plain folder has no `git ls-files` prune: a file still on disk that the
+    // walk left out is now ignored, so it goes too. The caller walks under the
+    // store lock, so no save lands between the walk and this prune.
+    let plain = store.get_meta("vcs").ok().flatten().as_deref() == Some("none");
+    let policy = travsr_core::SafetyPolicy {
+        toctou_recheck: !plain,
+        ..Default::default()
+    };
+    match store.reconcile(&walked, &policy, repo_root, &corpus) {
         Ok(report) if report.aborted => tracing::warn!(
             reason = report.abort_reason.as_deref().unwrap_or(""),
             "tree reconcile: ghost prune tripped the mass-delete circuit breaker, \
@@ -6855,6 +7129,104 @@ pub fn read_head_commit_sha(repo_root: &Path) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// RFC-031 D1: a root with no `.git` entry is a plain-mode root, the same test
+/// `resolve_repo_root` uses to recognize a repo. Walkers that enumerate files
+/// there set `require_git(false)`, or the `ignore` crate skips `.gitignore`
+/// outside a repo and `node_modules/` gets indexed, and `parents(false)`, so a
+/// `.gitignore` above the root has no effect (matching the watcher).
+fn is_plain_root(repo_root: &Path) -> bool {
+    !repo_root.join(".git").exists()
+}
+
+/// The freshness marker a plain-mode root stores in `last_commit` where a git
+/// repo stores HEAD (RFC-031 D2). A new value for each whole-tree pass, so
+/// `last_commit != phase_b_commit` arms Phase B the way a new commit does.
+fn plain_tree_stamp() -> String {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    format!("plain-{ms}")
+}
+
+/// Every file under a plain-mode root, as absolute paths: the list
+/// [`reconcile_tracked_tree`] takes where a git repo passes `git ls-files`
+/// (RFC-031 D2). Walked, and filtered to indexable files, with the init walk's
+/// rules, so a re-scan of a folder init just indexed finds nothing to change.
+fn plain_tree_files(repo_root: &Path) -> Vec<PathBuf> {
+    WalkBuilder::new(repo_root)
+        .hidden(false)
+        .git_ignore(true)
+        .require_git(false)
+        .parents(false)
+        .follow_links(false)
+        .add_custom_ignore_filename(".travsrignore")
+        .build()
+        .flatten()
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+        .map(ignore::DirEntry::into_path)
+        .filter(|p| travsr_core::is_indexable_path(p))
+        .collect()
+}
+
+/// The gc tick's catch-up (first tick is immediate, so also the startup one).
+///
+/// A git repo reconciles on HEAD drift ([`reconcile_head_drift`]). A plain
+/// folder, recorded as `vcs = none` at init, has no HEAD, so it reconciles the
+/// whole walked tree at daemon start, and again on any tick after the watcher
+/// dropped events (#736): `dropped` is the running total, and `seen` the total
+/// at the last reconcile that succeeded (`u64::MAX` before one has). RFC-031 D2.
+fn reconcile_on_tick(
+    repo_root: &Path,
+    store: &std::sync::Mutex<SqliteStore>,
+    phase_b_scheduler: &phase_b_sched::PhaseBScheduler,
+    index_tx: &std::sync::mpsc::SyncSender<watcher::WatchEvent>,
+    dropped: u64,
+    seen: &std::sync::atomic::AtomicU64,
+) -> bool {
+    let plain = {
+        let s = store.lock().unwrap_or_else(|e| e.into_inner());
+        s.get_meta("vcs").ok().flatten().as_deref() == Some("none")
+    };
+    if !plain {
+        return reconcile_head_drift(repo_root, store, phase_b_scheduler, index_tx);
+    }
+    if seen.load(std::sync::atomic::Ordering::Acquire) == dropped {
+        return false;
+    }
+    let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
+    let paths = plain_tree_files(repo_root);
+    let before = s.get_all_file_hashes().ok();
+    let (dirty, files) = match reconcile_tracked_tree(repo_root, &mut s, paths) {
+        Ok(r) => r,
+        Err(e) => {
+            // `seen` stays put, so the next tick retries.
+            tracing::warn!(err = %e, "plain reconcile: reindex failed");
+            return false;
+        }
+    };
+    seen.store(dropped, std::sync::atomic::Ordering::Release);
+    // Nothing changed on disk: the graph, and its Phase B, are already current,
+    // so re-stamping would only rerun Phase B and report calls as untraced
+    // while it runs.
+    if before.is_some() && before == s.get_all_file_hashes().ok() {
+        return false;
+    }
+    // Same guard as `reconcile_head_drift`'s stamp.
+    if s.get_signature_format_version().ok() == Some(SIGNATURE_FORMAT_VERSION) {
+        let _ = s.set_meta("last_commit", &plain_tree_stamp());
+    }
+    drop(s);
+    // The same two steps `reconcile_head_drift` takes after its reindex.
+    enqueue_dirty_callers(dirty, repo_root, index_tx);
+    phase_b_scheduler.mark_dirty();
+    tracing::info!(
+        event = "plain.reconcile.complete",
+        files,
+        "plain reconcile complete: semantic rebuild armed"
+    );
+    true
+}
+
 /// #621: reconcile the stored `last_commit` marker against live `git rev-parse
 /// HEAD`. History can move while the daemon is down (reset, checkout, branch
 /// switch, rebase, pull); the watcher never saw those edits, so the graph
@@ -6896,7 +7268,9 @@ fn reconcile_head_drift(
         "last_commit does not match live HEAD (history moved during daemon downtime), reconciling"
     );
     let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
-    let (dirty, files) = match reconcile_tracked_tree(repo_root, &mut s) {
+    let tracked = tracked_files_from_git(repo_root)
+        .context("enumerating tracked files for a whole-tree reconcile");
+    let (dirty, files) = match tracked.and_then(|t| reconcile_tracked_tree(repo_root, &mut s, t)) {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(err = %e, "head reconcile: reindex failed");
@@ -11321,6 +11695,56 @@ mod tests {
         assert_eq!(after[0].0, "github.com/acme/foo");
     }
 
+    /// #1171: a provider registered after the consumer's last capture holds
+    /// definitions that capture skipped, so the consumer reruns Phase B once the
+    /// provider's own index is complete, instead of waiting for a commit.
+    #[test]
+    fn a_provider_registered_later_reruns_phase_b() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home_tmp = tempfile::tempdir().unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", home_tmp.path());
+        std::env::remove_var("TRAVSR_DISABLE_REGISTRY");
+
+        let provider = home_tmp.path().join("provider");
+        std::fs::create_dir_all(provider.join("src")).unwrap();
+        let provider = provider.canonicalize().unwrap();
+        let consumer = std::sync::Mutex::new(SqliteStore::open_in_memory().unwrap());
+        {
+            let mut s = consumer.lock().unwrap();
+            s.set_meta("last_commit", "c1").unwrap();
+            s.set_meta("phase_b_commit", "c1").unwrap();
+            let skipped = vec![provider.join("src")];
+            s.set_meta(
+                EXTERNAL_UNRESOLVED_DIRS,
+                &serde_json::to_string(&skipped).unwrap(),
+            )
+            .unwrap();
+        }
+        let sched = phase_b_sched::PhaseBScheduler::new(std::time::Duration::from_secs(30));
+
+        refresh_external_dependencies(&consumer, &sched).unwrap();
+        assert!(!sched.is_pending(), "nothing registered yet");
+
+        std::fs::create_dir_all(provider.join(".travsr")).unwrap();
+        let db = provider.join(".travsr/graph.db");
+        {
+            let mut p = SqliteStore::open(&db).unwrap();
+            p.set_meta("last_commit", "p1").unwrap();
+            p.set_meta("phase_b_commit", "p1").unwrap();
+        }
+        travsr_store::registry::register(provider.to_str().unwrap(), &db).unwrap();
+        refresh_external_dependencies(&consumer, &sched).unwrap();
+        let rearmed = consumer.lock().unwrap().get_meta("phase_b_commit").unwrap();
+
+        match old_home {
+            Some(h) => std::env::set_var("HOME", h),
+            None => std::env::remove_var("HOME"),
+        }
+        assert!(sched.is_pending(), "the late provider must rerun Phase B");
+        assert_eq!(rearmed.as_deref(), Some(EXTERNAL_DEPENDENCY_CHANGED));
+    }
+
     /// #1118: a second background Phase B waits for the first to release the
     /// machine-wide lock, then proceeds.
     #[test]
@@ -13592,6 +14016,283 @@ mod tests {
         assert!(targets.iter().all(|t| t.provider == "definition"));
     }
 
+    /// A call saved before its definition: the caller's save records it
+    /// `pending`, and the definition's save must settle it on the watcher path,
+    /// not only when an editor asks or Phase B next runs.
+    #[test]
+    fn saving_a_definition_settles_a_call_saved_before_it() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        git_init(tmp.path());
+        std::fs::write(tmp.path().join("tsconfig.json"), "{}").unwrap();
+        let a = tmp.path().join("a.ts");
+        let b = tmp.path().join("b.ts");
+        std::fs::write(&a, "export function alpha(): number { return 1; }\n").unwrap();
+        std::fs::write(
+            &b,
+            "import { alpha } from \"./a\";\nexport function beta(): number { return alpha(); }\n",
+        )
+        .unwrap();
+        std::env::set_var("TRAVSR_DISABLE_REGISTRY", "1");
+        init_repo(tmp.path()).unwrap();
+
+        let db_path = tmp.path().join(".travsr/graph.db");
+        let store = std::sync::Mutex::new(travsr_store::SqliteStore::open(&db_path).unwrap());
+        let (index_tx, _index_rx) =
+            std::sync::mpsc::sync_channel::<watcher::WatchEvent>(INDEX_QUEUE_CAP);
+        let sessions = std::sync::Mutex::new(EditorPlane::default());
+        let pending_in_b = || {
+            let s = store.lock().unwrap_or_else(|e| e.into_inner());
+            let corpus = s.get_meta("corpus").unwrap().unwrap_or_default();
+            s.pending_refs_in_file(&corpus, "b.ts").unwrap()
+        };
+
+        std::fs::write(
+            &b,
+            "import { alpha, zeta } from \"./a\";\nexport function beta(): number { return alpha() + zeta(); }\n",
+        )
+        .unwrap();
+        process_saved_file(&b, tmp.path(), &store, &index_tx, &sessions);
+        assert!(
+            pending_in_b().iter().any(|(n, _)| n == "zeta"),
+            "zeta is not defined yet: {:?}",
+            pending_in_b()
+        );
+
+        std::fs::write(
+            &a,
+            "export function alpha(): number { return 1; }\nexport function zeta(): number { return 8; }\n",
+        )
+        .unwrap();
+        process_saved_file(&a, tmp.path(), &store, &index_tx, &sessions);
+        assert!(
+            !pending_in_b().iter().any(|(n, _)| n == "zeta"),
+            "saving a.ts must settle b.ts's call to zeta: {:?}",
+            pending_in_b()
+        );
+    }
+
+    /// The same call, settled when its definition arrives in a burst.
+    #[test]
+    fn a_burst_that_defines_a_call_settles_it() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        git_init(tmp.path());
+        std::fs::write(tmp.path().join("tsconfig.json"), "{}").unwrap();
+        let a = tmp.path().join("a.ts");
+        let b = tmp.path().join("b.ts");
+        std::fs::write(&a, "export function alpha(): number { return 1; }\n").unwrap();
+        std::fs::write(
+            &b,
+            "import { alpha } from \"./a\";\nexport function beta(): number { return alpha(); }\n",
+        )
+        .unwrap();
+        std::env::set_var("TRAVSR_DISABLE_REGISTRY", "1");
+        init_repo(tmp.path()).unwrap();
+
+        let store = std::sync::Mutex::new(
+            travsr_store::SqliteStore::open(&tmp.path().join(".travsr/graph.db")).unwrap(),
+        );
+        let (index_tx, _index_rx) =
+            std::sync::mpsc::sync_channel::<watcher::WatchEvent>(INDEX_QUEUE_CAP);
+        let sessions = std::sync::Mutex::new(EditorPlane::default());
+        let sched = phase_b_sched::PhaseBScheduler::new(std::time::Duration::from_secs(30));
+        let pending_in_b = || {
+            let s = store.lock().unwrap_or_else(|e| e.into_inner());
+            let corpus = s.get_meta("corpus").unwrap().unwrap_or_default();
+            s.pending_refs_in_file(&corpus, "b.ts").unwrap()
+        };
+
+        std::fs::write(
+            &b,
+            "import { alpha, zeta } from \"./a\";\nexport function beta(): number { return alpha() + zeta(); }\n",
+        )
+        .unwrap();
+        process_saved_file(&b, tmp.path(), &store, &index_tx, &sessions);
+        assert!(pending_in_b().iter().any(|(n, _)| n == "zeta"));
+
+        std::fs::write(
+            &a,
+            "export function alpha(): number { return 1; }\nexport function zeta(): number { return 8; }\n",
+        )
+        .unwrap();
+        let mut evs = vec![watcher::WatchEvent::Upsert(a.clone())];
+        evs.extend((0..WATCH_BURST).map(|i| {
+            let p = tmp.path().join(format!("g{i}.ts"));
+            std::fs::write(&p, format!("export function g{i}() {{}}\n")).unwrap();
+            watcher::WatchEvent::Upsert(p)
+        }));
+        handle_watch_burst(evs, tmp.path(), &store, &index_tx, &sessions, &sched);
+        assert!(
+            !pending_in_b().iter().any(|(n, _)| n == "zeta"),
+            "a burst defining zeta must settle b.ts's call: {:?}",
+            pending_in_b()
+        );
+    }
+
+    /// A burst that re-parses a definition drops its callers' edges into it;
+    /// a caller outside the burst is re-resolved, as after a single save.
+    #[test]
+    fn a_burst_re_resolves_the_callers_of_its_files() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        git_init(tmp.path());
+        std::fs::write(tmp.path().join("tsconfig.json"), "{}").unwrap();
+        let a = tmp.path().join("a.ts");
+        std::fs::write(&a, "export function charge(): number { return 1; }\n").unwrap();
+        std::fs::write(
+            tmp.path().join("b.ts"),
+            "import { charge } from \"./a\";\nexport function pay(): number { return charge(); }\n",
+        )
+        .unwrap();
+        std::env::set_var("TRAVSR_DISABLE_REGISTRY", "1");
+        init_repo(tmp.path()).unwrap();
+
+        let store = std::sync::Mutex::new(
+            travsr_store::SqliteStore::open(&tmp.path().join(".travsr/graph.db")).unwrap(),
+        );
+        let (index_tx, _index_rx) =
+            std::sync::mpsc::sync_channel::<watcher::WatchEvent>(INDEX_QUEUE_CAP);
+        let sessions = std::sync::Mutex::new(EditorPlane::default());
+        let sched = phase_b_sched::PhaseBScheduler::new(std::time::Duration::from_secs(30));
+
+        // `charge` is renamed away: b.ts's call must read as pending, not vanish.
+        std::fs::write(&a, "export function bill(): number { return 1; }\n").unwrap();
+        let mut evs = vec![watcher::WatchEvent::Upsert(a.clone())];
+        evs.extend((0..WATCH_BURST).map(|i| {
+            let p = tmp.path().join(format!("g{i}.ts"));
+            std::fs::write(&p, format!("export function g{i}() {{}}\n")).unwrap();
+            watcher::WatchEvent::Upsert(p)
+        }));
+        handle_watch_burst(evs, tmp.path(), &store, &index_tx, &sessions, &sched);
+        let s = store.lock().unwrap_or_else(|e| e.into_inner());
+        let corpus = s.get_meta("corpus").unwrap().unwrap_or_default();
+        let pending = s.pending_refs_in_file(&corpus, "b.ts").unwrap();
+        assert!(
+            pending.iter().any(|(n, _)| n == "charge"),
+            "b.ts's call to the renamed charge must be pending: {pending:?}"
+        );
+    }
+
+    /// A directory removed or renamed away arrives as one Remove for the
+    /// directory itself: every indexed file under it must go, and nothing else.
+    #[test]
+    fn removing_a_directory_removes_the_files_indexed_under_it() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        git_init(tmp.path());
+        std::fs::create_dir_all(tmp.path().join("mv1/in")).unwrap();
+        std::fs::write(tmp.path().join("mv1/a.ts"), "export function a() {}\n").unwrap();
+        std::fs::write(tmp.path().join("mv1/in/b.ts"), "export function b() {}\n").unwrap();
+        std::fs::write(tmp.path().join("mv10.ts"), "export function c() {}\n").unwrap();
+        std::env::set_var("TRAVSR_DISABLE_REGISTRY", "1");
+        init_repo(tmp.path()).unwrap();
+
+        let store = std::sync::Mutex::new(
+            travsr_store::SqliteStore::open(&tmp.path().join(".travsr/graph.db")).unwrap(),
+        );
+        let (index_tx, _index_rx) =
+            std::sync::mpsc::sync_channel::<watcher::WatchEvent>(INDEX_QUEUE_CAP);
+        let sessions = std::sync::Mutex::new(EditorPlane::default());
+        std::fs::remove_dir_all(tmp.path().join("mv1")).unwrap();
+        let ev = watcher::WatchEvent::Remove(tmp.path().join("mv1"));
+        handle_watch_event(ev, tmp.path(), &store, &index_tx, &sessions);
+
+        let hashes = store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_all_file_hashes()
+            .unwrap();
+        assert!(!hashes.contains_key("mv1/a.ts"), "{hashes:?}");
+        assert!(!hashes.contains_key("mv1/in/b.ts"), "{hashes:?}");
+        assert!(hashes.contains_key("mv10.ts"), "{hashes:?}");
+
+        // Removed and recreated before its Remove is handled: keep its files.
+        std::fs::create_dir_all(tmp.path().join("back")).unwrap();
+        std::fs::write(tmp.path().join("back/c.ts"), "export function c() {}\n").unwrap();
+        let ev = watcher::WatchEvent::Upsert(tmp.path().join("back/c.ts"));
+        handle_watch_event(ev, tmp.path(), &store, &index_tx, &sessions);
+        let ev = watcher::WatchEvent::Remove(tmp.path().join("back"));
+        handle_watch_event(ev, tmp.path(), &store, &index_tx, &sessions);
+        let s = store.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(s.get_file_hash("back/c.ts").unwrap().is_some());
+    }
+
+    /// A save that changed no bytes, and the Remove of a path never indexed,
+    /// report no change, so a plain folder does not rerun Phase B for them.
+    #[test]
+    fn a_watch_event_reports_whether_it_changed_the_index() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        git_init(tmp.path());
+        let a = tmp.path().join("a.ts");
+        std::fs::write(&a, "export function a() {}\n").unwrap();
+        std::env::set_var("TRAVSR_DISABLE_REGISTRY", "1");
+        init_repo(tmp.path()).unwrap();
+
+        let store = std::sync::Mutex::new(
+            travsr_store::SqliteStore::open(&tmp.path().join(".travsr/graph.db")).unwrap(),
+        );
+        let (index_tx, _index_rx) =
+            std::sync::mpsc::sync_channel::<watcher::WatchEvent>(INDEX_QUEUE_CAP);
+        let sessions = std::sync::Mutex::new(EditorPlane::default());
+        let handle = |ev| handle_watch_event(ev, tmp.path(), &store, &index_tx, &sessions);
+
+        assert!(
+            !handle(watcher::WatchEvent::Upsert(a.clone())),
+            "same bytes"
+        );
+        std::fs::write(&a, "export function b() {}\n").unwrap();
+        assert!(handle(watcher::WatchEvent::Upsert(a.clone())), "edited");
+        let never = tmp.path().join("never.ts");
+        assert!(!handle(watcher::WatchEvent::Remove(never)), "never indexed");
+        std::fs::remove_file(&a).unwrap();
+        assert!(handle(watcher::WatchEvent::Remove(a.clone())), "deleted");
+    }
+
+    /// A burst is indexed as one batch, and its files' calls are traced as a
+    /// save traces them, not left until the next commit.
+    #[test]
+    fn a_watch_burst_traces_the_calls_it_indexes() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        git_init(tmp.path());
+        std::fs::write(tmp.path().join("tsconfig.json"), "{}").unwrap();
+        std::fs::write(tmp.path().join("a.ts"), "export function alpha() {}\n").unwrap();
+        std::env::set_var("TRAVSR_DISABLE_REGISTRY", "1");
+        init_repo(tmp.path()).unwrap();
+
+        let store = std::sync::Mutex::new(
+            travsr_store::SqliteStore::open(&tmp.path().join(".travsr/graph.db")).unwrap(),
+        );
+        let (index_tx, _index_rx) =
+            std::sync::mpsc::sync_channel::<watcher::WatchEvent>(INDEX_QUEUE_CAP);
+        let sessions = std::sync::Mutex::new(EditorPlane::default());
+        let sched = phase_b_sched::PhaseBScheduler::new(std::time::Duration::from_secs(30));
+        let resolved = |store: &std::sync::Mutex<SqliteStore>| {
+            let s = store.lock().unwrap_or_else(|e| e.into_inner());
+            s.resolved_ref_count().unwrap()
+        };
+        let before = resolved(&store);
+        let evs = (0..WATCH_BURST)
+            .map(|i| {
+                let p = tmp.path().join(format!("c{i}.ts"));
+                let body = format!(
+                    "import {{ alpha }} from \"./a\";\nexport function c{i}() {{ alpha(); }}\n"
+                );
+                std::fs::write(&p, body).unwrap();
+                watcher::WatchEvent::Upsert(p)
+            })
+            .collect();
+        handle_watch_burst(evs, tmp.path(), &store, &index_tx, &sessions, &sched);
+
+        let after = resolved(&store);
+        assert!(
+            after >= before + WATCH_BURST as u64,
+            "each file's alpha() must be traced: {before} -> {after}"
+        );
+    }
+
     /// RFC-027 section 8.7.5: the interface-edit closure reaches the editor lane.
     ///
     /// `run.go` references a method the graph cannot settle, so its save records
@@ -14692,6 +15393,158 @@ mod tests {
         );
     }
 
+    /// #1171: a single save in a plain folder stamps the tree and arms Phase B,
+    /// as a burst does, so its `phase_b_dirty` is cleared by the rerun instead
+    /// of staying set until a manual `travsr init`. A git repo is left alone.
+    #[test]
+    fn a_plain_save_arms_phase_b_and_a_git_save_does_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = travsr_store::SqliteStore::open(&tmp.path().join("graph.db")).unwrap();
+        store
+            .set_signature_format_version(travsr_core::SIGNATURE_FORMAT_VERSION)
+            .unwrap();
+        store.set_meta("vcs", "git").unwrap();
+        store.set_meta("last_commit", "abc123").unwrap();
+        let store = std::sync::Mutex::new(store);
+        let sched = phase_b_sched::PhaseBScheduler::new(std::time::Duration::from_secs(30));
+        let last_commit = |store: &std::sync::Mutex<SqliteStore>| {
+            let s = store.lock().unwrap_or_else(|e| e.into_inner());
+            s.get_meta("last_commit").unwrap().unwrap_or_default()
+        };
+
+        arm_plain_phase_b(&store, &sched);
+        assert!(!sched.is_pending());
+        assert_eq!(last_commit(&store), "abc123");
+
+        store.lock().unwrap().set_meta("vcs", "none").unwrap();
+        arm_plain_phase_b(&store, &sched);
+        assert!(sched.is_pending(), "a plain save must arm Phase B");
+        assert!(last_commit(&store).starts_with("plain-"));
+    }
+
+    /// A plain reconcile that fails is retried on the next tick, though no more
+    /// events were dropped, instead of leaving the folder unindexed.
+    #[test]
+    fn reconcile_on_tick_plain_retries_after_a_failed_reconcile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("plain");
+        std::fs::create_dir_all(root.join(".travsr")).unwrap();
+        std::fs::write(root.join("a.ts"), "export function a() {}").unwrap();
+        let db = root.join(".travsr/graph.db");
+        let mut store = travsr_store::SqliteStore::open(&db).unwrap();
+        store
+            .set_signature_format_version(travsr_core::SIGNATURE_FORMAT_VERSION)
+            .unwrap();
+        store.set_meta("vcs", "none").unwrap();
+        let store = std::sync::Mutex::new(store);
+        let sched = phase_b_sched::PhaseBScheduler::new(std::time::Duration::from_secs(30));
+        let (index_tx, _index_rx) =
+            std::sync::mpsc::sync_channel::<watcher::WatchEvent>(INDEX_QUEUE_CAP);
+        let seen = std::sync::atomic::AtomicU64::new(u64::MAX);
+        let files_table = |sql: &str| {
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute_batch(sql)
+                .unwrap();
+        };
+
+        // With the files table gone the reindex fails.
+        files_table("ALTER TABLE files RENAME TO files_away");
+        assert!(!reconcile_on_tick(
+            &root, &store, &sched, &index_tx, 0, &seen
+        ));
+        files_table("ALTER TABLE files_away RENAME TO files");
+        assert!(
+            reconcile_on_tick(&root, &store, &sched, &index_tx, 0, &seen),
+            "the failed reconcile must be retried"
+        );
+        let s = store.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(s.get_all_file_hashes().unwrap().contains_key("a.ts"));
+    }
+
+    /// RFC-031 D2: a plain folder (`vcs = none`) reconciles the walked tree on
+    /// the startup tick and after the watcher dropped events, not otherwise.
+    /// The walk honors the root's own `.gitignore` without git, and ignores one
+    /// in the folder above the root.
+    #[test]
+    fn reconcile_on_tick_plain_runs_at_startup_and_after_drops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("plain");
+        std::fs::create_dir_all(root.join("gen")).unwrap();
+        std::fs::write(tmp.path().join(".gitignore"), "keep.ts\n").unwrap();
+        std::fs::write(root.join(".gitignore"), "gen/\n").unwrap();
+        std::fs::write(root.join("keep.ts"), "export function kept() {}").unwrap();
+        std::fs::write(root.join("gen/out.ts"), "export function generated() {}").unwrap();
+        // Init scaffolds this and does not index it; neither may the re-scan.
+        std::fs::write(root.join(".travsrignore"), "# rules\n").unwrap();
+
+        std::fs::create_dir_all(root.join(".travsr")).unwrap();
+        let mut store = travsr_store::SqliteStore::open(&root.join(".travsr/graph.db")).unwrap();
+        store
+            .set_signature_format_version(travsr_core::SIGNATURE_FORMAT_VERSION)
+            .unwrap();
+        store.set_meta("vcs", "none").unwrap();
+        let store = std::sync::Mutex::new(store);
+        let sched = phase_b_sched::PhaseBScheduler::new(std::time::Duration::from_secs(30));
+        let (index_tx, _index_rx) =
+            std::sync::mpsc::sync_channel::<watcher::WatchEvent>(INDEX_QUEUE_CAP);
+        let seen = std::sync::atomic::AtomicU64::new(u64::MAX);
+        let hashes = |store: &std::sync::Mutex<SqliteStore>| {
+            let s = store.lock().unwrap_or_else(|e| e.into_inner());
+            s.get_all_file_hashes().unwrap()
+        };
+
+        assert!(reconcile_on_tick(
+            &root, &store, &sched, &index_tx, 0, &seen
+        ));
+        assert!(sched.is_pending(), "the startup reconcile must arm Phase B");
+        let h = hashes(&store);
+        assert!(
+            h.contains_key("keep.ts"),
+            "a .gitignore above the root must not apply"
+        );
+        assert!(
+            !h.contains_key("gen/out.ts"),
+            "the root's .gitignore must apply"
+        );
+        assert!(
+            !h.contains_key(".travsrignore"),
+            "only files init would index"
+        );
+        let stamp = {
+            let s = store.lock().unwrap_or_else(|e| e.into_inner());
+            s.get_meta("last_commit").unwrap().unwrap_or_default()
+        };
+        assert!(stamp.starts_with("plain-"), "{stamp}");
+
+        std::fs::write(root.join("new.ts"), "export function fresh() {}").unwrap();
+        assert!(
+            !reconcile_on_tick(&root, &store, &sched, &index_tx, 0, &seen),
+            "no new drops: the watcher owns edits, the tick does nothing"
+        );
+        assert!(!hashes(&store).contains_key("new.ts"));
+        assert!(reconcile_on_tick(
+            &root, &store, &sched, &index_tx, 3, &seen
+        ));
+        assert!(
+            hashes(&store).contains_key("new.ts"),
+            "dropped events must be repaired by the next tick"
+        );
+        let stamp = {
+            let s = store.lock().unwrap_or_else(|e| e.into_inner());
+            s.get_meta("last_commit").unwrap().unwrap_or_default()
+        };
+        assert!(
+            !reconcile_on_tick(&root, &store, &sched, &index_tx, 4, &seen),
+            "a re-scan that changes nothing must not rerun Phase B"
+        );
+        let s = store.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            s.get_meta("last_commit").unwrap().unwrap_or_default(),
+            stamp
+        );
+    }
+
     /// An absent marker means init never stamped a commit; reconcile must not
     /// fabricate freshness for an index that never ran.
     #[test]
@@ -14801,7 +15654,12 @@ mod tests {
             .unwrap();
 
         // First pass: both tracked, both indexed.
-        reconcile_tracked_tree(tmp.path(), &mut store).unwrap();
+        reconcile_tracked_tree(
+            tmp.path(),
+            &mut store,
+            tracked_files_from_git(tmp.path()).unwrap(),
+        )
+        .unwrap();
         let hashes = store.get_all_file_hashes().unwrap();
         assert!(hashes.contains_key("kept.ts"), "kept.ts should be indexed");
         assert!(hashes.contains_key("gone.ts"), "gone.ts should be indexed");
@@ -14815,7 +15673,12 @@ mod tests {
             .status()
             .expect("git rm --cached");
 
-        let (_dirty, files) = reconcile_tracked_tree(tmp.path(), &mut store).unwrap();
+        let (_dirty, files) = reconcile_tracked_tree(
+            tmp.path(),
+            &mut store,
+            tracked_files_from_git(tmp.path()).unwrap(),
+        )
+        .unwrap();
 
         let hashes = store.get_all_file_hashes().unwrap();
         assert!(
@@ -14830,6 +15693,43 @@ mod tests {
         assert!(
             files >= 1,
             "the reindex should have visited the tracked set"
+        );
+    }
+
+    /// RFC-031 D2: in a plain folder a file that becomes ignored leaves the
+    /// graph on the next re-scan, though it is still on disk.
+    #[test]
+    fn plain_reconcile_prunes_a_file_that_became_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("gen")).unwrap();
+        std::fs::write(tmp.path().join("kept.ts"), "export class Kept { go() {} }").unwrap();
+        std::fs::write(
+            tmp.path().join("gen/out.ts"),
+            "export class Out { go() {} }",
+        )
+        .unwrap();
+        std::fs::create_dir_all(tmp.path().join(".travsr")).unwrap();
+        let mut store =
+            travsr_store::SqliteStore::open(&tmp.path().join(".travsr/graph.db")).unwrap();
+        store
+            .set_signature_format_version(travsr_core::SIGNATURE_FORMAT_VERSION)
+            .unwrap();
+        store.set_meta("vcs", "none").unwrap();
+
+        reconcile_tracked_tree(tmp.path(), &mut store, plain_tree_files(tmp.path())).unwrap();
+        assert!(store
+            .get_all_file_hashes()
+            .unwrap()
+            .contains_key("gen/out.ts"));
+
+        std::fs::write(tmp.path().join(".gitignore"), "gen/\n").unwrap();
+        reconcile_tracked_tree(tmp.path(), &mut store, plain_tree_files(tmp.path())).unwrap();
+        let hashes = store.get_all_file_hashes().unwrap();
+        assert!(hashes.contains_key("kept.ts"));
+        assert!(
+            !hashes.contains_key("gen/out.ts"),
+            "an ignored file must leave the graph: {:?}",
+            hashes.keys().collect::<Vec<_>>()
         );
     }
 
@@ -16196,7 +17096,7 @@ impl Daemon {
         // established and .travsr/ is unwatched. Only then is it safe to create
         // the socket — otherwise kqueue opens the socket file and gets ENOTSUP,
         // crashing the entire watch setup.
-        let _watcher_handle =
+        let watcher_handle =
             watcher::spawn(&repo_root, tx.clone(), start_time).context("starting file watcher")?;
 
         // Control socket bound AFTER watcher scan completes (see above).
@@ -16223,6 +17123,9 @@ impl Daemon {
         // first firing is immediate, so the reconcile doubles as the startup
         // check; the flag stops a slow reconcile from overlapping the next tick.
         let head_reconcile_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // RFC-031 D2: dropped-event total at the last plain-mode reconcile;
+        // `u64::MAX` makes the first (startup) tick reconcile.
+        let plain_reconcile_seen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
         // #318 O3: poll the Phase B scheduler often enough to honour the debounce
         // window without busy-waiting. The tick is cheap (a single mutex peek);
         // it only spawns work when a re-run is actually due.
@@ -16329,17 +17232,46 @@ impl Daemon {
             // RFC-027 #813 P2: the worker stashes each save's changed-def
             // occurrences into the same plane the control loop serves from.
             let lsp_sessions_worker = Arc::clone(&lsp_sessions);
+            let sched_worker = Arc::clone(&phase_b_scheduler);
             tokio::task::spawn_blocking(move || {
                 loop {
                     match index_rx.recv_timeout(std::time::Duration::from_millis(50)) {
                         Ok(ev) => {
-                            handle_watch_event(
-                                ev,
-                                &repo_worker,
-                                &store_worker,
-                                &index_tx_worker,
-                                &lsp_sessions_worker,
-                            );
+                            let mut evs = vec![ev];
+                            while evs.len() < WATCH_BURST_MAX {
+                                match index_rx.try_recv() {
+                                    Ok(ev) => evs.push(ev),
+                                    Err(_) => break,
+                                }
+                            }
+                            if evs.len() >= WATCH_BURST {
+                                handle_watch_burst(
+                                    evs,
+                                    &repo_worker,
+                                    &store_worker,
+                                    &index_tx_worker,
+                                    &lsp_sessions_worker,
+                                    &sched_worker,
+                                );
+                                // The store mutex is not fair: without a pause
+                                // the next batch retakes it before a waiting
+                                // `status` or `stop` wakes up.
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                                continue;
+                            }
+                            let mut changed = false;
+                            for ev in evs {
+                                changed |= handle_watch_event(
+                                    ev,
+                                    &repo_worker,
+                                    &store_worker,
+                                    &index_tx_worker,
+                                    &lsp_sessions_worker,
+                                );
+                            }
+                            if changed {
+                                arm_plain_phase_b(&store_worker, &sched_worker);
+                            }
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                             if worker_stop_inner.load(std::sync::atomic::Ordering::Acquire) {
@@ -16585,13 +17517,26 @@ impl Daemon {
                             let sched_rc = Arc::clone(&phase_b_scheduler);
                             let index_tx_rc = index_tx.clone();
                             let flag = Arc::clone(&head_reconcile_running);
+                            let dropped = watcher_handle.raw_dropped()
+                                + WATCH_SHED_TOTAL.load(std::sync::atomic::Ordering::Relaxed);
+                            let seen = Arc::clone(&plain_reconcile_seen);
                             tokio::task::spawn_blocking(move || {
-                                reconcile_head_drift(
+                                reconcile_on_tick(
                                     repo_rc.as_path(),
                                     &store_rc,
                                     &sched_rc,
                                     &index_tx_rc,
+                                    dropped,
+                                    &seen,
                                 );
+                                let refreshed =
+                                    refresh_external_dependencies(&store_rc, &sched_rc);
+                                if let Err(error) = refreshed {
+                                    tracing::warn!(
+                                        %error,
+                                        "checking external dependency freshness"
+                                    );
+                                }
                                 flag.store(false, std::sync::atomic::Ordering::Release);
                             });
                         }
@@ -16765,13 +17710,26 @@ impl Daemon {
                             let sched_rc = Arc::clone(&phase_b_scheduler);
                             let index_tx_rc = index_tx.clone();
                             let flag = Arc::clone(&head_reconcile_running);
+                            let dropped = watcher_handle.raw_dropped()
+                                + WATCH_SHED_TOTAL.load(std::sync::atomic::Ordering::Relaxed);
+                            let seen = Arc::clone(&plain_reconcile_seen);
                             tokio::task::spawn_blocking(move || {
-                                reconcile_head_drift(
+                                reconcile_on_tick(
                                     repo_rc.as_path(),
                                     &store_rc,
                                     &sched_rc,
                                     &index_tx_rc,
+                                    dropped,
+                                    &seen,
                                 );
+                                let refreshed =
+                                    refresh_external_dependencies(&store_rc, &sched_rc);
+                                if let Err(error) = refreshed {
+                                    tracing::warn!(
+                                        %error,
+                                        "checking external dependency freshness"
+                                    );
+                                }
                                 flag.store(false, std::sync::atomic::Ordering::Release);
                             });
                         }
@@ -17019,13 +17977,16 @@ fn file_matches_index(store: &SqliteStore, repo_root: &Path, path: &Path) -> boo
 /// file would re-record as `pending` the references the editor has meanwhile
 /// answered, and re-stashing would drop the changed region an in-flight report
 /// is still validated against.
+///
+/// Returns whether this call folded in a change, so a plain folder reruns
+/// Phase B for a real edit and not for a save that changed no bytes.
 fn process_saved_file(
     path: &Path,
     repo_root: &Path,
     store: &std::sync::Mutex<SqliteStore>,
     index_tx: &std::sync::mpsc::SyncSender<watcher::WatchEvent>,
     lsp_sessions: &std::sync::Mutex<EditorPlane>,
-) {
+) -> bool {
     let batch = [path.to_path_buf()];
     let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
     let already_indexed = file_matches_index(&s, repo_root, path);
@@ -17035,7 +17996,7 @@ fn process_saved_file(
                 // This save is already folded in, so the reindex above was a
                 // no-op (`callers` is empty) and the live lane has nothing new
                 // to say. Leaving the overlay and the stash alone is the point.
-                return;
+                return false;
             }
             // RFC-027 sections 6 and 7.3a: refresh this file's live
             // overlay, and on an interface edit the overlay of the files
@@ -17099,6 +18060,25 @@ fn process_saved_file(
                     live_resolve_file(&mut s, &corpus, repo_root, &abs, None);
                 }
             }
+            // A file saved before this one defined what it calls holds that
+            // reference `pending`; this save can settle it now. The same set
+            // the editor lane re-resolves (`dependent_resolution_targets`).
+            if let Some((lang, _)) = live_language(path) {
+                let pending = s
+                    .dependents_pending_on_file(
+                        &corpus,
+                        &saved_vname,
+                        lang.as_str(),
+                        LIVE_CLOSURE_FILE_CAP,
+                    )
+                    .unwrap_or_default();
+                for dependent in pending {
+                    let abs = repo_root.join(&dependent);
+                    if abs.as_path() != path && abs.is_file() {
+                        live_resolve_file(&mut s, &corpus, repo_root, &abs, None);
+                    }
+                }
+            }
             // RFC-027 #813 P2 / finding 2: stash this save's changed
             // region so the editor target request that follows can both
             // enumerate its committed occurrences and scope its native
@@ -17119,9 +18099,13 @@ fn process_saved_file(
                     .map(|(_, set)| set);
                 plane.stash_changed_occurrences(saved_vname, occ, scope_owned);
             }
-            enqueue_dirty_callers(callers, repo_root, index_tx)
+            enqueue_dirty_callers(callers, repo_root, index_tx);
+            true
         }
-        Err(e) => tracing::warn!(path=%path.display(), err=%e, "watcher reindex failed"),
+        Err(e) => {
+            tracing::warn!(path=%path.display(), err=%e, "watcher reindex failed");
+            false
+        }
     }
 }
 
@@ -17133,7 +18117,7 @@ fn handle_watch_event(
     // RFC-027 #813 P2: the editor plane, so a save can stash its changed-def
     // committed occurrences for the target request that follows it.
     lsp_sessions: &std::sync::Mutex<EditorPlane>,
-) {
+) -> bool {
     use watcher::WatchEvent;
 
     match ev {
@@ -17149,14 +18133,162 @@ fn handle_watch_event(
             let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
             // Read corpus from meta so delete_file uses the correct VName scope.
             let corpus = s.get_meta("corpus").ok().flatten().unwrap_or_default();
-            match s.delete_file(&corpus, &vname_path) {
-                Ok(callers) => enqueue_dirty_callers(callers, repo_root, index_tx),
-                Err(e) => {
-                    tracing::warn!(path=%path.display(), err=%e, "watcher delete_file failed")
+            // A directory removed or renamed away arrives as one event for
+            // itself, none for its files: remove the indexed files under it.
+            let mut gone = vec![vname_path.clone()];
+            let indexed = s.get_file_hash(&vname_path).ok().flatten().is_some();
+            if !path.exists() && !indexed {
+                gone.extend(s.file_paths_under(&vname_path).unwrap_or_default());
+            }
+            let changed = indexed || gone.len() > 1;
+            for p in gone {
+                match s.delete_file(&corpus, &p) {
+                    Ok(callers) => enqueue_dirty_callers(callers, repo_root, index_tx),
+                    Err(e) => {
+                        tracing::warn!(path=%p, err=%e, "watcher delete_file failed")
+                    }
+                }
+            }
+            changed
+        }
+    }
+}
+
+/// Queued watch events at which the worker folds them in as one batch.
+const WATCH_BURST: usize = 64;
+/// The most events one batch takes, so the store lock is released between
+/// batches and `status` / `stop` still get through during a long burst.
+const WATCH_BURST_MAX: usize = 128;
+
+/// Fold a burst of watch events (a copy, an unzip, a generator) into the index
+/// as one batch, the way the hook folds in a commit, instead of one save at a
+/// time (about 15x slower measured, #1002). The changed files' calls are then
+/// traced as a save traces them; a plain folder also stamps and arms Phase B.
+///
+/// Each path is taken at its state on disk now, so event order does not matter.
+fn handle_watch_burst(
+    evs: Vec<watcher::WatchEvent>,
+    repo_root: &std::path::Path,
+    store: &std::sync::Mutex<SqliteStore>,
+    index_tx: &std::sync::mpsc::SyncSender<watcher::WatchEvent>,
+    lsp_sessions: &std::sync::Mutex<EditorPlane>,
+    phase_b_scheduler: &phase_b_sched::PhaseBScheduler,
+) {
+    let paths: std::collections::BTreeSet<PathBuf> = evs
+        .into_iter()
+        .map(|ev| match ev {
+            watcher::WatchEvent::Upsert(p) | watcher::WatchEvent::Remove(p) => p,
+        })
+        .collect();
+    let (present, gone): (Vec<PathBuf>, Vec<PathBuf>) =
+        paths.into_iter().partition(|p| p.is_file());
+    let mut removed = false;
+    for p in gone {
+        let ev = watcher::WatchEvent::Remove(p);
+        removed |= handle_watch_event(ev, repo_root, store, index_tx, lsp_sessions);
+    }
+    let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
+    let changed: Vec<&PathBuf> = present
+        .iter()
+        .filter(|p| !file_matches_index(&s, repo_root, p))
+        .collect();
+    let (callers, changed_occ, changed_defs) =
+        match reindex_files_reporting(&present, repo_root, &mut s) {
+            Ok(r) => r,
+            Err(e) => {
+                drop(s);
+                tracing::warn!(
+                    files = present.len(),
+                    err = %e,
+                    "watcher burst reindex failed; indexing its files one save at a time"
+                );
+                // A failed batch must not lose its events: take each file as a
+                // single save, the path a burst replaces.
+                let mut any_change = removed;
+                for p in &present {
+                    let ev = watcher::WatchEvent::Upsert(p.clone());
+                    any_change |= handle_watch_event(ev, repo_root, store, index_tx, lsp_sessions);
+                }
+                if any_change {
+                    arm_plain_phase_b(store, phase_b_scheduler);
+                }
+                return;
+            }
+        };
+    let corpus = s.get_meta("corpus").ok().flatten().unwrap_or_default();
+    drop(s);
+    let any_change = removed || !changed.is_empty();
+    // Files outside the burst holding a call one of its files now defines, as
+    // `process_saved_file` settles them for one save; each resolved once.
+    let mut settled: std::collections::HashSet<PathBuf> =
+        changed.iter().map(|p| (*p).clone()).collect();
+    // One file per lock, so `status` and `stop` get in during a long burst.
+    for p in changed {
+        let rel = p
+            .strip_prefix(repo_root)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
+        let scope = changed_defs.iter().find(|(f, _)| *f == rel).map(|(_, d)| d);
+        live_resolve_file(&mut s, &corpus, repo_root, p, scope);
+        let occ = changed_occ.iter().find(|(f, _)| *f == rel);
+        let _ = s.record_pending_changed_occurrences(occ.map_or(&[], |(_, o)| o.as_slice()));
+        if let Some((lang, _)) = live_language(p) {
+            let pending = s
+                .dependents_pending_on_file(&corpus, &rel, lang.as_str(), LIVE_CLOSURE_FILE_CAP)
+                .unwrap_or_default();
+            for dependent in pending {
+                let abs = repo_root.join(&dependent);
+                if abs.is_file() && settled.insert(abs.clone()) {
+                    live_resolve_file(&mut s, &corpus, repo_root, &abs, None);
                 }
             }
         }
+        drop(s);
+        // As `process_saved_file` does, for the editor's target request.
+        let scope = changed_defs
+            .iter()
+            .find(|(f, _)| *f == rel)
+            .map(|(_, d)| d.clone());
+        lsp_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stash_changed_occurrences(rel, occ.map(|(_, o)| o.clone()).unwrap_or_default(), scope);
     }
+    // Files calling into the burst lost those edges in the reindex, and their
+    // own bytes are unchanged, so the re-queue below would skip them.
+    for dependent in callers.iter().take(LIVE_CLOSURE_FILE_CAP) {
+        let abs = repo_root.join(dependent);
+        if abs.is_file() && settled.insert(abs.clone()) {
+            let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
+            live_resolve_file(&mut s, &corpus, repo_root, &abs, None);
+        }
+    }
+    if any_change {
+        arm_plain_phase_b(store, phase_b_scheduler);
+    }
+    enqueue_dirty_callers(callers, repo_root, index_tx);
+}
+
+/// A plain folder (RFC-031, `vcs = none`) has no commit to rerun Phase B on,
+/// so a change the watcher indexed stamps the tree and arms Phase B the way a
+/// new commit does. Without it one save left `phase_b_dirty` set, and every
+/// later answer said calls were dropped, until a manual `travsr init` (#1171).
+fn arm_plain_phase_b(
+    store: &std::sync::Mutex<SqliteStore>,
+    phase_b_scheduler: &phase_b_sched::PhaseBScheduler,
+) {
+    let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
+    if s.get_meta("vcs").ok().flatten().as_deref() != Some("none") {
+        return;
+    }
+    // Same guard as `reconcile_on_tick`'s stamp.
+    if s.get_signature_format_version().ok() == Some(SIGNATURE_FORMAT_VERSION) {
+        let _ = s.set_meta("last_commit", &plain_tree_stamp());
+    }
+    drop(s);
+    phase_b_scheduler.mark_dirty();
 }
 
 /// Normalize the `query` field of NL tool args so punctuation variants like
@@ -17638,8 +18770,12 @@ fn handle_control_message(
             // pass that arrives second finds the work done (`process_saved_file`).
             // Only for a file that is there to read: a deleted path is the
             // watcher's Remove event to handle, not this request's.
-            if abs_path.is_file() {
-                process_saved_file(&abs_path, repo_root, store, index_tx, lsp_sessions);
+            // The watcher's event for this save then finds it done and arms
+            // nothing, so a plain folder's Phase B is armed here.
+            if abs_path.is_file()
+                && process_saved_file(&abs_path, repo_root, store, index_tx, lsp_sessions)
+            {
+                arm_plain_phase_b(store, phase_b_scheduler);
             }
 
             let s = store.lock().unwrap_or_else(|e| e.into_inner());
@@ -17950,17 +19086,20 @@ fn handle_control_message(
             let edges = s.edge_count().unwrap_or(0);
 
             // Live Phase B activity from the scheduler.
-            let phase_b_activity = semantic_line(
-                phase_b_scheduler.is_running(),
-                phase_b_scheduler.is_pending(),
-                &last_commit,
-                &phase_b_commit,
-                s.get_meta("phase_b_dirty").ok().flatten().as_deref() == Some("1"),
-                s.resolved_ref_count().unwrap_or(0),
-                travsr_mcp::query::pending_refs_in_edited_files(&s)
-                    .iter()
-                    .map(|(_, n)| n)
-                    .sum(),
+            let phase_b_activity = travsr_mcp::for_vcs(
+                &s,
+                semantic_line(
+                    phase_b_scheduler.is_running(),
+                    phase_b_scheduler.is_pending(),
+                    &last_commit,
+                    &phase_b_commit,
+                    s.get_meta("phase_b_dirty").ok().flatten().as_deref() == Some("1"),
+                    s.resolved_ref_count().unwrap_or(0),
+                    travsr_mcp::query::pending_refs_in_edited_files(&s)
+                        .iter()
+                        .map(|(_, n)| n)
+                        .sum(),
+                ),
             );
 
             // Embed progress — per-repo configured model only.
@@ -17989,8 +19128,15 @@ fn handle_control_message(
                 "embedding: no backend active".to_string()
             };
 
+            // A plain folder stores an internal stamp there, not a commit, as
+            // `travsr status` says.
+            let shown_commit = if s.get_meta("vcs").ok().flatten().as_deref() == Some("none") {
+                "none (plain folder)"
+            } else {
+                last_commit.as_str()
+            };
             let msg = format!(
-                "nodes: {nodes} | edges: {edges} | last_commit: {last_commit}\n\
+                "nodes: {nodes} | edges: {edges} | last_commit: {shown_commit}\n\
                  semantic: {phase_b_activity}\n\
                  {embed_line}"
             );

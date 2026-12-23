@@ -1,7 +1,7 @@
 // Delegates to travsr_daemon::init_repo (DEBT-010 closed in Sprint 2).
 use anyhow::Context as _;
 
-use crate::repo::find_git_root_for_write;
+use crate::repo::find_root_for_init;
 use travsr_plugin_host::phase_b::status::Readiness;
 
 // One parameter per `travsr init` flag, the same shape `graph::run` uses. A
@@ -16,11 +16,47 @@ pub fn run(
     allow_unsandboxed_lsif: bool,
     no_connect: bool,
     guard: Option<crate::guard::GuardMode>,
+    yes: bool,
+    dry_run: bool,
 ) -> anyhow::Result<()> {
     let cwd = std::env::current_dir().context("getting current directory")?;
     // Write command: index the worktree we are standing in, never redirect to
-    // the main worktree (issue #586).
-    let repo_root = find_git_root_for_write(&cwd)?;
+    // the main worktree (issue #586). With no git repo, the folder itself
+    // (RFC-031 D1 plain mode).
+    let repo_root = find_root_for_init(&cwd)?;
+    // RFC-031 D4: a folder that is not a repo but holds repos is a workspace.
+    if !repo_root.join(".git").exists()
+        && crate::workspace::init(
+            &repo_root,
+            &crate::workspace::Opts {
+                quiet,
+                force,
+                jobs,
+                allow_unsandboxed_lsif,
+                json,
+                yes,
+                dry_run,
+                no_connect,
+                guard,
+            },
+        )?
+    {
+        return Ok(());
+    }
+    if dry_run {
+        anyhow::bail!(
+            "`--dry-run` lists the repos of a workspace (a folder of git repos), and {} is not \
+             one; nothing was changed",
+            repo_root.display()
+        );
+    }
+    if !quiet && !repo_root.join(".git").exists() {
+        eprintln!(
+            "plain mode: {} is not a git repository, so the index is kept fresh by the file \
+             watcher and a full re-scan whenever the daemon starts (no git hooks)",
+            repo_root.display()
+        );
+    }
 
     // Apply the operator opt-in before any indexing begins. This sets a
     // process-global flag consulted by run_ra_lsif via allow_unsandboxed_opt_in().
@@ -128,6 +164,14 @@ pub fn run(
     stats.travsrignore_scaffolded |= travsrignore_scaffolded;
     let elapsed = progress.elapsed();
     progress.finish();
+    if std::env::var("TRAVSR_DISABLE_REGISTRY").as_deref() != Ok("1") {
+        if let Err(e) = travsr_store::registry::all_entries() {
+            eprintln!(
+                "warning: indexed, but not registered, so `--global` and workspaces cannot \
+                 see this repo: {e:#}"
+            );
+        }
+    }
 
     // #893: a `.gitignore` entry cannot un-track a path git already holds, so on
     // a repo that committed `.travsr/` before this existed, `init_repo`'s
@@ -286,6 +330,7 @@ pub fn run(
             .ok()
             .and_then(|st| st.get_meta("last_commit").ok().flatten())
             .is_none(),
+        plain: !repo_root.join(".git").exists(),
         quiet,
     };
     SUMMARY_PRINTED.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -298,7 +343,7 @@ pub fn run(
 
 /// Detect AI coding tools and wire them to Travsr (RFC-026). Non-fatal: wiring
 /// is a convenience, so a failure here must never fail `travsr init`.
-fn maybe_connect(
+pub(crate) fn maybe_connect(
     repo_root: &std::path::Path,
     no_connect: bool,
     guard: Option<crate::guard::GuardMode>,

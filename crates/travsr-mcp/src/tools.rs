@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use travsr_core::{display_label, Node as CoreNode, NodeId};
@@ -237,6 +237,41 @@ fn phase_b_pending(store: &SqliteStore) -> bool {
 /// never disagree about completeness. Returns the note to append, or `None`
 /// when Phase B is complete for the current commit.
 pub fn phase_b_degraded_note(store: &SqliteStore) -> Option<String> {
+    phase_b_degraded_note_git(store).map(|note| for_vcs(store, note))
+}
+
+/// `text` as is in a git repo; [`plain_wording`] of it in a folder without git
+/// (RFC-031 plain mode, `vcs = none`).
+pub fn for_vcs(store: &SqliteStore, text: String) -> String {
+    if store.get_meta("vcs").ok().flatten().as_deref() == Some("none") {
+        plain_wording(&text)
+    } else {
+        text
+    }
+}
+
+/// The freshness notes for a folder without git: it has no commits, so name
+/// the remedy it does have, `travsr init`, instead of the next commit.
+pub fn plain_wording(text: &str) -> String {
+    text.replace(" for this commit", "")
+        .replace("edits not yet committed", "recent edits")
+        .replace(
+            "changed since the last commit",
+            "changed since they were last traced",
+        )
+        .replace("until the next commit", "until the next `travsr init`")
+        .replace(
+            "The next commit confirms them.",
+            "`travsr init` confirms them.",
+        )
+        .replace(
+            "commit for a full refresh",
+            "run `travsr init` for a full refresh",
+        )
+        .replace("new commits since last run", "files changed since last run")
+}
+
+fn phase_b_degraded_note_git(store: &SqliteStore) -> Option<String> {
     // Plan 3.0/3.4: plain words and the one remedy, `travsr init`.
     const PENDING: &str = "[note: calls are still being traced for this commit, so some may be missing and an empty result is not final. Run `travsr init` to finish now.]";
     const STALE: &str = "[note: a background update dropped some calls since they were last traced, so an empty result is not final. Run `travsr init` to trace them again.]";
@@ -366,9 +401,12 @@ fn live_overlay_note(store: &SqliteStore, answer: &str, has_live_row: bool) -> O
             if pending == 1 { "is" } else { "are" }
         ));
     }
-    Some(format!(
-        "[note: {}. The next commit confirms them.]",
-        parts.join("; ")
+    Some(for_vcs(
+        store,
+        format!(
+            "[note: {}. The next commit confirms them.]",
+            parts.join("; ")
+        ),
     ))
 }
 
@@ -711,7 +749,7 @@ pub fn get_callers(store: &SqliteStore, symbol: &str, path: Option<&str>) -> Str
     // No-commit repos (both keys absent) and fully-indexed repos (both keys
     // present) fall through to the normal path.
     if phase_b_pending(store) {
-        return phase_b_pending_json();
+        return for_vcs(store, phase_b_pending_json());
     }
     // SEC-001: sanitize raw result before returning to MCP client / LLM.
     // Use the larger find-output limit, not the 4 KiB scalar cap: this tool
@@ -944,6 +982,16 @@ fn global_empty_note(repos: &HashMap<String, PathBuf>, repo: Option<&str>, miss:
 }
 
 fn get_callers_raw(store: &SqliteStore, symbol: &str, path: Option<&str>) -> String {
+    get_callers_raw_scoped(store, symbol, path, false, &mut 0)
+}
+
+fn get_callers_raw_scoped(
+    store: &SqliteStore,
+    symbol: &str,
+    path: Option<&str>,
+    federated: bool,
+    recorded_count: &mut usize,
+) -> String {
     use travsr_core::EdgeKind;
 
     // Resolve the name through the same ladder `find_references` and `travsr
@@ -1113,11 +1161,12 @@ fn get_callers_raw(store: &SqliteStore, symbol: &str, path: Option<&str>) -> Str
         // properly means fixing the emitter's occurrence coverage.
         if tag == "[call]" {
             let recorded = store
-                .edge_call_site_lines(edge.src, edge.dst, MAX_SITES_PER_CALLER)
+                .edge_call_site_lines(edge.src, edge.dst, usize::MAX)
                 .unwrap_or_else(|e| {
                     tracing::warn!("get_callers occurrence lookup error: {e}");
                     Vec::new()
                 });
+            *recorded_count += recorded.len();
             let sites: Vec<u32> = if recorded.is_empty() {
                 match repo_root.as_ref() {
                     Some(root) => match callee_names.get(&edge.dst) {
@@ -1127,7 +1176,9 @@ fn get_callers_raw(store: &SqliteStore, symbol: &str, path: Option<&str>) -> Str
                     None => Vec::new(),
                 }
             } else {
-                recorded
+                // Every site is counted above; one caller still renders at most
+                // MAX_SITES_PER_CALLER rows, so it cannot crowd out the others.
+                recorded.into_iter().take(MAX_SITES_PER_CALLER).collect()
             };
             if !sites.is_empty() {
                 for line in sites {
@@ -1184,15 +1235,21 @@ fn get_callers_raw(store: &SqliteStore, symbol: &str, path: Option<&str>) -> Str
             .sum();
         if uses > 0 {
             lines.push(format!(
-                "[note: nothing calls '{symbol}', but it is used at {uses} place(s); \
-                 find_references lists them.]"
+                "[note: {}nothing calls '{symbol}', but it is used at {uses} place(s); \
+                 find_references lists them.]",
+                if federated {
+                    "within this repository "
+                } else {
+                    ""
+                }
             ));
         } else if !lines.is_empty() {
             // #974: rows with no `[call]` among them read as an answer, and a
             // reader had to notice the absence. Named by what was resolved,
             // since a partial `symbol` stands for one definition out of several.
             lines.push(format!(
-                "[note: no call to {} is recorded.]",
+                "[note: no {}call to {} is recorded.]",
+                if federated { "repository-local " } else { "" },
                 display_label(seed)
             ));
         }
@@ -1423,11 +1480,12 @@ pub fn get_dependencies_global(
 
 /// Global variant of `get_callers` — searches one named repo or all registered repos.
 pub fn get_callers_global(
-    repos: &HashMap<String, PathBuf>,
+    catalog: &impl travsr_store::federation::CatalogView,
     symbol: &str,
     path: Option<&str>,
     repo: Option<&str>,
 ) -> String {
+    let repos = catalog.paths();
     // SEC-002: validate before registry + store queries.
     if let Err(reason) = validate_mcp_arg(symbol) {
         tracing::warn!("get_callers_global rejected invalid arg: {reason}");
@@ -1439,7 +1497,10 @@ pub fn get_callers_global(
             return String::new();
         }
     }
+    let (external, external_count, candidate_count) =
+        external_reference_lines(catalog, symbol, path, repo, true);
     let mut answered = false;
+    let mut local_count = 0;
     let raw = collect_global(repos, repo, |store, repo_name, single| {
         // #617 + #645: per-repo notes — each store carries its own Phase B
         // freshness, and the HEAD note reads *this* repo's own checkout (not the
@@ -1447,7 +1508,7 @@ pub fn get_callers_global(
         let head = repos
             .get(repo_name)
             .and_then(|db| repo_head_from_registry_path(db));
-        let raw = get_callers_raw(store, symbol, path);
+        let raw = get_callers_raw_scoped(store, symbol, path, multi_repo(repos), &mut local_count);
         answered |= !raw.is_empty();
         let has_live = raw.contains(LIVE_MARKER);
         let result = append_read_notes(store, raw, head.as_deref(), has_live);
@@ -1462,6 +1523,12 @@ pub fn get_callers_global(
                 .join("\n")
         }
     });
+    answered |= external_count + candidate_count > 0;
+    let raw = [raw, external]
+        .into_iter()
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
     // #974: the single-repo tool's two empties cannot be told apart from here
     // (each repo's raw body is just empty), so name both. Keyed on whether any
     // repo answered, not on an empty aggregate: a repo still tracing calls
@@ -1484,8 +1551,18 @@ pub fn get_callers_global(
             .collect::<Vec<_>>()
             .join("\n")
     };
+    let raw = if external_count > 0 || (multi_repo(repos) && local_count > 0) {
+        let total = local_count + external_count;
+        format!(
+            "[note: {total} recorded call locations ({local_count} repository-local recorded \
+             lines, {external_count} verified cross-repository occurrences); the counts \
+             exclude structural and fallback rows]\n{raw}"
+        )
+    } else {
+        raw
+    };
     // SEC-001: sanitize the fully-aggregated string once.
-    sanitize_for_mcp(&raw)
+    wrap_envelope(&sanitize_mcp_body_with_limit(&raw, FIND_OUTPUT_LIMIT))
 }
 
 // ── find_references (issue #299) ───────────────────────────────────────────────
@@ -1561,6 +1638,18 @@ pub(crate) fn path_hint_matches(node_path: &str, hint: &str) -> bool {
 /// exact simple-name match over the FTS candidates. An optional `path` hint
 /// (see [`path_hint_matches`]) pins overloaded names to a file or directory.
 fn resolve_symbol_nodes(store: &SqliteStore, symbol: &str, path: Option<&str>) -> Vec<CoreNode> {
+    if let Some(id) = symbol
+        .strip_prefix("node_id:")
+        .and_then(|id| id.parse::<u64>().ok())
+    {
+        return store
+            .get_node(NodeId(id))
+            .ok()
+            .flatten()
+            .into_iter()
+            .filter(|node| path.map_or(true, |hint| path_hint_matches(&node.vname.path, hint)))
+            .collect();
+    }
     // Tier 1: exact signature. The path hint is applied by the shared Rust pin
     // below (the single source of truth for `--path`), not by the store's narrow
     // suffix-only SQL fast-path, so a directory or fragment hint (#647) is not
@@ -2122,7 +2211,7 @@ pub fn find_references(store: &SqliteStore, symbol: &str, path: Option<&str>) ->
         }
     }
     if phase_b_pending(store) {
-        return phase_b_pending_json();
+        return for_vcs(store, phase_b_pending_json());
     }
     // SEC-001: sanitize before returning. Use the larger find-output limit (not
     // the 4 KiB scalar cap) so a capped 500-site list and its truncation notice
@@ -2303,11 +2392,12 @@ fn references_resolution(
     }
     if phase_b_pending(store) {
         out.status = "pending";
-        out.note = Some(
+        out.note = Some(for_vcs(
+            store,
             "Calls are still being traced for this commit, so results are not final \
              yet. Run `travsr init` to finish now."
                 .to_string(),
-        );
+        ));
         return (out, None);
     }
 
@@ -2367,9 +2457,21 @@ fn references_resolution(
 
 /// Raw (unsanitized) variant, shared by the global aggregator.
 fn find_references_raw(store: &SqliteStore, symbol: &str, path: Option<&str>) -> String {
+    find_references_raw_scoped(store, symbol, path, false, &mut 0)
+}
+
+fn find_references_raw_scoped(
+    store: &SqliteStore,
+    symbol: &str,
+    path: Option<&str>,
+    federated: bool,
+    count: &mut usize,
+) -> String {
     let target = match resolve_reference_targets(store, symbol, path) {
         RefTarget::Unique(n) => n,
-        RefTarget::Family(nodes) => return references_body_for_family(store, &nodes),
+        RefTarget::Family(nodes) => {
+            return references_body_for_family(store, &nodes, federated, count)
+        }
         RefTarget::None => {
             // #647: a `path` hint that filtered out every real definition must
             // not read as a definitive "0 references" — that is the exact
@@ -2397,7 +2499,7 @@ fn find_references_raw(store: &SqliteStore, symbol: &str, path: Option<&str>) ->
         }
     };
 
-    references_body_for_target(store, &target)
+    references_body_for_target_scoped(store, &target, federated, count)
 }
 
 /// Union of the occurrence sites of every member of a selector family,
@@ -2432,7 +2534,12 @@ fn family_reference_sites(store: &SqliteStore, family: &[CoreNode]) -> Vec<travs
 
 /// Render the reference body for a selector family: which arities the head
 /// reached, then the union of their occurrence sites.
-fn references_body_for_family(store: &SqliteStore, family: &[CoreNode]) -> String {
+fn references_body_for_family(
+    store: &SqliteStore,
+    family: &[CoreNode],
+    federated: bool,
+    count: &mut usize,
+) -> String {
     let mut lines = Vec::new();
     let head = format!(
         "resolved: {} selector(s) of one method family:",
@@ -2455,11 +2562,15 @@ fn references_body_for_family(store: &SqliteStore, family: &[CoreNode]) -> Strin
         // Defer to the single-target renderer for the honest degraded/zero
         // caveat rather than restating it: with no sites the family's first
         // member carries exactly the same answer.
-        return references_body_for_target(store, &family[0]);
+        return references_body_for_target_scoped(store, &family[0], federated, count);
     }
     let total = sites.len();
+    *count += total;
     let shown = total.min(MAX_REFERENCE_SITES);
-    lines.push(format!("{total} reference(s):"));
+    lines.push(format!(
+        "{total} {}reference(s):",
+        if federated { "repository-local " } else { "" }
+    ));
     for s in sites.into_iter().take(MAX_REFERENCE_SITES) {
         lines.push(format!("{}:{}{}", s.path, s.line, site_marker(&s)));
     }
@@ -2474,6 +2585,16 @@ fn references_body_for_family(store: &SqliteStore, family: &[CoreNode]) -> Strin
 /// of [`find_references_raw`] so [`find_references_structured`] can reuse the
 /// target it already resolved for its caveat instead of resolving a second time.
 fn references_body_for_target(store: &SqliteStore, target: &CoreNode) -> String {
+    references_body_for_target_scoped(store, target, false, &mut 0)
+}
+
+fn references_body_for_target_scoped(
+    store: &SqliteStore,
+    target: &CoreNode,
+    federated: bool,
+    count: &mut usize,
+) -> String {
+    let scope = if federated { "repository-local " } else { "" };
     let resolved_loc = target.line.map(|l| format!(":{l}")).unwrap_or_default();
     let header = format!(
         "resolved: {} ({}) @ {}{}",
@@ -2487,12 +2608,13 @@ fn references_body_for_target(store: &SqliteStore, target: &CoreNode) -> String 
     match store.reference_sites(target.id) {
         Ok(sites) if !sites.is_empty() => {
             let total = sites.len();
+            *count += total;
             let shown = total.min(MAX_REFERENCE_SITES);
             let recorded: Vec<(String, u32)> =
                 sites.iter().map(|s| (s.path.clone(), s.line)).collect();
             let mut lines = Vec::with_capacity(shown + 2);
             lines.push(header);
-            lines.push(format!("{total} reference(s):"));
+            lines.push(format!("{total} {scope}reference(s):"));
             for s in sites.into_iter().take(MAX_REFERENCE_SITES) {
                 lines.push(format!("{}:{}{}", s.path, s.line, site_marker(&s)));
             }
@@ -2514,11 +2636,11 @@ fn references_body_for_target(store: &SqliteStore, target: &CoreNode) -> String 
             // Fallback: no occurrence rows for this dst. Degrade to caller
             // definition lines from structural ref/call edges (labelled), so a
             // language not yet feeding edge_sites still returns something useful.
-            reference_fallback_from_edges(store, target, &header)
+            reference_fallback_from_edges(store, target, &header, scope)
         }
         Err(e) => {
             tracing::warn!("find_references reference_sites error: {e}");
-            reference_fallback_from_edges(store, target, &header)
+            reference_fallback_from_edges(store, target, &header, scope)
         }
     }
 }
@@ -2738,7 +2860,12 @@ fn file_module_gate(
 /// Structural fallback: enumerate caller definitions of `target` via `RefCall`
 /// edges when no `edge_sites` occurrence rows exist. Always labelled as
 /// degraded so the caller knows these are definition lines, not exact sites.
-fn reference_fallback_from_edges(store: &SqliteStore, target: &CoreNode, header: &str) -> String {
+fn reference_fallback_from_edges(
+    store: &SqliteStore,
+    target: &CoreNode,
+    header: &str,
+    scope: &str,
+) -> String {
     use travsr_core::EdgeKind;
     let edges = match store.iter_edges_to(target.id) {
         Ok(e) => e,
@@ -2765,7 +2892,7 @@ fn reference_fallback_from_edges(store: &SqliteStore, target: &CoreNode, header:
         // neither is ever reported as a clean zero.
         if phase_b_lang_incomplete(store, lang).is_some() {
             return format!(
-                "{header}\n0 recorded reference(s), not a definitive zero: calls in '{lang}' \
+                "{header}\n0 {scope}recorded reference(s), not a definitive zero: calls in '{lang}' \
                  could not be fully traced on the last run. See `travsr status --verbose`, or \
                  use `find_pattern` for a text search."
             );
@@ -2776,7 +2903,7 @@ fn reference_fallback_from_edges(store: &SqliteStore, target: &CoreNode, header:
             // Phase B did not run / failed / its provider records no occurrence
             // lines. This is a coverage gap, not a "zero references" answer.
             return format!(
-                "{header}\n0 recorded reference(s), not a definitive zero: calls in '{lang}' \
+                "{header}\n0 {scope}recorded reference(s), not a definitive zero: calls in '{lang}' \
                  are not traced in this repo yet. Run `travsr status` to see why, or use \
                  `find_pattern` for a text search."
             );
@@ -2808,7 +2935,7 @@ fn reference_fallback_from_edges(store: &SqliteStore, target: &CoreNode, header:
                 store.language_occurrence_coverage(lang).unwrap_or((0, 0));
             let coverage_pct = (100 * files_with_occ).checked_div(files_total).unwrap_or(0) as u32;
             return format!(
-                "{header}\n0 recorded reference(s), not a definitive zero: calls were not \
+                "{header}\n0 {scope}recorded reference(s), not a definitive zero: calls were not \
                  traced in '{}' ({files_with_occ} of {files_total} '{lang}' files here \
                  have traced calls, {coverage_pct}%). Run `travsr status` to see why, or \
                  use `find_pattern` for a text search.",
@@ -2827,7 +2954,7 @@ fn reference_fallback_from_edges(store: &SqliteStore, target: &CoreNode, header:
                 .is_some_and(|v| !v.is_empty())
         {
             return format!(
-                "{header}\n0 recorded reference(s), not a definitive zero. This \
+                "{header}\n0 {scope}recorded reference(s), not a definitive zero. This \
                  repo's Dart dependencies are not resolved (no \
                  `.dart_tool/package_config.json`), so cross-package references \
                  are not indexed. Run `dart pub get` and re-run `travsr init`, or \
@@ -2855,7 +2982,7 @@ fn reference_fallback_from_edges(store: &SqliteStore, target: &CoreNode, header:
             .unwrap_or(0);
         if pending_here > 0 {
             return format!(
-                "{header}\n0 recorded reference(s), not a definitive zero: \
+                "{header}\n0 {scope}recorded reference(s), not a definitive zero: \
                  {pending_here} reference{} in '{}' changed since the last commit and \
                  {} not traced yet, so uses of this symbol may be among them. Run \
                  `travsr init` to trace them now, or use `find_pattern` for a text \
@@ -2886,7 +3013,7 @@ fn reference_fallback_from_edges(store: &SqliteStore, target: &CoreNode, header:
         // healthy run, so a complete analysis still earns the definitive zero.
         if let Some(reason) = phase_b_incomplete_reason(store, lang) {
             return format!(
-                "{header}\n0 reference(s) recorded, but not a definitive zero. {reason} \
+                "{header}\n0 {scope}reference(s) recorded, but not a definitive zero. {reason} \
                  Use `find_pattern` for a text search."
             );
         }
@@ -2918,7 +3045,7 @@ fn reference_fallback_from_edges(store: &SqliteStore, target: &CoreNode, header:
             });
             if let Some(gate) = gate {
                 return format!(
-                    "{header}\n0 recorded reference(s), not a definitive zero: this \
+                    "{header}\n0 {scope}recorded reference(s), not a definitive zero: this \
                      definition is behind `{gate}`, and calls are traced only in code \
                      enabled on the machine that built the index. Use `find_pattern` \
                      for a text search."
@@ -2926,7 +3053,7 @@ fn reference_fallback_from_edges(store: &SqliteStore, target: &CoreNode, header:
             }
             if let Some(note) = cfg_gated_uses_note(store, target, &[]) {
                 return format!(
-                    "{header}\n0 recorded reference(s), not a definitive zero.\n{note}"
+                    "{header}\n0 {scope}recorded reference(s), not a definitive zero.\n{note}"
                 );
             }
         }
@@ -2944,7 +3071,7 @@ fn reference_fallback_from_edges(store: &SqliteStore, target: &CoreNode, header:
         // would teach a reader to discount every zero, which is the same signal
         // loss the gates above exist to prevent.
         return format!(
-            "{header}\n0 reference(s). No uses recorded. Bare calls to a name defined \
+            "{header}\n0 {scope}reference(s). No {scope}uses recorded. Bare calls to a name defined \
              in more than one place are left unindexed to avoid mis-targeting, and \
              some analyzers emit no occurrence for certain call shapes; use \
              `find_pattern` to be sure."
@@ -2964,7 +3091,7 @@ fn reference_fallback_from_edges(store: &SqliteStore, target: &CoreNode, header:
     let mut lines = Vec::with_capacity(total + 2);
     lines.push(header.to_string());
     lines.push(format!(
-        "{total} caller definition(s) (exact occurrence lines unavailable for this language, showing caller definitions):"
+        "{total} {scope}caller definition(s) (exact occurrence lines unavailable for this language, showing caller definitions):"
     ));
     lines.extend(sites.into_iter().take(MAX_REFERENCE_SITES));
     // #715 / #878: these structural caller definitions can also be short if the
@@ -2976,13 +3103,134 @@ fn reference_fallback_from_edges(store: &SqliteStore, target: &CoreNode, header:
     lines.join("\n")
 }
 
+/// External occurrences are collected before rendering any local conclusion.
+fn external_reference_lines(
+    catalog: &impl travsr_store::federation::CatalogView,
+    symbol: &str,
+    path: Option<&str>,
+    repo: Option<&str>,
+    calls_only: bool,
+) -> (String, usize, usize) {
+    if catalog.paths().len() < 2 {
+        return (String::new(), 0, 0);
+    }
+    let graph = crate::federation::SemanticGraph::open(catalog);
+    let (relations, _) = crate::federation::relationships(catalog.paths());
+    let targets: HashSet<_> = graph
+        .resolve_unambiguous(symbol, path, repo, &relations)
+        .into_iter()
+        .collect();
+    let rows: Vec<_> = graph
+        .references
+        .iter()
+        .filter(|edge| (!calls_only || edge.is_call) && targets.contains(&edge.target))
+        .collect();
+    let total = rows.len();
+    let unique_target = targets.len() == 1 && repo.is_some();
+    let mut lines: Vec<_> = rows
+        .into_iter()
+        .take(MAX_REFERENCE_SITES)
+        .filter_map(|edge| {
+            let (source_repo, node) = graph.node(&edge.source)?;
+            let column = edge.column.map(|col| format!(":{col}")).unwrap_or_default();
+            let mut line = format!(
+                "[{}] {} @ {}:{}{column} [lsif] [cross-repository]",
+                repo_short_name(source_repo, catalog.paths()),
+                display_label(&node),
+                node.vname.path,
+                edge.line
+            );
+            if !unique_target {
+                let (target_repo, target) = graph.node(&edge.target)?;
+                line.push_str(&format!(
+                    " → [{}] {} @ {}:{}",
+                    repo_short_name(target_repo, catalog.paths()),
+                    display_label(&target),
+                    target.vname.path,
+                    target.line.unwrap_or(0)
+                ));
+            }
+            Some(line)
+        })
+        .collect();
+    if total > MAX_REFERENCE_SITES {
+        lines.push(format!(
+            "[truncated: showing {MAX_REFERENCE_SITES} of {total} cross-repository occurrences]"
+        ));
+    }
+    let mut candidates = Vec::new();
+    for target in &targets {
+        let Some((provider, node)) = graph.node(target) else {
+            continue;
+        };
+        let node_id = node.id.0.to_string();
+        let consumers: BTreeSet<_> = relations
+            .iter()
+            .filter(|relation| relation.target == provider)
+            .map(|relation| relation.source.as_str())
+            .collect();
+        for consumer in consumers {
+            let query = crate::federation::ConnectionQuery {
+                offset: 0,
+                limit: Some(MAX_REFERENCE_SITES),
+                token_budget: None,
+                evidence: Some("source"),
+                source_path: None,
+                target_symbol: Some(&node_id),
+                source_symbol: None,
+                target_path: None,
+            };
+            let Ok(page) =
+                crate::federation::repository_connection_page(catalog, consumer, provider, &query)
+            else {
+                continue;
+            };
+            for site in page["sites"].as_array().into_iter().flatten() {
+                if calls_only
+                    && !site["kind"]
+                        .as_str()
+                        .is_some_and(|kind| kind.ends_with("call"))
+                {
+                    continue;
+                }
+                let source = &site["source"];
+                let path = source["path"].as_str().unwrap_or_default();
+                candidates.push(format!(
+                    "[{}] {} @ {path}:{}:{} [source candidate{}] [cross-repository]",
+                    repo_short_name(consumer, catalog.paths()),
+                    source["caller"].as_str().unwrap_or(path),
+                    source["line"],
+                    source["column"],
+                    if site["candidate_status"] == "ambiguous" {
+                        ", ambiguous"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+        }
+    }
+    candidates.sort();
+    candidates.dedup();
+    let candidate_count = candidates.len();
+    lines.extend(candidates);
+    if !graph.unavailable.is_empty() {
+        lines.push(format!(
+            "[note: external reference coverage incomplete or stale: {}]",
+            repo_short_names(&graph.unavailable, catalog.paths())
+        ));
+    }
+    (lines.join("\n"), total, candidate_count)
+}
+
 /// Global variant of `find_references` — searches one named repo or all repos.
 pub fn find_references_global(
-    repos: &HashMap<String, PathBuf>,
+    catalog: &impl travsr_store::federation::CatalogView,
     symbol: &str,
     path: Option<&str>,
     repo: Option<&str>,
 ) -> String {
+    let repos = catalog.paths();
     if let Err(reason) = validate_mcp_arg(symbol) {
         tracing::warn!("find_references_global rejected invalid symbol arg: {reason}");
         return String::new();
@@ -2993,8 +3241,14 @@ pub fn find_references_global(
             return String::new();
         }
     }
+    let (external, external_count, candidate_count) =
+        external_reference_lines(catalog, symbol, path, repo, false);
+    let mut local_count = 0;
+    let mut answered = external_count + candidate_count > 0;
     let raw = collect_global(repos, repo, |store, repo_name, single| {
-        let result = find_references_raw(store, symbol, path);
+        let result =
+            find_references_raw_scoped(store, symbol, path, multi_repo(repos), &mut local_count);
+        answered |= !result.is_empty();
         let result = if result.is_empty() || single {
             result
         } else {
@@ -3010,13 +3264,34 @@ pub fn find_references_global(
         let head = repos
             .get(repo_name)
             .and_then(|db| repo_head_from_registry_path(db));
-        append_head_note(store, result, head.as_deref())
+        let has_live = result.contains(LIVE_MARKER);
+        append_read_notes(store, result, head.as_deref(), has_live)
     });
-    let raw = if raw.is_empty() {
-        global_empty_note(
+    let raw = [raw, external]
+        .into_iter()
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let raw = if answered {
+        raw
+    } else {
+        let miss = global_empty_note(
             repos,
             repo,
             no_symbol_named_note(symbol, "the searched repo(s)"),
+        );
+        [raw, miss]
+            .into_iter()
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let raw = if external_count > 0 || (multi_repo(repos) && local_count > 0) {
+        let total = local_count + external_count;
+        format!(
+            "[note: {total} recorded reference locations ({local_count} repository-local \
+             recorded lines, {external_count} verified cross-repository occurrences); the \
+             counts exclude fallback definition rows]\n{raw}"
         )
     } else {
         raw
@@ -4167,6 +4442,12 @@ fn resolve_repo_db_path<'a>(
     }
 }
 
+/// Whether more than one registry entry still has its index: an entry whose
+/// graph.db is gone is not a repo a fan-out answers for.
+fn multi_repo(repos: &HashMap<String, PathBuf>) -> bool {
+    repos.values().filter(|db| db.exists()).nth(1).is_some()
+}
+
 fn collect_global(
     repos: &HashMap<String, PathBuf>,
     target_repo: Option<&str>,
@@ -4200,26 +4481,16 @@ fn collect_global(
 
     // Filter stale entries before computing `single` so that a registry with
     // one live repo and one deleted-db repo is treated as single-repo (no
-    // per-repo prefix on the output).
-    let candidates: Vec<(&str, &PathBuf)> = candidates
+    // per-repo prefix on the output), and a deleted index is not reported as
+    // one that could not be opened.
+    let mut candidates: Vec<(&str, &PathBuf)> = candidates
         .into_iter()
-        .filter(|(_, db_path)| {
-            let exists = db_path.exists();
-            if !exists {
-                tracing::debug!("skipping stale registry entry: {}", db_path.display());
-            }
-            exists
-        })
+        .filter(|(_, db)| db.exists())
         .collect();
-
+    candidates.sort_by_key(|(name, _)| *name);
     let single = candidates.len() == 1;
-    let mut parts: Vec<String> = Vec::new();
-    // #893 B2: repos this fan-out could not open. Every caller below inherits
-    // the disclosure, so a partial cross-repo answer is never read as a
-    // complete one. Same note wording as `search_symbol_global`, which runs its
-    // own fan-out and cannot route through here.
-    let mut skipped: Vec<String> = Vec::new();
-
+    let mut parts = Vec::new();
+    let mut skipped = Vec::new();
     for (repo_name, db_path) in candidates {
         match SqliteStore::open_read_only(db_path) {
             Ok(store) => {
@@ -4228,9 +4499,9 @@ fn collect_global(
                     parts.push(result);
                 }
             }
-            Err(e) => {
-                tracing::warn!("failed to open {}: {e}", db_path.display());
-                skipped.push(format!("{repo_name} ({e})"));
+            Err(error) => {
+                tracing::warn!(repo = %repo_name, %error, "graph index unavailable");
+                skipped.push(format!("{repo_name} ({error})"));
             }
         }
     }
@@ -4726,12 +4997,13 @@ fn import_sig_tokens(sig: &str) -> impl Iterator<Item = &str> {
 
 /// Global variant of `get_blast_radius`.
 pub fn get_blast_radius_global(
-    repos: &HashMap<String, PathBuf>,
+    catalog: &impl travsr_store::federation::CatalogView,
     file: &str,
     repo: Option<&str>,
     mode: AnalysisMode,
     max_files: Option<usize>,
 ) -> String {
+    let repos = catalog.paths();
     if let Err(reason) = validate_mcp_arg(file) {
         tracing::warn!("get_blast_radius_global rejected invalid arg: {reason}");
         return String::new();
@@ -4756,7 +5028,63 @@ pub fn get_blast_radius_global(
                 .join("\n")
         }
     });
-    sanitize_for_mcp(&raw)
+    let mut raw = if multi_repo(repos) && !raw.is_empty() {
+        format!("Repository-local impact:\n{raw}")
+    } else {
+        raw
+    };
+    if let Some(provider) = repo.filter(|name| {
+        repos
+            .get(*name)
+            .and_then(|db| SqliteStore::open_read_only(db).ok())
+            .and_then(|store| store.get_file_hash(file).ok().flatten())
+            .is_some()
+    }) {
+        if matches!(mode, AnalysisMode::Semantic) {
+            let graph = crate::federation::SemanticGraph::open(catalog);
+            let (files, truncated) =
+                graph.reverse_impact(provider, file, max_files.filter(|n| *n > 0).unwrap_or(500));
+            if !files.is_empty() {
+                raw.push_str(&format!(
+                    "\nCross-repository affected files (call graph, {}{}):\n",
+                    files.len(),
+                    if truncated { "+" } else { "" }
+                ));
+                raw.push_str(
+                    &files
+                        .iter()
+                        .map(|(repo, path)| format!("[{}] {path}", repo_short_name(repo, repos)))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+            }
+            if truncated || !graph.unavailable.is_empty() {
+                let unavailable = repo_short_names(&graph.unavailable, repos);
+                raw.push_str(&format!(
+                    "\n[note: external call impact coverage incomplete; traversal truncated: \
+                     {truncated}; unavailable repositories: {unavailable}]"
+                ));
+            }
+        }
+        let (affected, unavailable) = crate::federation::affected_repositories(repos, provider);
+        if !affected.is_empty() {
+            raw.push_str(&format!(
+                "\nPotential package-level impact (declared dependencies):\n{}",
+                affected
+                    .iter()
+                    .map(|name| repo_short_name(name, repos))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ));
+        }
+        if !unavailable.is_empty() {
+            raw.push_str(&format!(
+                "\n[note: repository dependency coverage is partial: {}]",
+                repo_short_names(&unavailable, repos)
+            ));
+        }
+    }
+    wrap_envelope(&sanitize_mcp_body_with_limit(&raw, FIND_OUTPUT_LIMIT))
 }
 
 /// How many rows a brief lists before it stops and says how many it skipped.
@@ -6647,6 +6975,19 @@ fn search_symbol_raw(
     (nodes.len(), body)
 }
 
+/// Whether a `search_symbol` result line (`kind:Owner.name (kind) @ path`)
+/// names `term` exactly, as its whole name or its last segment.
+fn names_exactly(line: &str, term: &str) -> bool {
+    let sig = line.split(" (").next().unwrap_or("");
+    let name = sig.split_once(':').map_or(sig, |(_, n)| n);
+    name.eq_ignore_ascii_case(term)
+        || name
+            .rsplit('.')
+            .next()
+            .unwrap_or(name)
+            .eq_ignore_ascii_case(term)
+}
+
 /// Global variant of `search_symbol`.
 ///
 /// Infers a language filter from the query (e.g. `"PaymentService in Kotlin"` →
@@ -6697,15 +7038,17 @@ pub fn search_symbol_global(
         let mut candidates: Vec<(&str, &PathBuf)> =
             repos.iter().map(|(k, v)| (k.as_str(), v)).collect();
         candidates.retain(|(_, db)| db.exists());
+        candidates.sort_by_key(|(name, _)| *name);
         let single = candidates.len() == 1;
 
-        let mut parts: Vec<(usize, &str, String)> = Vec::new();
+        let mut parts: Vec<(bool, usize, &str, String)> = Vec::new();
         for (repo_name, db_path) in &candidates {
             match SqliteStore::open_read_only(db_path) {
                 Ok(store) => {
                     let (count, result) =
                         search_symbol_raw(&store, search_term, lang_filter, exact);
                     if !result.is_empty() {
+                        let exact_hit = result.lines().any(|l| names_exactly(l, search_term));
                         let text = if single {
                             result
                         } else {
@@ -6716,7 +7059,7 @@ pub fn search_symbol_global(
                                 .collect::<Vec<_>>()
                                 .join("\n")
                         };
-                        parts.push((count, repo_name, text));
+                        parts.push((exact_hit, count, repo_name, text));
                     }
                 }
                 Err(e) => {
@@ -6725,15 +7068,21 @@ pub fn search_symbol_global(
                 }
             }
         }
-        // Most matches first — most relevant repo surfaces at the top, and
-        // survives the output cap, which truncates from the end. Repo name
-        // breaks ties: without it equal counts keep `HashMap` iteration order,
-        // so the same registry answered differently on each run (#893 B3).
-        parts.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        // A repo defining the exact name first (#1002: one exact definition
+        // sat below another repo's dozens of fuzzy hits), then most matches
+        // first, so the most relevant repo surfaces at the top and survives
+        // the output cap, which truncates from the end. Repo name breaks ties:
+        // without it equal counts keep `HashMap` iteration order, so the same
+        // registry answered differently on each run (#893 B3).
+        parts.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(b.2))
+        });
         skipped.sort();
         parts
             .into_iter()
-            .map(|(_, _, text)| text)
+            .map(|(_, _, _, text)| text)
             .collect::<Vec<_>>()
             .join("\n")
     };
@@ -7379,12 +7728,27 @@ pub(crate) fn repo_short_name(name: &str, repos: &HashMap<String, PathBuf>) -> S
         .unwrap_or(full)
 }
 
+/// `names` as their short labels, comma-separated.
+pub(crate) fn repo_short_names(names: &[String], repos: &HashMap<String, PathBuf>) -> String {
+    names
+        .iter()
+        .map(|name| repo_short_name(name, repos))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// List registry entries as TSV: `name\tdb_path\t{0|1}\tstatus`, where the
 /// boolean says whether graph.db is on disk and `status` (#454) is one of
 /// `indexed` / `index_missing` / `not_indexed` / `unknown`. The boolean column
 /// keeps its position so an older VS Code extension build still parses the rows.
 /// Empty string when the registry is empty.
 pub fn repos_list() -> String {
+    repos_list_where(|_| true)
+}
+
+/// [`repos_list`] restricted to the registry keys `keep` accepts: a workspace
+/// server lists its members only (RFC-031 D6).
+pub fn repos_list_where(keep: impl Fn(&str) -> bool) -> String {
     let repos = match travsr_store::registry::all_entries() {
         Ok(r) => r,
         Err(e) => {
@@ -7392,7 +7756,8 @@ pub fn repos_list() -> String {
             return String::new();
         }
     };
-    let mut rows: Vec<(String, travsr_store::registry::RepoEntry)> = repos.into_iter().collect();
+    let mut rows: Vec<(String, travsr_store::registry::RepoEntry)> =
+        repos.into_iter().filter(|(k, _)| keep(k)).collect();
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     let dbs: HashMap<String, PathBuf> = rows
         .iter()
@@ -7479,7 +7844,7 @@ pub fn repos_remove(name: &str) -> String {
 pub fn get_execution_path(store: &SqliteStore, source: &str, sink: &str) -> String {
     // Phase B deferred: execution paths require call edges which are not yet indexed.
     if phase_b_pending(store) {
-        return phase_b_pending_json();
+        return for_vcs(store, phase_b_pending_json());
     }
     get_execution_path_with_filter(store, source, sink, &OpenFilter)
 }
@@ -7854,12 +8219,13 @@ fn get_execution_path_body(
 /// pass `&session.filter()` in authenticated mode (S16). Do NOT hardcode `&OpenFilter` at
 /// call sites — the caller owns the auth context.
 pub fn get_execution_path_global(
-    repos: &HashMap<String, PathBuf>,
+    catalog: &impl travsr_store::federation::CatalogView,
     source: &str,
     sink: &str,
     repo: Option<&str>,
     filter: &dyn EdgeFilter,
 ) -> String {
+    let repos = catalog.paths();
     if let Err(reason) = validate_mcp_arg(source) {
         tracing::warn!("get_execution_path_global rejected invalid source: {reason}");
         return String::new();
@@ -7867,6 +8233,11 @@ pub fn get_execution_path_global(
     if let Err(reason) = validate_mcp_arg(sink) {
         tracing::warn!("get_execution_path_global rejected invalid sink: {reason}");
         return String::new();
+    }
+    if repo.is_none() && multi_repo(repos) {
+        if let Some(path) = federated_execution_path(catalog, source, sink, None, None, filter) {
+            return sanitize_for_mcp(&path);
+        }
     }
     let raw = collect_global(repos, repo, |store, repo_name, single| {
         // #617 + #645: per-repo notes — each store's own Phase B freshness, and
@@ -7891,6 +8262,84 @@ pub fn get_execution_path_global(
         }
     });
     sanitize_for_mcp(&raw)
+}
+
+pub(crate) fn federated_execution_path(
+    catalog: &impl travsr_store::federation::CatalogView,
+    source: &str,
+    sink: &str,
+    source_repo: Option<&str>,
+    sink_repo: Option<&str>,
+    filter: &dyn EdgeFilter,
+) -> Option<String> {
+    if validate_mcp_arg(source).is_err() || validate_mcp_arg(sink).is_err() {
+        return None;
+    }
+    let graph = crate::federation::SemanticGraph::open(catalog);
+    let visible = |reference: &travsr_store::federation::NodeRef| {
+        graph
+            .node(reference)
+            .is_some_and(|(_, node)| filter.allow(node.id, node.id, Some(&node.vname.corpus)))
+    };
+    let sources: Vec<_> = graph
+        .resolve(source, None, source_repo)
+        .into_iter()
+        .filter(visible)
+        .collect();
+    let sinks: Vec<_> = graph
+        .resolve(sink, None, sink_repo)
+        .into_iter()
+        .filter(visible)
+        .collect();
+    let ([start], [end]) = (sources.as_slice(), sinks.as_slice()) else {
+        const NO_ENDPOINTS: &str = "No unique endpoints found; select the repository and \
+                                    exact symbol for each endpoint.";
+        return (source_repo.is_some() || sink_repo.is_some()).then(|| NO_ENDPOINTS.to_owned());
+    };
+    if start.repository == end.repository && source_repo.is_none() && sink_repo.is_none() {
+        return None;
+    }
+    let Some(path) = graph.call_path(start, end, filter) else {
+        return Some(
+            "No verified execution path found between the selected repositories. \
+             Cross-repository call coverage may be incomplete or stale."
+                .to_owned(),
+        );
+    };
+    let steps: Vec<_> = path
+        .iter()
+        .filter_map(|reference| {
+            graph.node(reference).map(|(repo, node)| {
+                format!(
+                    "[{}] {} @ {}:{}",
+                    repo_short_name(repo, catalog.paths()),
+                    display_label(&node),
+                    node.vname.path,
+                    node.line.unwrap_or(0)
+                )
+            })
+        })
+        .collect();
+    let mut result = format!(
+        "path ({} steps, source to sink):\n{}",
+        steps.len(),
+        steps.join("\n")
+    );
+    let provenance: Vec<_> = path
+        .windows(2)
+        .map(|pair| graph.call_provenance(&pair[0], &pair[1]))
+        .collect();
+    result.push_str(&format!(
+        "\n[note: edge provenance in path order: {}]",
+        provenance.join(", ")
+    ));
+    if !graph.unavailable.is_empty() {
+        result.push_str(&format!(
+            "\n[note: external reference coverage incomplete or stale: {}]",
+            repo_short_names(&graph.unavailable, catalog.paths())
+        ));
+    }
+    Some(result)
 }
 
 /// Global variant of `get_repo_map`.
@@ -8384,7 +8833,7 @@ pub(crate) fn build_context_signals(
     overflow_msg: Option<&str>,
     seed_cap_msg: Option<&str>,
 ) -> String {
-    build_context_signals_with_r2(
+    let signals = build_context_signals_with_r2(
         phase_b_pending(store),
         has_embed,
         embed_warming,
@@ -8395,7 +8844,8 @@ pub(crate) fn build_context_signals(
         seed_cap_msg,
         None,
         None,
-    )
+    );
+    for_vcs(store, signals)
 }
 
 /// PF-M4: accepts `phase_b_pending` as a pre-computed bool so callers can
@@ -9917,17 +10367,20 @@ fn get_context_body(
             &assemble_context_body(blocks, "\n\n", group_output),
             char_cap,
         );
-        let signals = build_context_signals_with_r2(
-            phase_b,
-            has_embed,
-            embed_warming,
-            embed_disabled,
-            embed_initialized,
-            knn_degraded,
-            overflow_msg.as_deref(),
-            seed_cap_msg,
-            multi_concept_note,
-            weak_match_note,
+        let signals = for_vcs(
+            store,
+            build_context_signals_with_r2(
+                phase_b,
+                has_embed,
+                embed_warming,
+                embed_disabled,
+                embed_initialized,
+                knn_degraded,
+                overflow_msg.as_deref(),
+                seed_cap_msg,
+                multi_concept_note,
+                weak_match_note,
+            ),
         );
         let footer = format!(
             "[{n_nodes} nodes, {n_with_snippet} with snippets, ~{total_tokens} metadata-tokens + ~{snip_tokens} snippet-tokens ({mode_label} budget)]"
@@ -9967,17 +10420,20 @@ fn get_context_body(
             &assemble_context_body(entries, "\n", group_output),
             char_cap,
         );
-        let signals = build_context_signals_with_r2(
-            phase_b,
-            has_embed,
-            embed_warming,
-            embed_disabled,
-            embed_initialized,
-            knn_degraded,
-            overflow_msg.as_deref(),
-            seed_cap_msg,
-            multi_concept_note,
-            weak_match_note,
+        let signals = for_vcs(
+            store,
+            build_context_signals_with_r2(
+                phase_b,
+                has_embed,
+                embed_warming,
+                embed_disabled,
+                embed_initialized,
+                knn_degraded,
+                overflow_msg.as_deref(),
+                seed_cap_msg,
+                multi_concept_note,
+                weak_match_note,
+            ),
         );
         let footer = format!("[{n_nodes} nodes, ~{total_tokens} tokens]");
         if signals.is_empty() {
@@ -10202,6 +10658,17 @@ pub fn get_context_global(
     // sidecar, so `get_callers` and friends never pay for a model load. With a
     // single candidate the per-repo `[repo: ...]` header never applied, so it is
     // not reproduced here.
+    if repo.is_none() && multi_repo(repos) {
+        if let Some(result) = crate::federation::linked_context(
+            repos,
+            seed_query,
+            token_budget,
+            include_snippets,
+            snippet_budget,
+        ) {
+            return wrap_envelope(&sanitize_mcp_body_with_limit(&result, FIND_OUTPUT_LIMIT));
+        }
+    }
     let raw = if let Some(name) = repo {
         match resolve_repo_db_path(repos, name) {
             Some(db_path) => match SqliteStore::open_read_only(db_path) {
@@ -10223,20 +10690,42 @@ pub fn get_context_global(
             None => String::new(),
         }
     } else {
-        // Fan-out: rank repos by result size (token-rich responses first).
-        let mut candidates: Vec<(&str, &PathBuf)> =
-            repos.iter().map(|(k, v)| (k.as_str(), v)).collect();
-        candidates.retain(|(_, db)| db.exists());
-        let single = candidates.len() == 1;
-
-        let mut parts: Vec<(usize, String)> = Vec::new();
-        for (repo_name, db_path) in &candidates {
-            match SqliteStore::open_read_only(db_path) {
+        let mut candidates = Vec::new();
+        let mut skipped = Vec::new();
+        let live: Vec<_> = repos.iter().filter(|(_, db)| db.exists()).collect();
+        let single = live.len() == 1;
+        for (name, db) in live {
+            match SqliteStore::open_read_only(db) {
+                Ok(store) => {
+                    let exact = store
+                        .search_nodes_by_name_exact(seed_query)
+                        .map(|nodes| {
+                            nodes
+                                .iter()
+                                .filter(|n| crate::seed::is_named_by(n, seed_query))
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    candidates.push((exact, name, db));
+                }
+                Err(error) => {
+                    tracing::warn!(repo = %name, %error, "graph index unavailable");
+                    skipped.push(name.as_str());
+                }
+            }
+        }
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        let exact_count = candidates.iter().take_while(|c| c.0 > 0).count();
+        if exact_count > 0 {
+            candidates.truncate(exact_count);
+        }
+        let count = candidates.len().min(token_budget);
+        let mut answered = Vec::new();
+        let mut abstention = None;
+        for (_, name, db) in candidates.into_iter().take(count) {
+            match SqliteStore::open_read_only(db) {
                 Ok(mut store) => {
-                    // Lookup-only: a fan-out must never arm N sidecars for an
-                    // N-repo registry. A repo an earlier named query warmed keeps
-                    // its semantic lane; an unwarmed one stays lexical.
-                    crate::inject_cached_embed_hook(&mut store, db_path);
+                    crate::inject_cached_embed_hook(&mut store, db);
                     let result = get_context_raw(
                         &store,
                         seed_query,
@@ -10244,25 +10733,64 @@ pub fn get_context_global(
                         include_snippets,
                         snippet_budget,
                     );
-                    if !result.is_empty() {
-                        let count = result.len();
-                        let text = if single {
-                            result
-                        } else {
-                            format!("[repo: {}]\n{result}", repo_short_name(repo_name, repos))
-                        };
-                        parts.push((count, text));
+                    if result.contains("[note: no grounded match") {
+                        abstention.get_or_insert(result);
+                    } else if !result.is_empty() {
+                        answered.push((name, store, result));
                     }
                 }
-                Err(e) => tracing::warn!("failed to open {}: {e}", db_path.display()),
+                Err(error) => {
+                    tracing::warn!(repo = %name, %error, "graph index unavailable");
+                    skipped.push(name.as_str());
+                }
             }
         }
-        parts.sort_by_key(|b| std::cmp::Reverse(b.0));
-        parts
-            .into_iter()
-            .map(|(_, text)| text)
-            .collect::<Vec<_>>()
-            .join("\n\n")
+        // The budget is shared only by the repos that answered, in proportion
+        // to what each filled given all of it: a lone answer keeps the whole
+        // budget, and a small answer does not hold back half of it.
+        let filled: usize = answered.iter().map(|(_, _, r)| r.len()).sum();
+        let share = |budget: usize, used: usize| budget * used / filled.max(1);
+        let mut parts = Vec::new();
+        for (name, store, result) in answered.into_iter() {
+            let result = if result.len() == filled {
+                result
+            } else {
+                let used = result.len();
+                get_context_raw(
+                    &store,
+                    seed_query,
+                    share(token_budget, used),
+                    include_snippets,
+                    snippet_budget.map(|budget| share(budget, used)),
+                )
+            };
+            parts.push(if single {
+                result
+            } else {
+                format!("[repo: {}]\n{result}", repo_short_name(name, repos))
+            });
+        }
+        if parts.is_empty() {
+            if let Some(message) = abstention {
+                parts.push(message);
+            }
+        }
+        skipped.sort_unstable();
+        skipped.dedup();
+        if !skipped.is_empty() {
+            parts.insert(
+                0,
+                format!(
+                    "[note: this cross-repo answer is partial: unavailable repositories: {}]",
+                    skipped
+                        .iter()
+                        .map(|name| repo_short_name(name, repos))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            );
+        }
+        parts.join("\n\n")
     };
     wrap_envelope(&raw)
 }
@@ -10276,6 +10804,7 @@ const MAX_GRAPH_JSON_NODES: usize = 200;
 ///
 /// Query parameters shared by `get_graph_json` and `get_graph_json_global`.
 /// Keeps both function signatures under clippy's 7-argument limit.
+#[derive(Clone, Copy)]
 pub struct GraphJsonParams<'a> {
     pub query: &'a str,
     pub direction: &'a str,
@@ -10341,6 +10870,15 @@ fn provenance_allowed(filter: &str, provenance: &str) -> bool {
 /// Unlike prose tools, output is NOT sanitized — it is structured JSON consumed
 /// by the VS Code graph panel, not forwarded to an LLM as freetext.
 pub fn get_graph_json(store: &SqliteStore, params: &GraphJsonParams<'_>) -> String {
+    let head = LAUNCH_CWD.get().and_then(|cwd| git_short_head(cwd));
+    get_graph_json_at_head(store, params, head.as_deref())
+}
+
+fn get_graph_json_at_head(
+    store: &SqliteStore,
+    params: &GraphJsonParams<'_>,
+    head: Option<&str>,
+) -> String {
     let GraphJsonParams {
         query,
         direction,
@@ -10351,6 +10889,12 @@ pub fn get_graph_json(store: &SqliteStore, params: &GraphJsonParams<'_>) -> Stri
         path_prefix,
         provenance,
     } = params;
+    if *mode == "file-symbols" {
+        if crate::sanitize::validate_mcp_file_arg(query).is_err() {
+            return "{}".to_string();
+        }
+        return file_symbol_graph(store, query, provenance, *token_budget);
+    }
     if !matches!(*mode, "" | "overview") {
         tracing::warn!("get_graph_json rejected unknown mode: {mode}");
         return "{}".to_string();
@@ -10377,9 +10921,6 @@ pub fn get_graph_json(store: &SqliteStore, params: &GraphJsonParams<'_>) -> Stri
         }
     }
     let depth = (*depth).clamp(1, 4);
-    // #645 WS-D: single-repo stdio server — the caller's checkout IS this repo,
-    // so the launch cwd's HEAD is the correct drift comparand.
-    let head = LAUNCH_CWD.get().and_then(|cwd| git_short_head(cwd));
     get_graph_json_raw(
         store,
         query,
@@ -10388,7 +10929,7 @@ pub fn get_graph_json(store: &SqliteStore, params: &GraphJsonParams<'_>) -> Stri
         kind_filter,
         *token_budget,
         provenance,
-        head.as_deref(),
+        head,
     )
 }
 
@@ -10484,10 +11025,10 @@ fn overview_graph(
     provenance: &str,
     token_budget: usize,
 ) -> String {
-    let file_nodes = match store.nodes_by_kind("file") {
+    let file_nodes = match store.node_paths_by_kind("file") {
         Ok(n) => n,
         Err(e) => {
-            tracing::warn!("overview_graph: nodes_by_kind error: {e}");
+            tracing::warn!("overview_graph: node_paths_by_kind error: {e}");
             return r#"{"nodes":[],"edges":[]}"#.to_string();
         }
     };
@@ -10504,18 +11045,30 @@ fn overview_graph(
         };
         repo_overview_graph(&file_nodes, &pairs, token_budget)
     } else {
-        // #1054: the package drill labels every edge "imports", so it must be fed
-        // import-resolution pairs only. `resolved_dep_pairs` also folds in `ref/call`
+        // #1054: the package drill must be fed import-resolution pairs, not
+        // `resolved_dep_pairs(provenance)`, which also folds in tree-sitter `ref/call`
         // edges, and a Phase A bare-name call collision (e.g. `settle()` resolving to
         // `bench/*.mjs:settle`) then surfaced as a ghost "imports" edge to pkg:bench.
-        let pairs = match store.file_import_pairs(provenance) {
+        let imports = match store.file_import_pairs(provenance) {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!("overview_graph: file_import_pairs error: {e}");
                 vec![]
             }
         };
-        package_drill_graph(&file_nodes, &pairs, path_prefix, token_budget)
+        // Rust files link through calls, not imports that resolve to a file, so
+        // imports alone left a crate's drill with no edges at all. Compiler-resolved
+        // calls are added; the bare-name tree-sitter ones stay out, as above.
+        let mut calls = Vec::new();
+        for source in ["lsif", "scip"] {
+            if provenance_allowed(provenance, source) {
+                match store.resolved_dep_pairs(source) {
+                    Ok(p) => calls.extend(p),
+                    Err(e) => tracing::warn!("overview_graph: resolved_dep_pairs error: {e}"),
+                }
+            }
+        }
+        package_drill_graph(&file_nodes, &imports, &calls, path_prefix, token_budget)
     }
 }
 
@@ -10526,7 +11079,7 @@ fn overview_graph(
 /// `crates` self-edge. Nodes carry `dependents` so renderers can rank by it.
 // O(F + P) where F = file nodes, P = resolved pairs
 fn repo_overview_graph(
-    file_nodes: &[travsr_core::Node],
+    file_nodes: &[String],
     pairs: &[(String, String)],
     token_budget: usize,
 ) -> String {
@@ -10534,19 +11087,23 @@ fn repo_overview_graph(
 
     let mut file_paths: HashSet<String> = HashSet::new();
     for node in file_nodes {
-        if repo_map_is_local_path(&node.vname.path) {
-            file_paths.insert(node.vname.path.clone());
+        if repo_map_is_local_path(node) {
+            file_paths.insert(node.clone());
         }
     }
     let regions = repo_regions(&file_paths);
 
+    let region_by_path: HashMap<_, _> = file_paths
+        .iter()
+        .map(|path| (path.as_str(), repo_map_region_of(path, &regions)))
+        .collect();
     let mut region_files: BTreeMap<String, u32> = BTreeMap::new();
     for node in file_nodes {
-        if !repo_map_is_local_path(&node.vname.path) {
+        if !repo_map_is_local_path(node) {
             continue;
         }
         *region_files
-            .entry(repo_map_region_of(&node.vname.path, &regions))
+            .entry(region_by_path[node.as_str()].clone())
             .or_default() += 1;
     }
 
@@ -10561,8 +11118,14 @@ fn repo_overview_graph(
         if !repo_map_is_local_path(src_path) || !repo_map_is_local_path(dst_path) {
             continue;
         }
-        let src_r = repo_map_region_of(src_path, &regions);
-        let dst_r = repo_map_region_of(dst_path, &regions);
+        let src_r = region_by_path
+            .get(src_path.as_str())
+            .cloned()
+            .unwrap_or_else(|| repo_map_region_of(src_path, &regions));
+        let dst_r = region_by_path
+            .get(dst_path.as_str())
+            .cloned()
+            .unwrap_or_else(|| repo_map_region_of(dst_path, &regions));
         if src_r != dst_r && known.contains(&src_r) && known.contains(&dst_r) {
             *cross.entry((src_r, dst_r)).or_default() += 1;
         }
@@ -10629,12 +11192,69 @@ fn repo_overview_graph(
     }
 }
 
+/// Indexed definitions and their directed relationships within an exact file.
+fn file_symbol_graph(store: &SqliteStore, path: &str, provenance: &str, budget: usize) -> String {
+    let Ok(mut definitions) = store.nodes_at_path(path) else {
+        return serde_json::json!({"nodes": [], "edges": [], "partial": true}).to_string();
+    };
+    definitions.retain(|n| n.line.is_some() && !matches!(n.kind.as_str(), "file" | "import"));
+    definitions.sort_by_key(|n| (n.line, n.id.0));
+    let mut seen = HashSet::new();
+    definitions.retain(|n| seen.insert(node_json_id(n)));
+    let capped = definitions.len() > MAX_GRAPH_JSON_NODES;
+    definitions.truncate(MAX_GRAPH_JSON_NODES);
+    let ids: HashMap<_, _> = definitions
+        .iter()
+        .map(|n| (n.id, node_json_id(n)))
+        .collect();
+    let mut nodes: Vec<_> = definitions
+        .iter()
+        .map(|n| {
+            serde_json::json!({
+                "id": node_json_id(n), "node_id": n.id.0.to_string(), "label": node_json_label(n),
+                "signature": n.vname.signature, "kind": n.kind, "path": n.vname.path, "line": n.line
+            })
+        })
+        .collect();
+    let mut edges = Vec::new();
+    for node in &definitions {
+        if let Ok(next) = crate::query::next_edges(
+            store,
+            node.id,
+            crate::query::QueryDirection::Deps,
+            crate::query::QueryEdgeMode::All,
+            true,
+        ) {
+            for (kind, target, _, _, source) in next {
+                if let Some(id) = ids.get(&target) {
+                    if provenance_allowed(provenance, &source) {
+                        let mut edge = serde_json::json!({
+                            "source": ids[&node.id], "target": id,
+                            "kind": edge_kind_str(&kind), "provenance": source
+                        });
+                        if kind == travsr_core::EdgeKind::RefCall {
+                            edge["call_lines"] = serde_json::json!(store
+                                .edge_call_site_lines(node.id, target, 20)
+                                .unwrap_or_default());
+                        }
+                        edges.push(edge);
+                    }
+                }
+            }
+        }
+    }
+    let truncated = apply_overview_budget(&mut nodes, &mut edges, budget, 64);
+    serde_json::json!({"nodes": nodes, "edges": edges, "truncated": capped || truncated})
+        .to_string()
+}
+
 /// File-level drill into a package: emit file nodes inside `path_prefix` plus ghost-port
 /// package nodes for any cross-boundary import targets.
 // O(F + P) where F = file nodes, P = import pairs
 fn package_drill_graph(
-    file_nodes: &[travsr_core::Node],
-    pairs: &[(String, String)],
+    file_nodes: &[String],
+    imports: &[(String, String)],
+    calls: &[(String, String)],
     path_prefix: &str,
     token_budget: usize,
 ) -> String {
@@ -10642,8 +11262,14 @@ fn package_drill_graph(
 
     let prefix_paths: HashSet<&str> = file_nodes
         .iter()
-        .filter(|n| n.vname.path.starts_with(path_prefix))
-        .map(|n| n.vname.path.as_str())
+        .filter(|n| {
+            if matches!(path_prefix, "(root)" | "(root)/") {
+                !n.contains('/')
+            } else {
+                n.starts_with(path_prefix)
+            }
+        })
+        .map(|n| n.as_str())
         .collect();
 
     if prefix_paths.is_empty() {
@@ -10673,9 +11299,15 @@ fn package_drill_graph(
     let mut edges_out: Vec<serde_json::Value> = Vec::new();
     let mut edge_seen: HashSet<(String, String)> = HashSet::new();
 
-    for (src_path, dst_path) in pairs {
+    // One edge per file pair: imports go first, so a pair linked by both an
+    // import and a call keeps "imports" and its link is not counted twice.
+    let tagged = imports
+        .iter()
+        .map(|p| (p, "imports"))
+        .chain(calls.iter().map(|p| (p, "calls")));
+    for ((src_path, dst_path), kind) in tagged {
         // src must be inside the prefix (src_path may be a function path — check prefix match)
-        if !src_path.starts_with(path_prefix) {
+        if !prefix_paths.contains(src_path.as_str()) {
             continue;
         }
         // Resolve src to the nearest file in prefix_paths (take the path directly if present,
@@ -10695,7 +11327,7 @@ fn package_drill_graph(
                 edges_out.push(serde_json::json!({
                     "source": format!("file:{src_file}"),
                     "target": format!("file:{dst_path}"),
-                    "kind":   "imports",
+                    "kind":   kind,
                 }));
             }
         } else {
@@ -10722,7 +11354,7 @@ fn package_drill_graph(
                 edges_out.push(serde_json::json!({
                     "source": format!("file:{src_file}"),
                     "target": ghost_id,
-                    "kind":   "imports",
+                    "kind":   kind,
                 }));
             }
         }
@@ -11019,6 +11651,7 @@ fn get_graph_json_raw(
         };
         let mut node_obj = serde_json::json!({
             "id":      json_id,
+            "node_id": node.id.0.to_string(),
             "label":   node_json_label(&node),
             "kind":    node.kind,
             "path":    node.vname.path,
@@ -11321,238 +11954,299 @@ fn get_graph_json_raw(
     }
 }
 
-/// Global variant of `get_graph_json` — merges subgraphs across repos, deduping by node id.
+/// Return a scoped graph or a repository-qualified aggregate.
 pub fn get_graph_json_global(
-    repos: &HashMap<String, PathBuf>,
+    catalog: &impl travsr_store::federation::CatalogView,
     repo: Option<&str>,
     params: &GraphJsonParams<'_>,
 ) -> String {
-    let GraphJsonParams {
-        query,
-        direction,
-        depth,
-        kind_filter,
-        token_budget,
-        mode,
-        path_prefix,
-        provenance,
-    } = params;
-    if *mode == "overview" {
-        if !path_prefix.is_empty() {
-            if let Err(reason) = validate_mcp_arg(path_prefix) {
-                tracing::warn!("get_graph_json_global rejected invalid path_prefix: {reason}");
-                return "{}".to_string();
-            }
-        }
-        // Overview mode: run per-repo and merge package tiles
-        return get_graph_json_global_overview(repos, repo, path_prefix, provenance, *token_budget);
+    let repos = catalog.paths();
+    if params.mode == "repositories" {
+        let mut graph = if let Some(name) = repo {
+            let selected = repos
+                .get(name)
+                .zip(catalog.repository_id(name))
+                .map(|(db, id)| (name.to_owned(), db.clone(), id));
+            crate::federation::repository_graph(
+                &travsr_store::federation::RepositoryCatalog::from_entries(selected),
+            )
+        } else {
+            crate::federation::repository_graph(catalog)
+        };
+        let mut nodes = graph["nodes"].as_array().cloned().unwrap_or_default();
+        let mut edges = graph["edges"].as_array().cloned().unwrap_or_default();
+        let capped = nodes.len() > MAX_GRAPH_JSON_NODES;
+        nodes.truncate(MAX_GRAPH_JSON_NODES);
+        let ids: HashSet<_> = nodes.iter().filter_map(|n| n["id"].as_str()).collect();
+        edges.retain(|e| {
+            ids.contains(e["source"].as_str().unwrap_or(""))
+                && ids.contains(e["target"].as_str().unwrap_or(""))
+        });
+        graph["nodes"] = serde_json::json!([]);
+        graph["edges"] = serde_json::json!([]);
+        let header = graph.to_string().len() + 64;
+        let budget = apply_overview_budget(&mut nodes, &mut edges, params.token_budget, header);
+        graph["nodes"] = serde_json::json!(nodes);
+        graph["edges"] = serde_json::json!(edges);
+        graph["truncated"] = serde_json::json!(capped || budget);
+        return graph.to_string();
     }
-    if !(query.is_empty() && *kind_filter == "file") {
-        if let Err(reason) = validate_mcp_arg(query) {
-            tracing::warn!("get_graph_json_global rejected invalid arg: {reason}");
-            return "{}".to_string();
+    let overview = matches!(params.mode, "overview" | "file-symbols");
+    if let Some(name) =
+        repo.filter(|_| overview || !multi_repo(repos) || params.kind_filter == "file")
+    {
+        if crate::sanitize::validate_mcp_repo_key_arg(name).is_err() {
+            return "{}".to_owned();
         }
-    }
-    let depth = (*depth).clamp(1, 4);
-
-    let candidates: Vec<(&str, &PathBuf)> = match repo {
-        Some(name) => {
-            // #1145: registry keys are absolute repo roots, which
-            // `validate_mcp_arg` rejects. Same validator as `collect_global`.
-            if let Err(reason) = crate::sanitize::validate_mcp_repo_key_arg(name) {
-                tracing::warn!("get_graph_json_global rejected invalid repo arg: {reason}");
-                return "{}".to_string();
-            }
-            match repos.get_key_value(name) {
-                Some((k, v)) => vec![(k.as_str(), v)],
-                None => {
-                    tracing::warn!("repo '{name}' not found in registry");
-                    return r#"{"nodes":[],"edges":[]}"#.to_string();
-                }
-            }
-        }
-        None => repos.iter().map(|(k, v)| (k.as_str(), v)).collect(),
-    };
-
-    let mut all_nodes: Vec<serde_json::Value> = Vec::new();
-    let mut all_edges: Vec<serde_json::Value> = Vec::new();
-    let mut seen_node_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut seen_edge_keys: std::collections::HashSet<(String, String)> =
-        std::collections::HashSet::new();
-    // #617: union of per-repo degraded-state signals, deduped.
-    let mut all_signals: Vec<serde_json::Value> = Vec::new();
-    let mut seen_signals: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // #1145: `coverage` describes one repo, so it is kept only when exactly
-    // one repo answers (always, with `repo` set), as in single-repo mode.
-    let mut coverages: Vec<serde_json::Value> = Vec::new();
-
-    for (_repo_name, db_path) in candidates {
-        if !db_path.exists() {
-            continue;
-        }
-        match SqliteStore::open_read_only(db_path) {
-            Ok(store) => {
-                // #645 WS-D: per-repo drift signal reads *this* repo's own HEAD,
-                // not the global LAUNCH_CWD (the caller's one workspace).
-                let head = repo_head_from_registry_path(db_path);
-                let raw = get_graph_json_raw(
-                    &store,
-                    query,
-                    direction,
-                    depth,
-                    kind_filter,
-                    0,
-                    provenance,
-                    head.as_deref(),
-                );
-                let parsed: serde_json::Value = match serde_json::from_str(&raw) {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                };
-                if parsed["nodes"].as_array().is_some_and(|n| !n.is_empty()) {
-                    coverages.push(parsed["coverage"].clone());
-                }
-                for node in parsed["nodes"].as_array().into_iter().flatten() {
-                    let id = node["id"].as_str().unwrap_or("").to_string();
-                    if !id.is_empty() && seen_node_ids.insert(id) {
-                        all_nodes.push(node.clone());
-                    }
-                }
-                for edge in parsed["edges"].as_array().into_iter().flatten() {
-                    let src = edge["source"].as_str().unwrap_or("").to_string();
-                    let tgt = edge["target"].as_str().unwrap_or("").to_string();
-                    if !src.is_empty() && seen_edge_keys.insert((src, tgt)) {
-                        all_edges.push(edge.clone());
-                    }
-                }
-                for signal in parsed["signals"].as_array().into_iter().flatten() {
-                    if let Some(text) = signal.as_str() {
-                        if seen_signals.insert(text.to_string()) {
-                            all_signals.push(signal.clone());
-                        }
-                    }
-                }
-            }
-            Err(e) => tracing::warn!("failed to open {}: {e}", db_path.display()),
-        }
-    }
-
-    let mut out = serde_json::json!({
-        "nodes": all_nodes,
-        "edges": all_edges,
-    });
-    if !all_signals.is_empty() {
-        out["signals"] = serde_json::Value::Array(all_signals);
-    }
-    if let [coverage] = coverages.as_slice() {
-        out["coverage"] = coverage.clone();
-    }
-    match serde_json::to_string(&out) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!("get_graph_json_global serialization error: {e}");
-            "{}".to_string()
-        }
-    }
-}
-
-/// Merge overview graphs across repos for the global (SSE) session.
-fn get_graph_json_global_overview(
-    repos: &HashMap<String, PathBuf>,
-    repo: Option<&str>,
-    path_prefix: &str,
-    provenance: &str,
-    token_budget: usize,
-) -> String {
-    use std::collections::HashMap as HMap;
-
-    let candidates: Vec<(&str, &PathBuf)> = match repo {
-        Some(name) => match repos.get_key_value(name) {
-            Some((k, v)) => vec![(k.as_str(), v)],
-            None => {
-                tracing::warn!("get_graph_json_global_overview: repo '{name}' not found");
-                return r#"{"nodes":[],"edges":[],"mode":"overview"}"#.to_string();
-            }
-        },
-        None => repos.iter().map(|(k, v)| (k.as_str(), v)).collect(),
-    };
-
-    let mut merged_nodes: HMap<String, serde_json::Value> = HMap::new();
-    let mut merged_edges: HMap<(String, String), u32> = HMap::new();
-
-    for (_repo_name, db_path) in candidates {
-        if !db_path.exists() {
-            continue;
-        }
-        match SqliteStore::open_read_only(db_path) {
-            Ok(store) => {
-                // Request each repo's subgraph unbounded; the budget is applied
-                // once to the merged graph below (matches the symbol path above,
-                // which passes 0 for the per-repo budget).
-                let raw = overview_graph(&store, path_prefix, provenance, 0);
-                let parsed: serde_json::Value = match serde_json::from_str(&raw) {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                };
-                for node in parsed["nodes"].as_array().into_iter().flatten() {
-                    let id = node["id"].as_str().unwrap_or("").to_string();
-                    merged_nodes.entry(id).or_insert_with(|| node.clone());
-                }
-                for edge in parsed["edges"].as_array().into_iter().flatten() {
-                    let src = edge["source"].as_str().unwrap_or("").to_string();
-                    let tgt = edge["target"].as_str().unwrap_or("").to_string();
-                    let count = edge["count"].as_u64().unwrap_or(1) as u32;
-                    *merged_edges.entry((src, tgt)).or_default() += count;
-                }
-            }
-            Err(e) => tracing::warn!("get_graph_json_global_overview: open error: {e}"),
-        }
-    }
-
-    // Order nodes by `dependents` descending (tie broken by id for a stable cut)
-    // so the trim below keeps the most depended-on tiles. Ghost/file nodes from a
-    // drill carry no `dependents`, so they fall back to the deterministic id sort.
-    let mut nodes_out: Vec<serde_json::Value> = merged_nodes.into_values().collect();
-    nodes_out.sort_by(|a, b| {
-        b["dependents"]
-            .as_u64()
-            .cmp(&a["dependents"].as_u64())
-            .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
-    });
-    let mut edges_out: Vec<serde_json::Value> = merged_edges
-        .iter()
-        .map(|((src, tgt), count)| {
+        let unavailable = || {
             serde_json::json!({
-                "source": src,
-                "target": tgt,
-                "kind":   "imports",
-                "count":  count,
+                "nodes": [], "edges": [], "partial": true, "unavailable_repositories": [name]
             })
-        })
-        .collect();
-
-    // #1054: honour token_budget on the merged graph. The per-repo subgraphs are
-    // requested unbounded (0 above) and trimmed once here, after the merge, so the
-    // budget bounds the combined result rather than each repo independently.
-    let truncated_by_budget =
-        apply_overview_budget(&mut nodes_out, &mut edges_out, token_budget, 48);
-
-    let mut out = serde_json::json!({
-        "nodes": nodes_out,
-        "edges": edges_out,
-        "mode":  "overview",
-    });
-    if token_budget > 0 {
-        out["token_budget"] = serde_json::json!(token_budget);
-        out["truncated_by_budget"] = serde_json::json!(truncated_by_budget);
+            .to_string()
+        };
+        return match repos.get(name) {
+            Some(db) => match SqliteStore::open_read_only(db) {
+                Ok(store) => get_graph_json_at_head(
+                    &store,
+                    params,
+                    repo_head_from_registry_path(db).as_deref(),
+                ),
+                Err(error) => {
+                    tracing::warn!(repo = %name, %error, "graph index unavailable");
+                    unavailable()
+                }
+            },
+            None => unavailable(),
+        };
     }
-    match serde_json::to_string(&out) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!("get_graph_json_global_overview serialization error: {e}");
-            "{}".to_string()
+    let mut candidates: Vec<_> = repos
+        .iter()
+        .filter(|(name, db)| repo.map_or(true, |selected| selected == name.as_str()) && db.exists())
+        .collect();
+    candidates.sort_by_key(|(name, _)| *name);
+    let mut seen_repos = HashSet::new();
+    let mut nodes = Vec::new();
+    let mut edges = Vec::new();
+    let mut signals = Vec::new();
+    let mut coverage = Vec::new();
+    let mut unavailable = Vec::new();
+    let mut truncated = false;
+    for (name, db) in candidates {
+        let repository = catalog
+            .repository_id(name)
+            .unwrap_or_else(|| travsr_store::federation::RepositoryId::local(db));
+        if !seen_repos.insert(repository.clone()) {
+            continue;
+        }
+        let store = match SqliteStore::open_read_only(db) {
+            Ok(store) => store,
+            Err(error) => {
+                tracing::warn!(repo = %name, %error, "graph index unavailable");
+                unavailable.push(name);
+                continue;
+            }
+        };
+        let local = GraphJsonParams {
+            token_budget: 0,
+            ..*params
+        };
+        let raw =
+            get_graph_json_at_head(&store, &local, repo_head_from_registry_path(db).as_deref());
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            unavailable.push(name);
+            continue;
+        };
+        if !parsed["nodes"].is_array() || !parsed["edges"].is_array() {
+            unavailable.push(name);
+            continue;
+        }
+        truncated |= parsed["truncated"].as_bool().unwrap_or(false);
+        let mut ids = HashMap::new();
+        for mut node in parsed["nodes"].as_array().into_iter().flatten().cloned() {
+            let Some(id) = node["id"].as_str() else {
+                continue;
+            };
+            let qualified = repository.qualify(node["node_id"].as_str().unwrap_or(id));
+            ids.insert(id.to_owned(), qualified.clone());
+            node["id"] = serde_json::json!(qualified);
+            node["repo"] = serde_json::json!(name);
+            node["repository_id"] = serde_json::json!(repository.as_str());
+            nodes.push(node);
+        }
+        for mut edge in parsed["edges"].as_array().into_iter().flatten().cloned() {
+            let (Some(source), Some(target)) = (
+                edge["source"].as_str().and_then(|id| ids.get(id)),
+                edge["target"].as_str().and_then(|id| ids.get(id)),
+            ) else {
+                continue;
+            };
+            edge["source"] = serde_json::json!(source);
+            edge["target"] = serde_json::json!(target);
+            edges.push(edge);
+        }
+        if !ids.is_empty() && !parsed["coverage"].is_null() {
+            coverage.push(serde_json::json!({"repo": name, "coverage": parsed["coverage"]}));
+        }
+        for signal in parsed["signals"].as_array().into_iter().flatten() {
+            signals.push(serde_json::json!(format!(
+                "[{}] {}",
+                repo_short_name(name, repos),
+                signal.as_str().unwrap_or("")
+            )));
         }
     }
+    if !overview
+        && params.kind_filter.is_empty()
+        && !nodes.is_empty()
+        && multi_repo(repos)
+        && provenance_allowed(params.provenance, "lsif")
+    {
+        let graph = crate::federation::SemanticGraph::open(catalog);
+        for repo in &graph.unavailable {
+            if let Some((name, _)) = repos.get_key_value(repo) {
+                unavailable.push(name);
+            }
+            signals.push(serde_json::json!(format!(
+                "[{}] external reference coverage incomplete or stale",
+                repo_short_name(repo, repos)
+            )));
+        }
+        let mut scores: HashMap<String, f64> = nodes
+            .iter()
+            .filter_map(|n| Some((n["id"].as_str()?.to_owned(), n["score"].as_f64()?)))
+            .collect();
+        let minimum_score = 0.7_f64.powi(i32::from(params.depth.clamp(1, 4) - 1));
+        for _ in 0..params.depth.clamp(1, 4) {
+            let mut added = false;
+            for reference in graph.references.iter().filter(|r| r.is_call) {
+                let source = reference
+                    .source
+                    .repository
+                    .qualify(&reference.source.node.0.to_string());
+                let target = reference
+                    .target
+                    .repository
+                    .qualify(&reference.target.node.0.to_string());
+                let pairs = [
+                    (
+                        &source,
+                        &target,
+                        &reference.target,
+                        params.direction != "callers",
+                    ),
+                    (
+                        &target,
+                        &source,
+                        &reference.source,
+                        params.direction != "deps",
+                    ),
+                ];
+                for (from, to, endpoint, enabled) in pairs {
+                    if !enabled || scores.contains_key(to) || nodes.len() >= MAX_GRAPH_JSON_NODES {
+                        continue;
+                    }
+                    let Some(score) = scores
+                        .get(from)
+                        .copied()
+                        .filter(|score| *score + 0.001 >= minimum_score)
+                    else {
+                        continue;
+                    };
+                    if let Some((repo, node)) = graph.node(endpoint) {
+                        let score = score * 0.7;
+                        nodes.push(serde_json::json!({
+                            "id": to,
+                            "node_id": node.id.0.to_string(),
+                            "repo": repo,
+                            "repository_id": endpoint.repository.as_str(),
+                            "label": node_json_label(&node),
+                            "signature": node.vname.signature,
+                            "kind": node.kind,
+                            "path": node.vname.path,
+                            "line": node.line,
+                            "package": node.package,
+                            "score": score
+                        }));
+                        scores.insert(to.clone(), score);
+                        added = true;
+                    }
+                }
+                if scores.contains_key(&source) && scores.contains_key(&target) {
+                    edges.push(serde_json::json!({
+                        "source": source,
+                        "target": target,
+                        "kind": "calls",
+                        "provenance": "lsif",
+                        "cross_repository": true
+                    }));
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+    }
+    if overview {
+        nodes.sort_by(|a, b| {
+            b["dependents"]
+                .as_u64()
+                .cmp(&a["dependents"].as_u64())
+                .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
+        });
+    } else {
+        nodes.sort_by(|a, b| {
+            b["score"]
+                .as_f64()
+                .unwrap_or(0.0)
+                .total_cmp(&a["score"].as_f64().unwrap_or(0.0))
+                .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
+        });
+    }
+    truncated |= nodes.len() > MAX_GRAPH_JSON_NODES;
+    nodes.truncate(MAX_GRAPH_JSON_NODES);
+    let retained: HashSet<_> = nodes.iter().filter_map(|n| n["id"].as_str()).collect();
+    edges.retain(|e| {
+        retained.contains(e["source"].as_str().unwrap_or(""))
+            && retained.contains(e["target"].as_str().unwrap_or(""))
+    });
+    edges.sort_by_cached_key(|e| e.to_string());
+    edges.dedup();
+    let mut out = serde_json::json!({"nodes": [], "edges": []});
+    if overview {
+        out["mode"] = serde_json::json!("overview");
+    }
+    if let [one] = coverage.as_slice() {
+        out["coverage"] = one["coverage"].clone();
+    }
+    if !coverage.is_empty() {
+        out["repository_coverage"] = serde_json::json!(coverage);
+    }
+    if !signals.is_empty() {
+        out["signals"] = serde_json::json!(signals);
+    }
+    unavailable.sort();
+    unavailable.dedup();
+    if !unavailable.is_empty() {
+        out["partial"] = serde_json::json!(true);
+        out["unavailable_repositories"] = serde_json::json!(unavailable);
+    }
+    if truncated {
+        out["truncated"] = serde_json::json!(true);
+        out["max_nodes"] = serde_json::json!(MAX_GRAPH_JSON_NODES);
+    }
+    if params.token_budget > 0 {
+        out["token_budget"] = serde_json::json!(params.token_budget);
+        let header = out.to_string().len() + 32;
+        out["truncated_by_budget"] = serde_json::json!(apply_overview_budget(
+            &mut nodes,
+            &mut edges,
+            params.token_budget,
+            header
+        ));
+    }
+    out["nodes"] = serde_json::json!(nodes);
+    out["edges"] = serde_json::json!(edges);
+    out.to_string()
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -12232,6 +12926,42 @@ mod tests {
         db_path
     }
 
+    /// #1002: a repo with the one exact definition ranks above a repo with
+    /// more, fuzzier matches.
+    #[test]
+    fn search_symbol_global_fanout_ranks_an_exact_definition_first() {
+        use travsr_core::{Node, VName};
+        let fuzzy_dir = tempfile::tempdir().unwrap();
+        let exact_dir = tempfile::tempdir().unwrap();
+        let fuzzy = seed_fanout_repo(fuzzy_dir.path(), 9);
+        let exact = exact_dir.path().join("graph.db");
+        travsr_store::SqliteStore::open(&exact)
+            .unwrap()
+            .put_node(&Node::new(
+                VName::new("", "", "src/widget.rs", "rust", "struct:Widget"),
+                "struct",
+            ))
+            .unwrap();
+        let repos: HashMap<String, PathBuf> = [
+            ("a-fuzzy".to_string(), fuzzy),
+            ("b-exact".to_string(), exact),
+        ]
+        .into();
+        let out = search_symbol_global(&repos, "Widget", None, false);
+        let pos = |repo: &str| out.find(&format!("[{repo}]")).unwrap_or(usize::MAX);
+        assert!(pos("b-exact") < pos("a-fuzzy"), "{out}");
+    }
+
+    /// A qualified query (`Owner.name`) is exact on the whole name, not only on
+    /// the last segment.
+    #[test]
+    fn names_exactly_matches_a_qualified_name() {
+        let line = "method:SqliteStore.open (method) @ src/lib.rs:10";
+        assert!(names_exactly(line, "open"));
+        assert!(names_exactly(line, "SqliteStore.open"));
+        assert!(!names_exactly(line, "SqliteStore"));
+    }
+
     #[test]
     fn search_symbol_global_fanout_ranks_by_match_count_and_is_deterministic() {
         // #893 B3: identical input must produce an identical answer, and the
@@ -12342,6 +13072,57 @@ mod tests {
             result.contains("badrepo"),
             "the skipped repo must be named in the payload, got: {result}"
         );
+    }
+
+    /// A registry entry whose graph.db is gone (a deleted checkout, a test temp
+    /// dir) is not a repo the fan-out could not open: one live repo next to it
+    /// answers as the only repo, with no partial note and no `[repo]` prefix.
+    #[test]
+    fn global_fanouts_leave_out_entries_whose_index_is_gone() {
+        let good_dir = tempfile::tempdir().unwrap();
+        let good = seed_fanout_repo(good_dir.path(), 3);
+        let repos: HashMap<String, PathBuf> = [
+            ("goodrepo".to_string(), good),
+            (
+                "gonerepo".to_string(),
+                good_dir.path().join("gone/graph.db"),
+            ),
+        ]
+        .into();
+        for (tool, out) in [
+            ("get_repo_map", get_repo_map_global(&repos, None)),
+            (
+                "search_symbol",
+                search_symbol_global(&repos, "Widget", None, false),
+            ),
+        ] {
+            assert!(out.contains("Widget0"), "{tool} must answer, got: {out}");
+            assert!(
+                !out.contains("gonerepo"),
+                "{tool} named the gone entry: {out}"
+            );
+            assert!(
+                !out.contains("[goodrepo]"),
+                "{tool} prefixed one repo: {out}"
+            );
+        }
+    }
+
+    /// get_context's partial note names a skipped repo by the short label its
+    /// `[repo: ...]` rows use, not by the registry's full path.
+    #[test]
+    fn get_context_partial_note_uses_short_labels() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("goodrepo")).unwrap();
+        let good = seed_fanout_repo(&tmp.path().join("goodrepo"), 3);
+        let bad = tmp.path().join("badrepo/graph.db");
+        std::fs::create_dir_all(bad.parent().unwrap()).unwrap();
+        std::fs::write(&bad, b"this is not a sqlite database").unwrap();
+        let key = |db: &PathBuf| db.parent().unwrap().to_string_lossy().into_owned();
+        let repos: HashMap<String, PathBuf> = [(key(&good), good), (key(&bad), bad)].into();
+        let out = get_context_global(&repos, "Widget0", 2000, None, false, None);
+        assert!(out.contains("unavailable repositories: badrepo]"), "{out}");
+        assert!(!out.contains(&tmp.path().display().to_string()), "{out}");
     }
 
     #[test]
@@ -13104,6 +13885,38 @@ mod tests {
             2,
             "one edge → two call sites: {result}"
         );
+    }
+
+    /// One caller with many recorded sites renders at most 50 rows, so it
+    /// cannot push the other callers past the row cap.
+    #[test]
+    fn get_callers_caps_recorded_sites_per_caller() {
+        use travsr_core::{Edge, EdgeKind, Node, VName};
+        let callee = Node::new(VName::new("", "", "lib.rs", "rust", "fn:hub"), "function");
+        let noisy = Node::new(
+            VName::new("", "", "noisy.rs", "rust", "fn:noisy"),
+            "function",
+        );
+        let quiet = Node::new(
+            VName::new("", "", "quiet.rs", "rust", "fn:quiet"),
+            "function",
+        );
+        let mut store = travsr_store::SqliteStore::open_in_memory().unwrap();
+        for node in [&callee, &noisy, &quiet] {
+            store.put_node(node).unwrap();
+        }
+        for caller in [&noisy, &quiet] {
+            store
+                .put_edge(&Edge::new(caller.id, callee.id, EdgeKind::RefCall))
+                .unwrap();
+        }
+        let mut sites: Vec<_> = (1..=600).map(|l| (noisy.id, callee.id, l, None)).collect();
+        sites.push((quiet.id, callee.id, 7, None));
+        store.record_edge_sites(&sites).unwrap();
+
+        let result = get_callers(&store, "hub", None);
+        assert_eq!(result.matches("noisy.rs:").count(), 50, "{result}");
+        assert!(result.contains("quiet.rs:7"), "{result}");
     }
 
     /// A recorded occurrence suppresses the textual re-scan for that edge.
@@ -14353,6 +15166,8 @@ mod tests {
                         "db_path": home.path().join("deleted/graph.db"),
                         "indexed_at": 1_700_000_000u64
                     },
+                    "/repos/team-a/api": { "db_path": home.path().join("a/graph.db") },
+                    "/repos/team-b/api": { "db_path": home.path().join("b/graph.db") },
                 }
             })
             .to_string(),
@@ -14377,6 +15192,8 @@ mod tests {
         assert_eq!(status("present"), "1|indexed");
         assert_eq!(status("never"), "0|not_indexed");
         assert_eq!(status("deleted"), "0|index_missing");
+        assert_eq!(status("team-a/api"), "0|not_indexed");
+        assert_eq!(status("team-b/api"), "0|not_indexed");
     }
 
     // ── transitive dependencies unit test ────────────────────────────────────
@@ -14805,6 +15622,42 @@ mod tests {
     }
 
     #[test]
+    fn architecture_root_and_exact_file_drill() {
+        use travsr_core::{Node, VName};
+        let mut store = make_file_graph_store();
+        let root = Node::new(VName::new("", "", "main.rs", "rust", "main.rs"), "file");
+        let entry = Node::new(
+            VName::new("", "", "main.rs", "rust", "fn:entry"),
+            "function",
+        )
+        .with_line(1);
+        store.put_node(&root).unwrap();
+        store.put_node(&entry).unwrap();
+        let root_graph: serde_json::Value = serde_json::from_str(&get_graph_json(
+            &store,
+            &GraphJsonParams {
+                mode: "overview",
+                path_prefix: "(root)",
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        assert_eq!(root_graph["nodes"].as_array().unwrap().len(), 1);
+        assert_eq!(root_graph["nodes"][0]["path"], "main.rs");
+        let symbols: serde_json::Value = serde_json::from_str(&get_graph_json(
+            &store,
+            &GraphJsonParams {
+                mode: "file-symbols",
+                query: "main.rs",
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        assert_eq!(symbols["nodes"].as_array().unwrap().len(), 1);
+        assert_eq!(symbols["nodes"][0]["signature"], "fn:entry");
+    }
+
+    #[test]
     fn overview_graph_repo_level_groups_by_pkg() {
         let store = make_file_graph_store();
         let raw = get_graph_json(
@@ -15008,10 +15861,73 @@ mod tests {
         );
     }
 
-    // #1054 P1: the package drill labels every edge "imports", so a Phase A
-    // `ref/call` name-collision edge crossing the prefix boundary (e.g. a bare
-    // `settle()` resolving to `bench/run.mjs:settle`) must NOT surface as a ghost
-    // "imports" edge. Only depends->resolves-to import pairs may produce edges.
+    // Rust files link through compiler-resolved calls, not imports that resolve
+    // to a file: those calls must give the drill its edges.
+    #[test]
+    fn package_drill_graph_emits_compiler_resolved_call_edges() {
+        use travsr_core::{Edge, EdgeKind, Node, VName};
+        let mut store = travsr_store::SqliteStore::open_in_memory().unwrap();
+        let file = |p: &str| Node::new(VName::new("", "", p, "rust", p), "file");
+        let func = |p: &str, s: &str| Node::new(VName::new("", "", p, "rust", s), "function");
+        let (fa, fb) = (file("crate/src/a.rs"), file("crate/src/b.rs"));
+        let (ca, cb) = (
+            func("crate/src/a.rs", "fn:a"),
+            func("crate/src/b.rs", "fn:b"),
+        );
+        let fc = file("crate/src/c.rs");
+        let imp = Node::new(
+            VName::new("", "", "crate/src/a.rs", "rust", "use:c"),
+            "import",
+        );
+        for n in [&fa, &fb, &ca, &cb, &fc, &imp] {
+            store.put_node(n).unwrap();
+        }
+        store
+            .put_edge_lsif(&Edge::new(ca.id, cb.id, EdgeKind::RefCall))
+            .unwrap();
+        store
+            .put_edge(&Edge::new(fa.id, imp.id, EdgeKind::Depends))
+            .unwrap();
+        store
+            .put_edge(&Edge::new(imp.id, fc.id, EdgeKind::ResolvesTo))
+            .unwrap();
+        let raw = get_graph_json(
+            &store,
+            &GraphJsonParams {
+                query: "",
+                direction: "both",
+                depth: 2,
+                kind_filter: "",
+                provenance: "",
+                token_budget: 0,
+                mode: "overview",
+                path_prefix: "crate/src/",
+            },
+        );
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let edges = v["edges"].as_array().unwrap();
+        let kind_to = |dst: &str| {
+            edges
+                .iter()
+                .find(|e| e["source"] == "file:crate/src/a.rs" && e["target"] == dst)
+                .map(|e| e["kind"].clone())
+        };
+        assert_eq!(
+            kind_to("file:crate/src/b.rs"),
+            Some(serde_json::json!("calls")),
+            "a compiler-resolved call between two files must be a calls edge: {edges:?}"
+        );
+        assert_eq!(
+            kind_to("file:crate/src/c.rs"),
+            Some(serde_json::json!("imports")),
+            "an import between two files must stay an imports edge: {edges:?}"
+        );
+    }
+
+    // #1054 P1: a Phase A `ref/call` name-collision edge crossing the prefix
+    // boundary (e.g. a bare `settle()` resolving to `bench/run.mjs:settle`) must
+    // NOT surface as a ghost edge. Only import pairs and compiler-resolved calls
+    // may produce edges.
     #[test]
     fn package_drill_graph_excludes_refcall_ghost_edges() {
         use travsr_core::{Edge, EdgeKind, Node, VName};
@@ -24904,6 +25820,45 @@ mod snippet_tests {
 
         std::env::remove_var("TRAVSR_DOCS_ENABLED");
         std::env::remove_var("TRAVSR_DOC_FLOOR");
+    }
+
+    /// RFC-031: a folder without git has no commits, so no freshness note may
+    /// tell its user to commit. Run over the real note builders, so rewording
+    /// one note cannot slip past the plain-mode table unnoticed.
+    #[test]
+    fn plain_mode_notes_never_mention_a_commit() {
+        let mut store = travsr_store::SqliteStore::open_in_memory().unwrap();
+        store.set_meta("vcs", "none").unwrap();
+        store.set_meta("last_commit", "plain-2").unwrap();
+        store.set_meta("phase_b_commit", "plain-1").unwrap();
+        let mut notes = vec![
+            phase_b_degraded_note(&store).unwrap_or_default(),
+            for_vcs(&store, phase_b_pending_json()),
+            plain_wording(&crate::query::dirty_semantic_state(1, 0)),
+            plain_wording(&crate::query::dirty_semantic_state(0, 3)),
+        ];
+        // Phase B never ran: the context signals carry the pending note.
+        let mut never_ran = travsr_store::SqliteStore::open_in_memory().unwrap();
+        never_ran.set_meta("vcs", "none").unwrap();
+        never_ran.set_meta("last_commit", "plain-1").unwrap();
+        notes.push(build_context_signals(
+            &never_ran, true, false, false, None, None,
+        ));
+        // Phase B ran, then a background update dropped calls (#1171).
+        let mut dropped = travsr_store::SqliteStore::open_in_memory().unwrap();
+        dropped.set_meta("vcs", "none").unwrap();
+        dropped.set_meta("last_commit", "plain-1").unwrap();
+        dropped.set_meta("phase_b_commit", "plain-1").unwrap();
+        dropped.set_meta("phase_b_dirty", "1").unwrap();
+        notes.push(phase_b_degraded_note(&dropped).unwrap_or_default());
+        for note in &notes {
+            assert!(note.contains("traced"), "{note}");
+            assert!(!note.contains("commit"), "{note}");
+        }
+        store.set_meta("vcs", "git").unwrap();
+        assert!(phase_b_degraded_note(&store)
+            .unwrap_or_default()
+            .contains("this commit"));
     }
 
     /// #726: the pending answer must not promise a time. Phase B only runs under

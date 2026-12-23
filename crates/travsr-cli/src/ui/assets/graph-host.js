@@ -70,6 +70,40 @@
     post(msg);
   }
 
+  // The browser's history keeps one entry per view graph.js reports, so Back
+  // and Forward step through focus changes, drill-downs and searches, and the
+  // address can be reloaded or shared.
+  function viewUrl(q, focus) {
+    const u = new URL(location.href);
+    for (const k of ["q", "file", "prefix", "focus", "from", "to"]) u.searchParams.delete(k);
+    if (q.mode === "overview") {
+      if (q.path_prefix) u.searchParams.set("prefix", q.path_prefix);
+      if (focus) u.searchParams.set("focus", focus);
+    } else {
+      u.searchParams.set(q.kind_filter === "file" ? "file" : "q", q.query);
+    }
+    return u.toString();
+  }
+  let recorded = false;
+  function recordView(m) {
+    // An execution path is not a query; its own address already names it.
+    if (!lastQuery) { recorded = true; return; }
+    const q = Object.assign({}, lastQuery);
+    delete q.reqId;
+    const url = viewUrl(q, m.focus);
+    const state = { graphView: { q, nav: m.nav, focus: m.focus } };
+    if (!recorded || url === location.href) history.replaceState(state, "", url);
+    else history.pushState(state, "", url);
+    recorded = true;
+  }
+  window.addEventListener("popstate", (e) => {
+    const view = e.state && e.state.graphView;
+    if (!view) { location.reload(); return; }
+    const same = lastQuery && viewUrl(lastQuery) === viewUrl(view.q);
+    post({ command: "restoreView", nav: view.nav, focus: view.focus, reselect: same });
+    if (!same) query(view.q);
+  });
+
   function openNew(path, params) {
     window.open(ui.withRepo(path, params), "_blank", "noopener");
   }
@@ -91,6 +125,9 @@
     switch (m && m.command) {
       case "query":
         if (m.query || m.kind_filter === "file" || m.mode === "overview") await query(m);
+        break;
+      case "viewState":
+        recordView(m);
         break;
       case "goToDefinition": {
         // The page has no editor of its own; hand the location to VS Code.
@@ -154,19 +191,9 @@
       })
       // Labels in the site's text colour, outlined in its background, so they
       // read on either theme (graph.js outlines them near-black for dark).
-      .selector("node, node[?root], node.lbl-keep, node:selected")
+      // The overview's nodes take their colours from the page tokens already.
+      .selector("node[!ov], node[?root], node.lbl-keep, node:selected")
       .style({ color: v("--tsr-text", "#F0EBE6"), "text-outline-color": v("--tsr-bg", "#1A1A1A") })
-      // Repo map tiles: a filled card in the accent with a label that stays
-      // on at any zoom, since the map is read by its names. graph.js's 11%
-      // fill and 8px label cut-off left a wide repo as bare edges.
-      .selector('node[kind="pkg"]')
-      .style({
-        "background-color": accent, "background-opacity": light ? 0.12 : 0.16,
-        "border-color": accent, "border-width": 2,
-        color: v("--tsr-text", "#F0EBE6"), "min-zoomed-font-size": 0, "font-size": "13px",
-        // Folder paths have no spaces to wrap at and spilled into neighbours.
-        "text-overflow-wrap": "anywhere",
-      })
       // Import counts between tiles and file groups: quieter lines, and the
       // count only once zoomed in far enough to read it.
       .selector("edge[wgt]")
@@ -260,7 +287,10 @@
       ? { command: "query", query: q, direction: "both", depth: 2, kind_filter: "" }
       : file
         ? { command: "query", query: file, direction: "both", depth: 2, kind_filter: "file" }
-        : { command: "query", query: "", direction: "both", depth: 2, kind_filter: "", mode: "overview", path_prefix: "" };
+        : { command: "query", query: "", direction: "both", depth: 2, kind_filter: "", mode: "overview", path_prefix: p.get("prefix") || "" };
+    // A reload keeps the trail it had; a link names only the focused folder.
+    const view = history.state && history.state.graphView;
+    post({ command: "restoreView", nav: view ? view.nav : null, focus: view ? view.focus : p.get("focus") });
     // Anything graph.js asked for while the repo was loading goes first; the
     // initial view only if it asked for nothing.
     const queued = pending.splice(0);
