@@ -128,7 +128,7 @@ pub fn parse(corpus: &str, abs_path: &Path, vname_path: &str) -> anyhow::Result<
     };
 
     while let Some(m) = iter.next() {
-        for &capture in m.captures {
+        for &capture in m.captures() {
             let Some(cap_name) = capture_names.get(capture.index as usize) else {
                 continue;
             };
@@ -247,7 +247,7 @@ pub fn parse(corpus: &str, abs_path: &Path, vname_path: &str) -> anyhow::Result<
                 }
                 _ => {}
             }
-        } // for &capture in m.captures
+        } // for &capture in m.captures()
     }
 
     output.nodes.sort_unstable_by_key(|n| n.id);
@@ -350,7 +350,7 @@ fn find_parent_class(fn_def: tree_sitter::Node<'_>, source: &[u8]) -> Option<Str
 fn extract_import_names(node: tree_sitter::Node<'_>, source: &[u8]) -> Vec<String> {
     let mut names = Vec::new();
     for i in 0..node.child_count() {
-        let Some(child) = node.child(i as u32) else {
+        let Some(child) = node.child(i) else {
             continue;
         };
         match child.kind() {
@@ -396,7 +396,7 @@ fn extract_from_import_module(node: tree_sitter::Node<'_>, source: &[u8]) -> Opt
     // Fallback: some grammar versions place `relative_import` as a bare child
     // without a `module_name` field name (e.g. `from . import foo`).
     for i in 0..node.child_count() {
-        let Some(child) = node.child(i as u32) else {
+        let Some(child) = node.child(i) else {
             continue;
         };
         if child.kind() == "relative_import" {
@@ -415,7 +415,7 @@ fn extract_relative_import_spec(rel_node: tree_sitter::Node<'_>, source: &[u8]) 
     let mut dots = String::new();
     let mut module_part = String::new();
     for i in 0..rel_node.child_count() {
-        let Some(child) = rel_node.child(i as u32) else {
+        let Some(child) = rel_node.child(i) else {
             continue;
         };
         match child.kind() {

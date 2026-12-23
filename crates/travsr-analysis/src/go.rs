@@ -190,7 +190,7 @@ pub fn parse(corpus: &str, abs_path: &Path, vname_path: &str) -> anyhow::Result<
     }
 
     // Use matches() (not captures()) — the captures() iterator reports captures
-    // lazily, so m.captures is incomplete when processing early captures of a
+    // lazily, so m.captures() is incomplete when processing early captures of a
     // multi-capture pattern (e.g. recv.type before method.name in a method).
     // matches() provides all captures for the full pattern match in one shot.
     // We process one match at a time (no collect()) so the buffer is fresh.
@@ -199,7 +199,7 @@ pub fn parse(corpus: &str, abs_path: &Path, vname_path: &str) -> anyhow::Result<
 
     // Helper used inside the loop: find capture text by name within a match.
     let find_cap_text = |m: &tree_sitter::QueryMatch<'_, '_>, name: &str| -> Option<String> {
-        m.captures
+        m.captures()
             .iter()
             .find(|c| capture_names.get(c.index as usize).map(|s| s.as_str()) == Some(name))
             .and_then(|c| c.node.utf8_text(source.as_slice()).ok())
@@ -241,7 +241,7 @@ pub fn parse(corpus: &str, abs_path: &Path, vname_path: &str) -> anyhow::Result<
     while let Some(m) = iter.next() {
         // Determine which pattern fired by inspecting the anchor capture — each
         // pattern in QUERIES has a unique first capture name.
-        let Some(anchor) = m.captures.first() else {
+        let Some(anchor) = m.captures().first() else {
             continue;
         };
         let Some(anchor_name) = capture_names.get(anchor.index as usize) else {
@@ -272,7 +272,7 @@ pub fn parse(corpus: &str, abs_path: &Path, vname_path: &str) -> anyhow::Result<
                 }
             }
             "recv.type" => {
-                // Method: all captures (recv.type + method.name) are in m.captures.
+                // Method: all captures (recv.type + method.name) are in m.captures().
                 let Some(recv) = find_cap_text(m, "recv.type") else {
                     continue;
                 };
@@ -284,7 +284,7 @@ pub fn parse(corpus: &str, abs_path: &Path, vname_path: &str) -> anyhow::Result<
                 // Use method.name capture for the line, not recv.type (anchor) —
                 // recv.type points to the receiver identifier, not the method name.
                 let line = m
-                    .captures
+                    .captures()
                     .iter()
                     .find(|c| {
                         capture_names.get(c.index as usize).map(|s| s.as_str())
@@ -390,7 +390,7 @@ pub fn parse(corpus: &str, abs_path: &Path, vname_path: &str) -> anyhow::Result<
                 let struct_name = strip_generics(&struct_name).to_owned();
                 let class_id = go_class_node(corpus, vname_path, &struct_name).id;
                 let line = m
-                    .captures
+                    .captures()
                     .iter()
                     .find(|c| {
                         capture_names.get(c.index as usize).map(|s| s.as_str())
@@ -408,7 +408,7 @@ pub fn parse(corpus: &str, abs_path: &Path, vname_path: &str) -> anyhow::Result<
                 let Some(iface) = find_cap_text(m, "iface.owner") else {
                     continue;
                 };
-                let Some(method) = m.captures.iter().find(|c| {
+                let Some(method) = m.captures().iter().find(|c| {
                     capture_names.get(c.index as usize).map(|s| s.as_str()) == Some("iface.method")
                 }) else {
                     continue;
@@ -480,7 +480,7 @@ pub fn package_uses(
     let mut aliases = std::collections::HashSet::new();
     let mut uses = Vec::new();
     while let Some(found) = matches.next() {
-        let import = found.captures[0].node;
+        let import = found.captures()[0].node;
         if extract_import_path(import, source).as_deref() != Some(module) {
             continue;
         }
@@ -503,7 +503,7 @@ pub fn package_uses(
     let mut matches = cursor.matches(&declarations, tree.root_node(), source);
     let mut receiver_types = std::collections::HashMap::new();
     while let Some(found) = matches.next() {
-        let declaration = found.captures[0].node;
+        let declaration = found.captures()[0].node;
         let mut parent = declaration.parent();
         if parent.is_some_and(|node| node.kind() == "var_spec_list") {
             parent = parent.and_then(|node| node.parent());
@@ -572,8 +572,8 @@ pub fn package_uses(
     let mut cursor = QueryCursor::new();
     let mut matches = cursor.matches(&selectors, tree.root_node(), source);
     while let Some(found) = matches.next() {
-        let receiver = found.captures[0].node;
-        let member = found.captures[1].node;
+        let receiver = found.captures()[0].node;
+        let member = found.captures()[1].node;
         let receiver = receiver.utf8_text(source)?;
         let name = member.utf8_text(source)?;
         let member_name = if aliases.contains(receiver) {
@@ -619,7 +619,7 @@ fn extract_import_path(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<Str
     }
     // Fallback: walk children for the interpreted_string_literal.
     for i in 0..node.child_count() {
-        let child = node.child(i as u32)?;
+        let child = node.child(i)?;
         if child.kind() == "interpreted_string_literal" {
             let raw = child.utf8_text(source).ok()?;
             return Some(unquote(raw));

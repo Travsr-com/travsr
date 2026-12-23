@@ -146,7 +146,7 @@ pub fn parse(corpus: &str, abs_path: &Path, vname_path: &str) -> anyhow::Result<
         // The query cannot do it alone — matching an identifier's *text* needs a
         // `#eq?` predicate, and nothing in this crate evaluates predicates, so
         // the check lives here where the whole match is in scope.
-        let is_require_call = m.captures.iter().any(|c| {
+        let is_require_call = m.captures().iter().any(|c| {
             capture_names
                 .get(c.index as usize)
                 .is_some_and(|n| n == "require.fn")
@@ -205,7 +205,7 @@ pub fn parse(corpus: &str, abs_path: &Path, vname_path: &str) -> anyhow::Result<
             output.nodes.push(node);
         }
 
-        for &capture in m.captures {
+        for &capture in m.captures() {
             let Some(cap_name) = capture_names.get(capture.index as usize) else {
                 continue;
             };
@@ -382,7 +382,7 @@ pub fn parse(corpus: &str, abs_path: &Path, vname_path: &str) -> anyhow::Result<
                 }
                 _ => {}
             }
-        } // for &capture in m.captures
+        } // for &capture in m.captures()
     }
 
     // #479: language-agnostic post-pass sets test_role from the collected signals.
@@ -462,7 +462,7 @@ fn capture_node<'t>(
     capture_names: &[String],
     want: &str,
 ) -> Option<tree_sitter::Node<'t>> {
-    m.captures
+    m.captures()
         .iter()
         .find(|c| {
             capture_names
@@ -581,7 +581,7 @@ fn find_parent_type(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<(&'sta
         };
         if let Some(prefix) = prefix {
             let name = (0..current.child_count())
-                .filter_map(|i| current.child(i as u32))
+                .filter_map(|i| current.child(i))
                 .find(|child| child.kind() == "type_identifier")
                 .and_then(|n| n.utf8_text(source).ok())
                 .map(str::to_string)?;
