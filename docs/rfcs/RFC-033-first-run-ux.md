@@ -1,4 +1,4 @@
-# RFC-029: `travsr init` finishes the job it detects
+# RFC-033: `travsr init` finishes the job it detects
 
 **Status:** Draft
 **Author:** Ritik Pal
@@ -6,7 +6,7 @@
 **Crates affected:** `travsr-cli`, `travsr-plugin-host`
 **Depends on:** RFC-026 (this changes when its adapters write vs print), ADR-017 (Rule 3 bounds what is deliberately NOT changed here)
 **Supersedes:** N/A
-**Issue:** TBD
+**Issue:** #1177 (D4 split out to #1176)
 
 ---
 
@@ -24,6 +24,29 @@ machine" rather than "this repository is already configured for the tool", makes
 the first-run suggestion use a symbol from the user's own graph, and turns on
 per-repo embeddings when the backend is already installed. Target for the same
 run: zero blobs, zero tips, every line a completed action.
+
+---
+
+## Status on master (2026-12-23)
+
+Re-measured on master `7287404d` with the same setup as Motivation (clean
+3-language repo; Claude Code, Cursor and Zed installed in an isolated HOME;
+none configured in the repo; `travsr init < /dev/null`):
+
+```
+total output lines:   16   (47 below)
+add-manually blocks:   0   (3 below)
+connected:            Claude Code, Cursor
+still a manual step:  Zed ("run `travsr connect --tool zed` to see it")
+PaymentService:       not printed
+```
+
+So D1 has landed for Claude Code, Cursor, OpenCode and Kilo, whose `detect`
+now accepts a home marker. Gemini CLI, Antigravity, Codex, Windsurf and Zed
+still return `Print` on a home marker alone. The `PaymentService` literal is gone
+from `init`; `travsr ask` examples come from the graph, and D2 below pins the
+tie-break they still lack. D3 is not implemented. The Motivation numbers are
+kept as the record of what this RFC was written against.
 
 ---
 
@@ -164,14 +187,25 @@ scope (see Out of Scope).
 
 ### D2 - The first-run suggestion names a symbol from the user's own graph
 
-`print_summary` (`crates/travsr-cli/src/progress.rs:600`) takes a symbol
-selected from the graph just written and renders it through the existing
-`{sym}` substitution rather than the `PaymentService` literal. When no suitable
-symbol is available (an empty or trivially small index) the line is omitted
-rather than falling back to a name the repository does not contain.
+Any symbol `init` or `travsr ask` suggests comes from the graph just written,
+never from a literal. When no candidate exists (an empty or trivially small
+index) the line is omitted rather than falling back to a name the repository
+does not contain.
 
-Selection must be deterministic so the line is stable across runs on an
-unchanged repo.
+**Selection rule (pinned).** Deterministic, so the line is the same on every
+run over an unchanged index:
+
+1. Candidates: nodes of kind `class`, `function`, `method` or `struct` that are
+   not structural noise, have `test_role = None`, and whose leaf name is at
+   least 4 characters.
+2. Rank by in-degree (edges whose `dst` is the node), highest first.
+3. Break ties by leaf name, then path, then line, all ascending.
+4. Keep the first occurrence of each leaf name; take as many as needed.
+
+Steps 1, 2 and 4 are what `example_symbols` (`crates/travsr-cli/src/ask.rs`)
+does on master. Step 3 is new: today the sort is stable over `nodes_by_kind`
+rows, and that query has no `ORDER BY`, so equal-degree candidates follow
+SQLite row order, which depends on indexing order.
 
 ### D3 - Per-repo embeddings are enabled when the backend is already installed
 
@@ -184,35 +218,14 @@ If no backend is installed, behaviour is unchanged: the existing
 `travsr embed init` tip still prints, because that path does involve a download
 and is a real decision.
 
-### D4 - A registered language with no analyzer is reported, not silently dropped
+### D4 - Split out
 
-Independent of the UX work and listed here because it undermines it: a language
-that is registered in `lang.toml` but whose wrapper is absent from disk lands in
-no `PhaseBOutcome` bucket. `no_analyzer_langs`
-(`crates/travsr-plugin-host/src/indexer.rs:492`) is built only from
-`CatalogResolver::unresolvable_shims()` (`resolver.rs:256`, npm shims the
-Windows sandbox cannot execute) and `CatalogResolver::missing_tool()`
-(`resolver.rs:264`, wrapper installed but underlying tool absent). "Wrapper
-never installed" is neither.
-
-Reproduced on a Go repository with `registered = ["go"]` and no
-`travsr-lang-go` on disk:
-
-```
-phase_b_warnings        (empty)
-edges                   defines/binding 21, depends 3      # zero ref/call
-travsr status           semantic: complete                 # wrong
-travsr lang status      go   no analyzer   partial         # right
-```
-
-Two surfaces reading the same machine disagree, and the one users are pointed at
-reports success. This is the `#760` failure mode with a producer-side cause
-rather than a consumer-side one, so the guards added there cannot catch it: they
-assert every variant of `PhaseBWarningClass` is handled, and this language never
-becomes a variant at all.
-
-The fix is to add the absent-wrapper case to the `skipped_no_analyzer` bucket,
-whose existing hint (`travsr lang install <lang>`) is already the correct remedy.
+The registered-language-with-no-analyzer bug that was D4 is a correctness fix
+independent of this RFC, so per review it ships on its own: #1176. It still
+reproduces on master `7287404d` once the wrapper is missing when Phase B runs
+(`semantic: complete` with 0 `ref/call` edges and empty `phase_b_warnings`),
+although `init` now installs the wrapper itself, so a plain first run no longer
+hits it.
 
 ---
 
@@ -256,10 +269,6 @@ whose existing hint (`travsr lang install <lang>`) is already the correct remedy
 
 ## Unresolved Questions
 
-- **Which symbol does D2 pick?** Highest-degree node, first entry point, or first
-  definition in the largest file. Whatever is chosen must be deterministic.
-  Settled by trying each against a handful of real repositories and seeing which
-  produces a query a newcomer would plausibly have asked. Author decides.
 - **Does VS Code Copilot join D1?** Its current rule (auto-write only when
   `.vscode/mcp.json` already exists) is deliberate, because a bare `.vscode/` is
   present in many repositories without Copilot installed. Whether a home-level
@@ -268,10 +277,6 @@ whose existing hint (`travsr lang install <lang>`) is already the correct remedy
 - **Should D3 be bounded by repository size?** Enabling embeddings automatically on
   a very large repository at init time may be surprising. A threshold above which
   it reverts to the tip may be warranted. Needs a number from the bench harness.
-- **Is D4 in scope for this RFC at all?** It is a correctness bug, not UX, and
-  could ship independently and sooner. It is documented here because it silently
-  reports success for a language that did not run, which discredits the rest of
-  this work. Reviewer decides whether to split it.
 
 ---
 
@@ -285,6 +290,10 @@ travsr init < /dev/null > out.txt 2>&1
 test "$(grep -c 'add manually' out.txt)" -eq 0      # D1
 grep -q 'PaymentService' out.txt && exit 1          # D2
 ```
+
+D2's tie-break is pinned by a fixture with two candidates of equal in-degree
+(`beta` and `alpha`, indexed in that order): the first suggestion is `alpha`,
+on every run.
 
 D1 additionally requires that the written files exist, parse, and are ignored:
 
@@ -301,17 +310,6 @@ not strict JSON, the file is unchanged on disk and the run reports a skip.
 D3: on a repo where `travsr embed status` reports an installed backend, after
 `travsr init` the repo's embed lane is enabled and no `travsr embed init` tip is
 printed.
-
-D4 is verified by the case that produces it today. With `registered = ["go"]`,
-no `travsr-lang-go` on disk, and Go files in the repo:
-
-```bash
-sqlite3 .travsr/graph.db "select value from meta where key='phase_b_warnings'"
-# must contain skipped_no_analyzer:go, and must not be empty
-travsr status | grep -q 'semantic: complete' && exit 1
-```
-
-`travsr status` and `travsr lang status` must agree about whether Go ran.
 
 Existing suites must stay green, in particular the connect adapter tests that
 pin strict-JSON-or-skip and managed-marker handling:
