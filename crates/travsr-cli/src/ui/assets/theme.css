@@ -38,7 +38,6 @@
   --tsr-success: #8BD675;
   --tsr-success-deep: rgba(139, 214, 117, .12);
   --tsr-error: #F07560;
-  --tsr-glow: rgba(224, 140, 48, .09);
   --tsr-font-sans: "Noto Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
   --tsr-font-serif: "Inria Serif", Georgia, Cambria, serif;
   --tsr-font-mono: "JetBrains Mono", "Fira Code", ui-monospace, Consolas, monospace;
@@ -64,7 +63,6 @@ body.vscode-light, body.vscode-high-contrast-light {
   --tsr-success: #2C681C;
   --tsr-success-deep: rgba(44, 104, 28, .10);
   --tsr-error: #B91C1C;
-  --tsr-glow: rgba(207, 106, 10, .07);
 }
 
 /* ── shell.css pages (Health, Callers, Dependencies, Blast radius, Repos) ── */
@@ -79,10 +77,7 @@ body.ui-page, body.ui-page.vscode-dark, body.ui-page.vscode-light {
   --blue: var(--tsr-accent-text);
   --vscode-font-family: var(--tsr-font-sans);
   --vscode-editor-font-family: var(--tsr-font-mono);
-  background:
-    radial-gradient(1100px 420px at 50% -120px, var(--tsr-glow), transparent 70%),
-    var(--tsr-bg);
-  background-attachment: fixed;
+  background: var(--tsr-bg);
   font-family: var(--tsr-font-sans);
 }
 body.ui-page h2, body.ui-page h3 { font-family: var(--tsr-font-serif); letter-spacing: -.01em; }
@@ -129,6 +124,7 @@ body.ui-page .note-box { background: var(--tsr-accent-deep); border-color: var(-
    them. */
 body:not(.ui-page) {
   --green-300: var(--tsr-accent); --green-400: var(--tsr-accent); --green-500: var(--tsr-accent-text);
+  --gold-300: var(--tsr-secondary);
   --node: var(--tsr-accent);
   --tint-green: var(--tsr-accent-deep); --line-green: var(--tsr-accent-line);
   --bg: var(--tsr-bg); --bg-elev: var(--tsr-surface); --bg-input: var(--tsr-input);
@@ -136,18 +132,11 @@ body:not(.ui-page) {
   --fg: var(--tsr-text); --fg-muted: var(--tsr-muted); --fg-subtle: var(--tsr-subtle);
   --font-ui: var(--tsr-font-sans); --font-mono: var(--tsr-font-mono); --font-display: var(--tsr-font-serif);
 }
-body:not(.ui-page) #topbar { background: var(--tsr-bg); }
-body:not(.ui-page) #topbar::after {
-  background: linear-gradient(90deg, transparent, var(--tsr-accent-line) 12%, transparent 60%);
-}
+/* A flat page: no glow under the toolbar. */
+body:not(.ui-page) #topbar { background: var(--tsr-bg); box-shadow: none; }
+body:not(.ui-page) #topbar::after { display: none; }
 body:not(.ui-page) ::selection { background: var(--tsr-accent-deep); }
-body:not(.ui-page) .btn.active { box-shadow: 0 0 10px var(--tsr-accent-deep); }
-body:not(.ui-page) #main {
-  background: radial-gradient(1000px 580px at 58% 34%, var(--tsr-glow), transparent 60%), var(--tsr-bg);
-}
-body:not(.ui-page) .b1 { background: radial-gradient(circle, var(--tsr-accent-deep), transparent 62%); }
-body:not(.ui-page) #spotlight { background: radial-gradient(circle, var(--tsr-glow), transparent 65%); }
-body:not(.ui-page) #halo { border-color: var(--tsr-accent-line); }
+body:not(.ui-page) .btn.active { box-shadow: none; }
 body:not(.ui-page) #node-search-results li.active { background: var(--tsr-accent-deep); }
 /* Surfaces graph.css paints a fixed near-black, even in its light mode, which
    left the light theme's text on grey islands. */
@@ -180,15 +169,21 @@ body:not(.ui-page) #disambig-bar { background: var(--tsr-surface); border-color:
 body:not(.ui-page) #detail,
 body:not(.ui-page) #peek { background: var(--tsr-surface); color: var(--tsr-text); }
 body:not(.ui-page) #peekBody pre { color: var(--tsr-text); }
+body:not(.ui-page) #peekHead { background: var(--tsr-surface); }
+body:not(.ui-page) #blastbar {
+  background: var(--tsr-accent-deep); border-color: var(--tsr-accent-line); color: var(--tsr-accent-text); box-shadow: none;
+}
+body:not(.ui-page) #blastbar strong { color: var(--tsr-text); }
+body:not(.ui-page) #blastbar .meta { color: var(--tsr-muted); }
+body:not(.ui-page) #blastExit { color: var(--tsr-accent-text); border-color: var(--tsr-accent-line); }
 body:not(.ui-page) #tip, body:not(.ui-page) #db-tip { background: var(--tsr-surface); color: var(--tsr-muted); }
 body:not(.ui-page) #banner { background: var(--tsr-surface); color: var(--tsr-accent-text); border-color: var(--tsr-accent-line); }
 body:not(.ui-page) kbd { background: var(--tsr-input); color: var(--tsr-text); }
 body:not(.ui-page) #node-search { background: var(--tsr-surface); }
 body:not(.ui-page) #node-search-input { background: var(--tsr-input); color: var(--tsr-text); }
 /* Shadows tuned for the dark panel read as smudges on cream. */
-body.vscode-light:not(.ui-page) #topbar,
 body.vscode-light:not(.ui-page) #detail,
-body.vscode-light:not(.ui-page) #peek,
+body.vscode-light:not(.ui-page) #peek.open,
 body.vscode-light:not(.ui-page) #hint,
 body.vscode-light:not(.ui-page) #tip,
 body.vscode-light:not(.ui-page) #banner { box-shadow: 0 4px 16px rgba(60, 40, 20, .10); }
@@ -224,10 +219,8 @@ body.vscode-light .suggest { box-shadow: 0 12px 32px rgba(60, 40, 20, .14); }
   color: var(--tsr-muted); font: 11px var(--tsr-font-mono); text-align: right;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl;
 }
-body:not(.ui-page) #brand .word {
-  background: none; -webkit-text-fill-color: currentColor; color: var(--tsr-text);
-  font-family: var(--tsr-font-serif); font-weight: 400;
-}
+/* The page nav above already carries the logo; a second one stacked under it. */
+body:not(.ui-page) #brand { display: none; }
 
 /* ── Context explorer (pages.js contextView) ──────────────────────────── */
 .ctx-form .ctx-q { flex: 1 1 420px; min-width: 260px; }
@@ -554,3 +547,27 @@ body:not(.ui-page) #brand .word {
 
 /* Changes: the rules card sits in its own slot so it can update alone. */
 .ch-slot { display: contents; }
+
+/* Shared browser application chrome. */
+.tsr-nav { padding:12px 24px 0; gap:12px; background:var(--tsr-surface); }
+.tsr-nav .tsr-brand span { font:700 18px var(--tsr-font-sans); letter-spacing:-.04em; }
+.tsr-nav .tsr-brand img { width:26px; height:26px; }
+.tsr-scope { color:var(--tsr-muted); font-size:12px; border-left:1px solid var(--tsr-border); padding-left:12px; }
+.tsr-nav .tsr-tabs { flex-basis:100%; flex-wrap:nowrap; overflow-x:auto; gap:8px; }
+.tsr-nav .tsr-tab { padding:10px 12px; border:0; border-radius:6px 6px 0 0; font-weight:500; }
+.tsr-nav .tsr-tab[aria-current=page] { box-shadow:inset 0 -2px var(--tsr-accent); }
+.tsr-nav select,.tsr-nav .tsr-search { min-height:32px; }
+body.ui-page { background:var(--tsr-bg); }
+body.ui-page .page { margin:auto; padding:24px; }
+body.ui-page h2,body.ui-page h3 { font-family:var(--tsr-font-sans); }
+body.ui-page .card .v { font-family:var(--tsr-font-sans); font-weight:600; }
+body.ui-page .btn { min-height:30px; }
+body.ui-page .page { min-width:0; overflow-wrap:anywhere; }
+@media(max-width:720px) {
+  .tsr-nav { padding:8px 12px 0; gap:8px; }
+  .tsr-nav .tsr-brand span { display:inline; }
+  .tsr-nav .tsr-tab { padding:9px; }
+  .tsr-nav .tsr-spacer { display:none; }
+  body.ui-page .page { padding:12px; }
+  body.ui-page .page table { display:block; overflow-x:auto; }
+}

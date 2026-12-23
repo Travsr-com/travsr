@@ -104,6 +104,11 @@
     <div class="blob b3"></div>
   </div>
   <canvas id="bgfx" aria-hidden="true"></canvas>
+  <aside id="ovSide" aria-label="Folders">
+    <input id="ovFilter" type="text" placeholder="Filter folders" aria-label="Filter folders" autocomplete="off" spellcheck="false">
+    <div id="ovTree" role="tree" tabindex="0" aria-label="Folder tree"></div>
+  </aside>
+  <div id="ovHead"></div>
   <div id="cy" role="application" aria-label="Code dependency graph"></div>
 
   <div id="node-search" style="display:none" role="search" aria-label="Search nodes">
@@ -136,7 +141,7 @@
 
   <div id="peek" role="dialog" aria-label="Definition peek" aria-modal="false">
     <div id="peekHead">
-      <span style="color:#86df86" aria-hidden="true">↗</span>
+      <span style="color:var(--tsr-accent-text)" aria-hidden="true">↗</span>
       <span class="pk-path" id="peekPath"></span>
       <span class="pk-note">peek · <kbd>Enter</kbd> opens editor</span>
       <button class="pk-close" id="btn-peek-close" aria-label="Close peek panel">✕</button>
@@ -157,10 +162,10 @@
   <span id="noiseBadge" style="display:none" aria-live="polite"></span>
   <span id="diagBadge" style="display:none" aria-live="polite"></span>
   <div class="legend" aria-label="Node type legend">
-    <span class="lg"><span class="dot ring" style="border-color:#E08C30" aria-hidden="true"></span>function</span>
-    <span class="lg"><span class="dot ring" style="border-color:#fcd053" aria-hidden="true"></span>class · var</span>
-    <span class="lg"><span class="dot ring" style="border-color:#b3b3b3" aria-hidden="true"></span>file</span>
-    <span class="lg"><span class="dot ring" style="border-color:#e2d4ca" aria-hidden="true"></span>interface</span>
+    <span class="lg"><span class="dot ring" style="border-color:var(--tsr-accent)" aria-hidden="true"></span>function</span>
+    <span class="lg"><span class="dot ring" style="border-color:var(--tsr-secondary)" aria-hidden="true"></span>class · var</span>
+    <span class="lg"><span class="dot ring" style="border-color:var(--tsr-muted)" aria-hidden="true"></span>file</span>
+    <span class="lg"><span class="dot ring" style="border-color:var(--tsr-subtle)" aria-hidden="true"></span>interface</span>
   </div>
 </div>
 

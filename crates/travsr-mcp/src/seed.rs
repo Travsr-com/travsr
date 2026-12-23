@@ -738,6 +738,43 @@ pub(crate) fn is_named_by(n: &CoreNode, name: &str) -> bool {
         && travsr_core::ident::leaf_of(&n.vname.signature) == name
 }
 
+/// #1114: whether an exact-anchored node is shown as an exact match. When the
+/// query names a symbol by a compound identifier (`ModelCallRecord`), a node
+/// anchored only by a plain query word that is one segment of its name
+/// (`fields` in `ModelCallFields.cost`) is not one: it must contain a compound
+/// query token, or have a whole identifier equal to a query token. A query
+/// with no compound token keeps every anchor exact, since a segment match is
+/// then all the lexical evidence a conceptual query has.
+pub(crate) fn names_a_query_term(n: &CoreNode, terms: &[ResolvedTerm]) -> bool {
+    let compound = |t: &ResolvedTerm| travsr_core::ident::segments(&t.token).len() >= 2;
+    if !terms.iter().any(compound) {
+        return true;
+    }
+    let sig = &n.vname.signature;
+    terms.iter().any(|t| {
+        (compound(t) && travsr_core::ident::contains_token(&t.token, sig))
+            || sig
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .any(|ident| t.token.eq_ignore_ascii_case(ident))
+    })
+}
+
+/// #1114: whether `n` is a member (`field:T.x`, `variant:T.X`, `method:T.m`) of
+/// a type the query names by a compound identifier as typed (`ModelCallRecord`).
+/// Such members lead the related section, so "what fields does T have" lists
+/// T's fields together instead of scattering them below unrelated symbols.
+pub(crate) fn is_member_of_named_type(n: &CoreNode, terms: &[ResolvedTerm]) -> bool {
+    let sig = &n.vname.signature;
+    let body = sig.split_once(':').map_or(sig.as_str(), |(_, r)| r);
+    let Some((owner, _)) = body.rsplit_once('.') else {
+        return false;
+    };
+    let owner = owner.rsplit('.').next().unwrap_or(owner);
+    terms
+        .iter()
+        .any(|t| t.token == owner && travsr_core::ident::segments(&t.token).len() >= 2)
+}
+
 /// Precedence of a [`SeedSource`] when a node is reached by several seeds. Exact
 /// (literal-name / FTS) is the most trustworthy, then embedding-KNN, then
 /// fuzzy-lexical. The strongest source decides both the node's displayed
@@ -1576,6 +1613,22 @@ fn contentless_query_confidence(
     }
 }
 
+/// Whether signature `member` is a member of the symbol `owner` names
+/// (`variant:StoreError.Sqlite` of `enum:StoreError`), kind prefixes ignored.
+/// The owner is the segment before the member's last `.`, so a qualified
+/// member (`method:a.ModelCallRecord.new`) counts too.
+fn is_member_of(member: &str, owner: &str) -> bool {
+    fn body(s: &str) -> &str {
+        s.split_once(':').map_or(s, |(_, rest)| rest)
+    }
+    fn last(s: &str) -> &str {
+        s.rsplit('.').next().unwrap_or(s)
+    }
+    body(member)
+        .rsplit_once('.')
+        .is_some_and(|(o, _)| last(o) == last(body(owner)))
+}
+
 /// #462 WS4: apply the anchor-gated rerank recall-floor rescue to a base verdict.
 ///
 /// Rescues `None → Weak` iff **all** hold: the base verdict abstained; the query is
@@ -2369,6 +2422,10 @@ pub(crate) fn build_seed_set(
     // of the anchor cap (a type behind its own impl/methods). A node here that
     // still seeds through another leg is classified Exact, not Lexical.
     let mut named_ids: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
+    // #1115: the subset of `named_ids` named by a compound identifier as typed
+    // (`RunId`, `run_id`: two or more segments). Plain words never qualify.
+    let mut compound_named_ids: std::collections::HashSet<NodeId> =
+        std::collections::HashSet::new();
 
     // Boundary predicate reused for both the direct token and a #709 correction:
     // a token counts as resolved only when it appears as a whole word segment (or
@@ -2445,15 +2502,20 @@ pub(crate) fn build_seed_set(
         // always emitted as an anchor below, the cross-encoder reranker is the
         // precision backstop. Only fires on the exact-miss cold branch.
         let mut alias_freq: Option<usize> = None;
-        let (exact_nodes, resolve_token, corrected): (Vec<CoreNode>, String, bool) = if has_direct {
+        // #1156: a name match that only contains the alias
+        // (`stdio_tools_list_contains_synonym_tools` for `stdio_tools_list`)
+        // is not a symbol of that name, so the alias is still tried.
+        let names_a_symbol = direct_nodes
+            .iter()
+            .any(|n| travsr_core::ident::leaf_of(&n.vname.signature).eq_ignore_ascii_case(token));
+        // The lookup is a repo-wide git grep, so with name matches in hand it
+        // runs only for a compound identifier (`stdio_tools_list`), the shape
+        // an alias takes. A plain word (`sanitize`) keeps its name matches.
+        let compound = travsr_core::ident::segments(token).len() >= 2;
+        let (exact_nodes, resolve_token, corrected): (Vec<CoreNode>, String, bool) = if has_direct
+            && (names_a_symbol || n_content != 1 || !compound)
+        {
             (direct_nodes, token.clone(), false)
-        } else if let Some(fix) = corrections.get(token) {
-            let fixed_nodes = store.search_nodes_by_name(fix).unwrap_or_default();
-            if fixed_nodes.iter().any(|n| boundary(fix, n)) {
-                (fixed_nodes, fix.clone(), true)
-            } else {
-                (direct_nodes, token.clone(), false)
-            }
         } else {
             // A bare name that exists only as an `as` alias (`Node as CoreNode`)
             // anchors its original, as `find_references` resolves it. Parsers
@@ -2463,13 +2525,36 @@ pub(crate) fn build_seed_set(
             // only these definitions, so that count is its frequency: measured by
             // the original (`Node`, ~700 symbols) it read as generic and abstained,
             // and the cross-encoder cannot rate a name the definition never spells.
-            let aliased: Vec<CoreNode> = if n_content == 1 {
-                crate::tools::resolve_alias(store, token, None)
-                    .into_iter()
-                    .filter(|n| n.kind != "impl" && n.kind != "import")
-                    .collect()
-            } else {
-                Vec::new()
+            //
+            // Tried before the typo correction (#1154): an alias one edit from
+            // its original (`skeleton_for_node_inner`) is not a typo, and the
+            // correction would measure it by the original's frequency. Such an
+            // alias renames the correction itself, so its `as` line sits in a
+            // file importing it: only those files are searched. The full search
+            // took about 0.75 s on kubernetes, which every typo would pay.
+            let fixed_nodes = corrections
+                .get(token)
+                .filter(|_| !has_direct)
+                .map(|fix| store.search_nodes_by_name(fix).unwrap_or_default());
+            let files: Option<Vec<String>> = fixed_nodes.as_ref().map(|nodes| {
+                let mut f: Vec<String> = nodes
+                    .iter()
+                    .filter(|n| n.kind == "import")
+                    .map(|n| n.vname.path.clone())
+                    .collect();
+                f.sort();
+                f.dedup();
+                f
+            });
+            let aliased: Vec<CoreNode> = match &files {
+                Some(f) if f.is_empty() => Vec::new(),
+                _ if n_content != 1 => Vec::new(),
+                f => {
+                    crate::tools::resolve_alias_in(store, token, None, f.as_deref().unwrap_or(&[]))
+                        .into_iter()
+                        .filter(|n| n.kind != "impl" && n.kind != "import")
+                        .collect()
+                }
             };
             match aliased.first() {
                 Some(orig) => {
@@ -2477,7 +2562,17 @@ pub(crate) fn build_seed_set(
                     alias_freq = Some(aliased.len());
                     (aliased, name, false)
                 }
-                None => (direct_nodes, token.clone(), false),
+                None if has_direct => (direct_nodes, token.clone(), false),
+                None => match corrections.get(token).zip(fixed_nodes) {
+                    Some((fix, fixed_nodes)) => {
+                        if fixed_nodes.iter().any(|n| boundary(fix, n)) {
+                            (fixed_nodes, fix.clone(), true)
+                        } else {
+                            (direct_nodes, token.clone(), false)
+                        }
+                    }
+                    None => (direct_nodes, token.clone(), false),
+                },
             }
         };
 
@@ -2671,16 +2766,19 @@ pub(crate) fn build_seed_set(
                 specific_token_anchor_ids.insert(node.id);
             }
         }
-        named_ids.extend(
-            anchor_pool
-                .iter()
-                .filter(|n| {
-                    is_named_by(n, &resolve_token)
-                        && !is_anchor_noise(n)
-                        && filter.allow(n.id, n.id, Some(n.vname.corpus.as_str()))
-                })
-                .map(|n| n.id),
-        );
+        let named: Vec<NodeId> = anchor_pool
+            .iter()
+            .filter(|n| {
+                is_named_by(n, &resolve_token)
+                    && !is_anchor_noise(n)
+                    && filter.allow(n.id, n.id, Some(n.vname.corpus.as_str()))
+            })
+            .map(|n| n.id)
+            .collect();
+        if travsr_core::ident::segments(&resolve_token).len() >= 2 {
+            compound_named_ids.extend(named.iter().copied());
+        }
+        named_ids.extend(named);
 
         // #540: the measured count, after every drop the loop applies.
         terms[term_idx].anchors_emitted = added_for_this_token;
@@ -3293,6 +3391,48 @@ pub(crate) fn build_seed_set(
     let coverage_ok =
         n_resolved >= 1 || (max_rerank_score.is_none() && terms.len() == 1 && terms[0].resolved);
     let base_confidence = confidence;
+    // #1115: the cross-encoder does not get a veto over a query that names a
+    // symbol by its exact compound identifier. `how is a RunId created` anchors
+    // `struct:RunId` at seed rank 1, yet scored 0.073 against the 0.15 floor
+    // and abstained. The floor exists for salad (#462 WS4), whose plain words
+    // (`drop`, `delete`) can name a symbol but are never compound identifiers.
+    // Every other gate (`coverage_ok`, the exact anchor, g1) still applies, and
+    // the cross-encoder's own top pick must be the named symbol or one of its
+    // members (`StoreError.Sqlite`): salad naming a real type (`drop the
+    // EventKind database`) has the model prefer another candidate
+    // (`ClaudeCodeAdapter.user`), and keeps the floor.
+    let top_pick = seeds
+        .iter()
+        .find(|s| s.rerank_score.is_some() && s.rerank_score == max_rerank_score)
+        .map(|s| s.node);
+    let names_anchor_exactly = top_pick.is_some_and(|top| {
+        let named: Vec<NodeId> = compound_named_ids
+            .iter()
+            .copied()
+            .filter(|id| early_exact_ids.contains(id))
+            .collect();
+        if named.contains(&top) {
+            return true;
+        }
+        let mut ids = named;
+        ids.push(top);
+        let nodes = store.get_nodes(&ids).unwrap_or_default();
+        let Some(top_sig) = nodes
+            .iter()
+            .find(|n| n.id == top)
+            .map(|n| &n.vname.signature)
+        else {
+            return false;
+        };
+        nodes
+            .iter()
+            .any(|n| n.id != top && is_member_of(top_sig, &n.vname.signature))
+    });
+    let recall_floor = if names_anchor_exactly {
+        f32::NEG_INFINITY
+    } else {
+        rerank_recall_floor()
+    };
     let confidence = if anchor_rescue_enabled() {
         anchor_rescued_confidence(
             base_confidence,
@@ -3300,7 +3440,7 @@ pub(crate) fn build_seed_set(
             max_rerank_score,
             exact_anchor_present,
             coverage_ok,
-            rerank_recall_floor(),
+            recall_floor,
         )
     } else {
         base_confidence
@@ -3944,6 +4084,64 @@ mod tests {
             top_node: node,
             anchors_emitted: 0,
         }
+    }
+
+    /// #1114: a member is owned by the type the query names by a compound
+    /// identifier; a type named by a plain word does not pull in members.
+    #[test]
+    fn is_member_of_named_type_matches_the_owner_only() {
+        let terms = [
+            rt("fields", 16, 0.69, None),
+            rt("ModelCallRecord", 101, 0.5, None),
+        ];
+        let n = |sig: &str| anchor_node("field", sig, 1, 1);
+        assert!(is_member_of_named_type(
+            &n("field:ModelCallRecord.model"),
+            &terms
+        ));
+        assert!(is_member_of_named_type(
+            &n("method:a.ModelCallRecord.new"),
+            &terms
+        ));
+        assert!(!is_member_of_named_type(
+            &n("field:ModelCallFields.cost"),
+            &terms
+        ));
+        assert!(!is_member_of_named_type(
+            &n("struct:ModelCallRecord"),
+            &terms
+        ));
+        let plain = [rt("record", 9, 0.7, None)];
+        assert!(!is_member_of_named_type(&n("field:record.model"), &plain));
+    }
+
+    /// #1114: `what fields does ModelCallRecord have` must not show
+    /// `ModelCallFields.cost` as an exact match; with no compound token in the
+    /// query, a segment match stays exact.
+    #[test]
+    fn names_a_query_term_drops_segment_matches_only_beside_a_named_symbol() {
+        let terms = [
+            rt("fields", 16, 0.69, None),
+            rt("ModelCallRecord", 101, 0.5, None),
+        ];
+        let n = |sig: &str| anchor_node("field", sig, 1, 1);
+        assert!(!names_a_query_term(
+            &n("field:ModelCallFields.cost"),
+            &terms
+        ));
+        assert!(names_a_query_term(&n("struct:ModelCallRecord"), &terms));
+        assert!(names_a_query_term(
+            &n("use:kestrel_types::ModelCallRecord"),
+            &terms
+        ));
+        assert!(names_a_query_term(
+            &n("field:ModelCallRecord.model"),
+            &terms
+        ));
+        assert!(names_a_query_term(&n("struct:Fields"), &terms));
+        let plain = [rt("fields", 16, 0.69, None), rt("cost", 9, 0.7, None)];
+        assert!(names_a_query_term(&n("field:ModelCallFields.cost"), &plain));
+        assert!(names_a_query_term(&n("interface:ModelCallFields"), &plain));
     }
 
     #[test]
@@ -6138,6 +6336,31 @@ mod tests {
         );
     }
 
+    /// #1115: the reranker's top pick may be a member of the named type
+    /// (`when is a StoreError returned` scored `StoreError.Sqlite` highest),
+    /// never a different type that only shares a word.
+    #[test]
+    fn a_member_of_the_named_type_counts_as_naming_it() {
+        assert!(is_member_of("variant:StoreError.Sqlite", "enum:StoreError"));
+        assert!(is_member_of("field:AgentSpec.role", "struct:AgentSpec"));
+        // #1160 review: the owner is the segment before the last `.`.
+        assert!(is_member_of(
+            "method:a.ModelCallRecord.new",
+            "struct:ModelCallRecord"
+        ));
+        assert!(is_member_of("field:Outer.Inner.x", "struct:Inner"));
+        assert!(!is_member_of("field:Outer.Inner.x", "struct:Outer"));
+        assert!(!is_member_of(
+            "method:ClaudeCodeAdapter.user",
+            "enum:EventKind"
+        ));
+        assert!(!is_member_of("struct:StoreError", "enum:StoreError"));
+        assert!(!is_member_of(
+            "variant:StoreErrorKind.Io",
+            "enum:StoreError"
+        ));
+    }
+
     /// `ask CoreNode` abstained: `CoreNode` exists only as `Node as CoreNode`,
     /// and parsers index the original name, so no token resolved. `references`
     /// already follows the alias; the seed set must too.
@@ -6205,6 +6428,202 @@ mod tests {
         assert_ne!(
             seed_set.confidence,
             Confidence::None,
+            "{:?}",
+            seed_set.terms
+        );
+    }
+
+    /// #1154: `ask skeleton_for_node_inner` abstained. The alias is one edit
+    /// from its original, so the typo correction claimed it first and measured
+    /// it by the original's frequency (generic), and the alias lookup never ran.
+    #[test]
+    fn build_seed_set_prefers_an_import_alias_over_a_typo_correction() {
+        use travsr_core::{Node, VName};
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(args)
+                .status()
+                .unwrap()
+        };
+        git(&["init", "-q"]);
+        std::fs::create_dir_all(repo.path().join("travsr-mcp/src")).unwrap();
+        std::fs::write(
+            repo.path().join("travsr-mcp/src/tools.rs"),
+            "use travsr_analysis::skeleton::skeleton_for_node as skeleton_for_node_inner;\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        store
+            .set_meta("repo_root", &repo.path().to_string_lossy())
+            .unwrap();
+
+        let path = "travsr-analysis/src/skeleton.rs";
+        let def = Node::new(
+            VName::new("corpus", "", path, "rust", "fn:skeleton_for_node"),
+            "function",
+        );
+        store.put_node(&def).unwrap();
+        // The aliasing file's import, as the Rust parser records it: under the
+        // original name, which is what scopes the alias search.
+        store
+            .put_node(&Node::new(
+                VName::new(
+                    "corpus",
+                    "",
+                    "travsr-mcp/src/tools.rs",
+                    "rust",
+                    "use:travsr_analysis::skeleton::skeleton_for_node",
+                ),
+                "import",
+            ))
+            .unwrap();
+        // Each segment of the original is common, as in travsr (freq 180), so
+        // measured by it the alias read as generic. No helper is a closer typo
+        // match than the original, so the correction is unique and fires.
+        for i in 0..400 {
+            for seg in ["skeleton", "for", "node"] {
+                let sig = format!("fn:{seg}_part_{i}");
+                store
+                    .put_node(&Node::new(
+                        VName::new("corpus", "", "other/src/lib.rs", "rust", &sig),
+                        "function",
+                    ))
+                    .unwrap();
+            }
+        }
+
+        let seed_set = build_seed_set(
+            &store,
+            "skeleton_for_node_inner",
+            &travsr_retrieval::OpenFilter,
+            vec![],
+            &HashMap::new(),
+            None,
+        );
+
+        assert_eq!(
+            seed_set.terms[0].top_node,
+            Some(def.id),
+            "{:?}",
+            seed_set.terms
+        );
+        assert_ne!(
+            seed_set.confidence,
+            Confidence::None,
+            "{:?}",
+            seed_set.terms
+        );
+    }
+
+    /// #1156: `ask stdio_tools_list` never tried the alias: a test named
+    /// `stdio_tools_list_contains_synonym_tools` contains the token, which
+    /// counted as a name match although no symbol is named `stdio_tools_list`.
+    #[test]
+    fn build_seed_set_tries_an_alias_when_only_a_longer_name_contains_it() {
+        use travsr_core::{Node, VName};
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        for args in [&["init", "-q"][..], &["add", "."][..]] {
+            std::fs::create_dir_all(repo.path().join("travsr-mcp/src")).unwrap();
+            std::fs::write(
+                repo.path().join("travsr-mcp/src/lib.rs"),
+                "pub use server::{tools_list as stdio_tools_list, tools_list_global};\n",
+            )
+            .unwrap();
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(args)
+                .status()
+                .unwrap();
+        }
+        store
+            .set_meta("repo_root", &repo.path().to_string_lossy())
+            .unwrap();
+        let def = Node::new(
+            VName::new(
+                "corpus",
+                "",
+                "travsr-mcp/src/server.rs",
+                "rust",
+                "fn:tools_list",
+            ),
+            "function",
+        );
+        let longer = Node::new(
+            VName::new(
+                "corpus",
+                "",
+                "travsr-mcp/tests/conformance.rs",
+                "rust",
+                "fn:stdio_tools_list_contains_synonym_tools",
+            ),
+            "function",
+        );
+        store.put_node(&def).unwrap();
+        store.put_node(&longer).unwrap();
+
+        let seed_set = build_seed_set(
+            &store,
+            "stdio_tools_list",
+            &travsr_retrieval::OpenFilter,
+            vec![],
+            &HashMap::new(),
+            None,
+        );
+
+        assert_eq!(
+            seed_set.terms[0].top_node,
+            Some(def.id),
+            "{:?}",
+            seed_set.terms
+        );
+    }
+
+    /// #1156 review: a plain word with name matches does not pay for the alias
+    /// git grep, so `use x::flush as sanitize` does not displace
+    /// `fn:sanitize_row` for `ask sanitize`.
+    #[test]
+    fn build_seed_set_keeps_name_matches_for_a_plain_word() {
+        use travsr_core::{Node, VName};
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("lib.rs"), "use x::flush as sanitize;\n").unwrap();
+        for args in [&["init", "-q"][..], &["add", "."][..]] {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(args)
+                .status()
+                .unwrap();
+        }
+        store
+            .set_meta("repo_root", &repo.path().to_string_lossy())
+            .unwrap();
+        let node = |path: &str, sig: &str| {
+            Node::new(VName::new("corpus", "", path, "rust", sig), "function")
+        };
+        let flush = node("x/src/lib.rs", "fn:flush");
+        let longer = node("row/src/lib.rs", "fn:sanitize_row");
+        store.put_node(&flush).unwrap();
+        store.put_node(&longer).unwrap();
+
+        let seed_set = build_seed_set(
+            &store,
+            "sanitize",
+            &travsr_retrieval::OpenFilter,
+            vec![],
+            &HashMap::new(),
+            None,
+        );
+
+        assert_ne!(
+            seed_set.terms[0].top_node,
+            Some(flush.id),
             "{:?}",
             seed_set.terms
         );

@@ -169,7 +169,7 @@ export function parseExecutionPath(raw: string): GraphData {
   // PROTOCOL, not prose: `get_callers` and friends print
   // `<sig> (<kind>) — <path>` and this splits on that exact
   // separator, so a punctuation sweep that reaches it breaks it.
-  const lineRe = /^(?:\[[^\]]+\]\s*)?(.+?)\s+\((\w+)\)\s+—\s+(.+)$/;
+  const lineRe = /^(?:\[[^\]]+\]\s*)?(.+?)\s+\((\w+)\)\s+[@\u2014]\s+(.+)$/;
   const nodes: GraphNode[] = [];
   for (const line of inner.split("\n")) {
     const t = line.trim();
@@ -1259,6 +1259,16 @@ export async function gatherHealth(
   })();
 
   const newest = logFiles.files[0];
+  // A repo sharing its folder name with another is listed as `parent/name`,
+  // so the open one is found by its index path (`<root>/.travsr/graph.db`).
+  const key = (p: string) => {
+    const resolved = path.resolve(p);
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  };
+  const activeRow =
+    root === undefined
+      ? undefined
+      : repos?.find((r) => key(path.dirname(path.dirname(r.path))) === key(root));
   return {
     daemonRunning,
     daemonDetail,
@@ -1277,7 +1287,7 @@ export async function gatherHealth(
     embedModels,
     agents,
     repos,
-    activeRepo: activeRepoName,
+    activeRepo: activeRow?.name ?? activeRepoName,
     languages,
     ...(languagesSkew !== undefined ? { languagesSkew } : {}),
     integrity,

@@ -424,6 +424,8 @@ pub struct InitSummary {
     pub embed_optional: bool,
     /// The repo has no commit yet, so freshness has no baseline (DEBT-013).
     pub no_commit: bool,
+    /// No git here (RFC-031 plain mode): kept fresh as files change, not per commit.
+    pub plain: bool,
     pub quiet: bool,
 }
 
@@ -495,7 +497,11 @@ pub fn render_summary(s: &InitSummary) -> Vec<String> {
             stage("Traced calls".to_string());
         }
         if s.keeping_fresh != "not_started" {
-            stage("Keeping it fresh on every commit".to_string());
+            stage(if s.plain {
+                "Keeping it fresh as files change".to_string()
+            } else {
+                "Keeping it fresh on every commit".to_string()
+            });
         }
         if !s.connected.tools.is_empty() {
             let names: Vec<&str> = s
@@ -866,6 +872,7 @@ mod tests {
             ],
             embed_optional: true,
             no_commit: false,
+            plain: false,
             quiet: false,
         }
     }
