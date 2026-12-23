@@ -143,7 +143,7 @@ pub fn parse(corpus: &str, abs_path: &Path, vname_path: &str) -> anyhow::Result<
     };
 
     while let Some(m) = iter.next() {
-        for &capture in m.captures {
+        for &capture in m.captures() {
             let Some(cap_name) = capture_names.get(capture.index as usize) else {
                 continue;
             };
@@ -339,7 +339,7 @@ pub fn parse(corpus: &str, abs_path: &Path, vname_path: &str) -> anyhow::Result<
                 }
                 _ => {}
             }
-        } // for &capture in m.captures
+        } // for &capture in m.captures()
     }
 
     // Dedup: a type with both `impl T` and `impl Trait for T` emits the same
@@ -497,7 +497,7 @@ fn find_parent_container(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<(
                     "generic_type" => {
                         // e.g. `impl<T> Container<T>` — base name is first type_identifier child
                         (0..type_node.child_count())
-                            .filter_map(|i| type_node.child(i as u32))
+                            .filter_map(|i| type_node.child(i))
                             .find(|c| c.kind() == "type_identifier")
                             .and_then(|c| c.utf8_text(source).ok().map(str::to_string))
                     }
@@ -571,7 +571,7 @@ fn extract_use_paths(
         }
         "use_list" => {
             for i in 0..node.child_count() {
-                let Some(child) = node.child(i as u32) else {
+                let Some(child) = node.child(i) else {
                     continue;
                 };
                 match child.kind() {

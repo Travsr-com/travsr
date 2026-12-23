@@ -180,7 +180,7 @@ fn collect(
     let mut cursor = QueryCursor::new();
     let mut iter = cursor.matches(&query, tree.root_node(), source);
     while let Some(m) = iter.next() {
-        for cap in m.captures {
+        for cap in m.captures() {
             if let Ok(name) = cap.node.utf8_text(source) {
                 out.insert(name.to_string());
             }

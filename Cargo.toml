@@ -24,7 +24,7 @@ edition = "2021"
 license = "Apache-2.0"
 authors = ["Travsr Contributors"]
 repository = "https://github.com/Travsr-com/travsr"
-rust-version = "1.89"
+rust-version = "1.90"
 
 [workspace.dependencies]
 travsr-error           = { path = "crates/travsr-error" }
@@ -41,8 +41,8 @@ travsr-plugin-host     = { path = "crates/travsr-plugin-host" }
 # (2) The 0.21.x line pinned `time = ">=0.3.23, <0.3.42"` in tract-linalg's
 #     build script, which capped the whole workspace below the RUSTSEC-2026-0009
 #     fix (time 0.3.47). 0.22.x relaxes that to `time = "^0.3.23"`.
-# tract 0.22 declares rust_version 1.85. That is below this workspace's 1.89
-# MSRV, set by rusqlite 0.41 (1.89; `time` 0.3.46+ needs 1.88), so tract is
+# tract 0.22 declares rust_version 1.85. That is below this workspace's 1.90
+# MSRV, set by tree-sitter 0.27 (1.90; rusqlite 0.41 needs 1.89), so tract is
 # not the binding constraint. 0.23+ would drop `time` entirely but needs 1.91.
 tract-onnx = "0.22.2"
 # tract's SimplePlan does not itself parallelize across the batch dimension
@@ -58,7 +58,7 @@ rayon = "1"
 # encode), so they stay off for no functional loss. The MSRV half of this note
 # has expired: `progressbar` (indicatif -> console -> time-core) needs
 # edition2024, which was the blocker at the old 1.75 MSRV but is stable from
-# 1.85 and so is fine at the current 1.89. Being training-only is now the whole
+# 1.85 and so is fine at the current 1.90. Being training-only is now the whole
 # reason, and it is reason enough.
 # One of onig/fancy-regex is mandatory (pre-tokenizer regex splitting) -
 # fancy-regex is pure Rust, unlike onig which needs the Oniguruma C library
@@ -78,7 +78,7 @@ opentelemetry         = { version = "0.32", default-features = false, features =
 opentelemetry_sdk     = { version = "0.32.1", features = ["rt-tokio"] }
 opentelemetry-otlp    = { version = "0.32", default-features = false, features = ["grpc-tonic", "trace"] }
 tracing-opentelemetry = "0.33"
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 sha2 = "0.11"
 tar = "0.4"
 flate2 = "1.1"
@@ -87,7 +87,7 @@ clap = { version = "4", features = ["derive"] }
 blake3 = "1"
 tempfile = "3"
 streaming-iterator = "0.1"
-tree-sitter            = "0.26"
+tree-sitter            = "0.27"
 tree-sitter-typescript = "0.23"
 tree-sitter-rust       = "0.24"
 tree-sitter-python     = "0.25"
@@ -96,12 +96,12 @@ tree-sitter-java       = "0.23"
 tree-sitter-kotlin-ng  = "1.1"
 tree-sitter-ruby       = "0.23"
 tree-sitter-c-sharp    = "0.23"
-tree-sitter-php        = "0.24"
+tree-sitter-php        = "0.25"
 tree-sitter-scala      = "0.26"
 tree-sitter-cpp        = "0.23"
 tree-sitter-c          = "0.24"
 tree-sitter-swift      = "0.7"
-tree-sitter-dart       = "0.2"
+tree-sitter-dart       = "0.3"
 tree-sitter-objc       = "3.0.2"
 walkdir = "2"
 ignore = "0.4"
@@ -115,7 +115,7 @@ dashmap = "5"
 getrandom = "0.2"
 axum             = { version = "0.7", features = ["macros"] }
 tower            = { version = "0.4" }
-tower-http       = { version = "0.6", features = ["trace"] }
+tower-http       = { version = "0.7", features = ["trace"] }
 reqwest          = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 hmac             = "0.13"
 uuid             = { version = "1", features = ["v4"] }

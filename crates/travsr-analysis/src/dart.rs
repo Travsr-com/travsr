@@ -17,11 +17,11 @@ pub const CONFIG: LanguageConfig = LanguageConfig {
 (mixin_declaration     name: (identifier) @mixin.name)
 (extension_declaration name: (identifier) @extension.name)
 (enum_declaration      name: (identifier) @enum.name)
-(enum_constant name: (identifier) @variant.name)
+(enum_entry name: (identifier) @variant.name)
 (type_alias . (type_identifier) @typedef.name)
 (function_signature    name: (identifier) @fn.name)
-(class_body (class_member (declaration (initialized_identifier_list (initialized_identifier name: (identifier) @field.name)))))
-(class_body (class_member (declaration (getter_signature name: (identifier) @field.name))))
+(class_body (member_declaration (declaration (initialized_identifier_list (initialized_identifier name: (identifier) @field.name)))))
+(class_body (member_declaration (declaration (getter_signature name: (identifier) @field.name))))
 (import_or_export)     @import
 "#,
     capture_kinds: &[

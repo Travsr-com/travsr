@@ -347,7 +347,7 @@ fn extract_file_call_edges(
     let refs: Vec<ScipRef> = Vec::new();
 
     while let Some(m) = iter.next() {
-        for &cap in m.captures {
+        for &cap in m.captures() {
             let Some(cap_name) = cap_names.get(cap.index as usize) else {
                 continue;
             };
@@ -398,7 +398,7 @@ fn extract_file_call_edges(
                     // guessing by unique leaf name; `None` keeps the
                     // pre-#529 leaf-fallback behavior unchanged.
                     let recv_type = m
-                        .captures
+                        .captures()
                         .iter()
                         .find(|c| {
                             cap_names.get(c.index as usize).map(String::as_str) == Some("call.recv")
@@ -518,7 +518,7 @@ fn extract_file_call_edges(
                         continue;
                     }
                     let recv_type = m
-                        .captures
+                        .captures()
                         .iter()
                         .find(|c| {
                             cap_names.get(c.index as usize).map(String::as_str)
@@ -841,7 +841,7 @@ fn find_parent_impl_type(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<S
                 return match type_node.kind() {
                     "type_identifier" => type_node.utf8_text(source).ok().map(str::to_string),
                     "generic_type" => (0..type_node.child_count())
-                        .filter_map(|i| type_node.child(i as u32))
+                        .filter_map(|i| type_node.child(i))
                         .find(|c| c.kind() == "type_identifier")
                         .and_then(|c| c.utf8_text(source).ok().map(str::to_string)),
                     _ => None,
@@ -1403,7 +1403,7 @@ fn scaffold() {
         let mut cursor = QueryCursor::new();
         let mut iter = cursor.matches(&query, tree.root_node(), source);
         while let Some(m) = iter.next() {
-            let Some(method_cap) = m.captures.iter().find(|c| {
+            let Some(method_cap) = m.captures().iter().find(|c| {
                 cap_names.get(c.index as usize).map(String::as_str) == Some("call.method")
             }) else {
                 continue;
@@ -1411,7 +1411,7 @@ fn scaffold() {
             if method_cap.node.utf8_text(source) != Ok(method_name) {
                 continue;
             }
-            let recv_cap = m.captures.iter().find(|c| {
+            let recv_cap = m.captures().iter().find(|c| {
                 cap_names.get(c.index as usize).map(String::as_str) == Some("call.recv")
             })?;
             let enclosing_fn = enclosing_function_item(recv_cap.node)?;
@@ -1733,12 +1733,12 @@ fn scaffold() {
             let mut cursor = QueryCursor::new();
             let mut iter = cursor.matches(&query, tree.root_node(), source.as_slice());
             while let Some(m) = iter.next() {
-                let Some(method_cap) = m.captures.iter().find(|c| {
+                let Some(method_cap) = m.captures().iter().find(|c| {
                     cap_names.get(c.index as usize).map(String::as_str) == Some("call.method")
                 }) else {
                     continue;
                 };
-                let Some(recv_cap) = m.captures.iter().find(|c| {
+                let Some(recv_cap) = m.captures().iter().find(|c| {
                     cap_names.get(c.index as usize).map(String::as_str) == Some("call.recv")
                 }) else {
                     continue;

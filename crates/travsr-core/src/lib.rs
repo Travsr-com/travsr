@@ -43,7 +43,7 @@ pub mod noise;
 ///       re-parses files that changed, so an ObjC repo would hold collapsed
 ///       signatures for untouched files and full selectors for the rest, with
 ///       nothing able to tell the halves apart.
-///   4 - current: Phase A now emits enum members as `variant:Enum.Member`
+///   4 - Phase A now emits enum members as `variant:Enum.Member`
 ///       nodes (and Rust union fields as `field:U.f`), landed in #1023 without
 ///       a version bump. That is the same shape as the v2 entry: Phase A
 ///       captures nodes an older database lacks, and incremental reindex only
@@ -51,6 +51,20 @@ pub mod noise;
 ///       variants for any untouched file (`find_references ReindexCommit` found
 ///       nothing, #1053) with nothing to tell it apart from a file that truly
 ///       has none. Bumping forces the full re-parse that back-fills them.
+///   5 - Rust `use` paths now resolve `super::`, `self::` and
+///       `crate::` and module directories (#1130), so Phase A emits Rust
+///       import edges an older database lacks. Linking runs only for files the
+///       incremental reindex re-parses, so a database built before #1130 keeps
+///       no Rust import links for any untouched file (a plain `travsr init`
+///       after upgrading still showed none). Bumping forces the full re-parse
+///       that links them.
+///   6 - a Rust `use` of a sibling workspace crate
+///       (`use kestrel_store::Store`) now links to that crate's files (#1120).
+///       Same shape as 5: the edges are written only when a file is
+///       re-parsed, so a database built at 5 keeps none for untouched files.
+///   7 - current: a bare Rust `use` of a child module the file declares
+///       (`mod ffi; pub use ffi::FfiMarker;`) now links to that module's
+///       files (#1120). Same shape as 5 and 6.
 ///
 /// The constant does not invalidate anything by itself. It is a marker some code
 /// paths compare against, and only those paths act on a bump:
@@ -71,7 +85,7 @@ pub mod noise;
 /// schema version only, so queries keep answering from the old-format graph: it
 /// is stale, not corrupt, and the write-path refusals above are what stop the
 /// two formats from ever mixing.
-pub const SIGNATURE_FORMAT_VERSION: u8 = 4;
+pub const SIGNATURE_FORMAT_VERSION: u8 = 7;
 
 // ── Corpus derivation (ARCH-102) ─────────────────────────────────────────────
 
@@ -156,9 +170,13 @@ fn sanitize_local(s: &str) -> String {
 /// Used by the indexer dispatcher ([`Language::from_extension`]) and stored on
 /// the `nodes.language` column. The `#[non_exhaustive]` attribute prevents
 /// external crates from writing exhaustive matches — Phase 4 will add `Go`
-/// without a breaking change. **Within the travsr workspace** the compiler
-/// still enforces exhaustive matches, so adding a variant is a compile-time
-/// forcing function that updates every dispatch site.
+/// without a breaking change. **Within the travsr workspace** only a `match`
+/// with no catch-all (such as [`Language::as_str`]) is forced to cover a new
+/// variant; the dispatch and lookup sites (`from_extension`, `from_str`, and
+/// the `_ => ParseOutput::default()` arms) end in a catch-all, so a new variant
+/// compiles without touching them and silently no-ops until wired by hand.
+/// Adding a variant is therefore not a complete forcing function; see RFC-032
+/// §1.3, which measured this.
 ///
 /// See RFC-003 and ADR-005 for the design rationale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -80,8 +80,10 @@ pub fn tail_parts(name: &str) -> Option<Vec<&str>> {
 /// Outcome of [`unregister_resolving`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum UnregisterResult {
-    /// The entry was found and removed.
-    Removed,
+    /// The entry was found and removed. Carries the registry key that was
+    /// removed, which is the repo root the sandbox derived its grants from
+    /// (#575).
+    Removed(String),
     /// No entry matched by key, cleaned key, or basename.
     NotFound,
     /// A basename matched more than one entry; the caller must disambiguate
@@ -468,7 +470,7 @@ pub fn unregister_resolving(name: &str) -> anyhow::Result<UnregisterResult> {
     // 1. Exact key.
     if repos.remove(name).is_some() {
         write_registry_atomic(&reg_path, &repos)?;
-        return Ok(UnregisterResult::Removed);
+        return Ok(UnregisterResult::Removed(name.to_string()));
     }
 
     // 2. Cleaned (verbatim-stripped) key — what the list actually printed.
@@ -481,7 +483,7 @@ pub fn unregister_resolving(name: &str) -> anyhow::Result<UnregisterResult> {
     if clean_matches.len() == 1 {
         repos.remove(&clean_matches[0]);
         write_registry_atomic(&reg_path, &repos)?;
-        return Ok(UnregisterResult::Removed);
+        return Ok(UnregisterResult::Removed(clean_matches[0].clone()));
     }
 
     // 3. A trailing part of the path, such as the name `repos_list` prints — unambiguous only.
@@ -500,7 +502,7 @@ pub fn unregister_resolving(name: &str) -> anyhow::Result<UnregisterResult> {
         1 => {
             repos.remove(&base_matches[0]);
             write_registry_atomic(&reg_path, &repos)?;
-            Ok(UnregisterResult::Removed)
+            Ok(UnregisterResult::Removed(base_matches[0].clone()))
         }
         _ => Ok(UnregisterResult::Ambiguous(
             base_matches
@@ -960,7 +962,7 @@ mod tests {
             // Removal by basename (what the list now shows) resolves to the key.
             assert_eq!(
                 unregister_resolving("travsr").unwrap(),
-                UnregisterResult::Removed
+                UnregisterResult::Removed(r"D:\com.travsr\travsr".to_string())
             );
             assert!(all_repos().unwrap().is_empty());
 
@@ -968,7 +970,7 @@ mod tests {
             register(r"D:\com.travsr\travsr", &home.join("t/graph.db")).unwrap();
             assert_eq!(
                 unregister_resolving(r"D:\com.travsr\travsr").unwrap(),
-                UnregisterResult::Removed
+                UnregisterResult::Removed(r"D:\com.travsr\travsr".to_string())
             );
 
             // Unknown name → NotFound (no registry mutation).
@@ -995,7 +997,7 @@ mod tests {
             assert_eq!(all_repos().unwrap().len(), 2);
             assert_eq!(
                 unregister_resolving("b/travsr").unwrap(),
-                UnregisterResult::Removed
+                UnregisterResult::Removed(r"D:\b\travsr".to_string())
             );
             assert_eq!(
                 all_repos().unwrap().into_keys().collect::<Vec<_>>(),
@@ -1022,7 +1024,7 @@ mod tests {
             assert_eq!(all_repos().unwrap().len(), 1);
             assert_eq!(
                 unregister_resolving("a/core").unwrap(),
-                UnregisterResult::Removed
+                UnregisterResult::Removed("/mnt/backup/a/core".to_string())
             );
             assert!(all_repos().unwrap().is_empty());
         });

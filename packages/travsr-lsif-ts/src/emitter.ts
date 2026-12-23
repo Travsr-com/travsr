@@ -11,7 +11,7 @@
  * Spec ref: https://microsoft.github.io/language-server-protocol/specifications/lsif/0.4.0/specification/
  */
 
-import * as ts from 'typescript';
+import type * as ts from 'typescript/ast';
 
 /**
  * Strip a Windows extended-length path prefix (`\\?\`, `\\?\UNC\`) so an emitted

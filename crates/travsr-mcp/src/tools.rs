@@ -68,11 +68,42 @@ fn dependency_arg_hint(store: &SqliteStore, file: &str) -> Option<String> {
     }
 }
 
+/// #1120: the indexed files an import resolves to, as a row suffix
+/// (` → crates/x/src/lib.rs`, several joined by `, `; empty when none, as for
+/// an external crate) and their ids. Candidates the indexer emitted for files
+/// that do not exist have no node, so they drop out here. Not `->`: the MCP
+/// sanitizer escapes `>`.
+fn resolved_files(store: &SqliteStore, import: NodeId) -> (String, Vec<NodeId>) {
+    let targets: Vec<NodeId> = store
+        .iter_edges_from(import)
+        .unwrap_or_default()
+        .iter()
+        .filter(|e| e.kind.as_str() == "resolves-to")
+        .map(|e| e.dst)
+        .collect();
+    let files: Vec<CoreNode> = store
+        .get_nodes(&targets)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|n| n.kind == "file")
+        .collect();
+    if files.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    let paths: Vec<&str> = files.iter().map(|n| n.vname.path.as_str()).collect();
+    (
+        format!(" → {}", paths.join(", ")),
+        files.iter().map(|n| n.id).collect(),
+    )
+}
+
 /// Transitive variant of `get_dependencies`: BFS over `depends` edges from the
 /// seed file node, up to `depth` hops. Results are in BFS order — direct
 /// dependencies first (no prefix), then each deeper hop indented with `  ↳ `
 /// per level so the UI can render the tree depth. Deduplicated by node id, so a
-/// diamond import graph lists each module once.
+/// diamond import graph lists each module once. An import's row names the files
+/// it resolves to ([`resolved_files`]), and the next hop continues from those
+/// files' own imports (#1120).
 ///
 /// `depth` is caller-clamped (server dispatch clamps to 1..=10); a runaway graph
 /// still terminates because every node is visited at most once.
@@ -128,8 +159,14 @@ fn get_dependencies_transitive_raw(store: &SqliteStore, file: &str, depth: u32) 
         let prefix = "  ↳ ".repeat(hop as usize); // hop 0 = direct → no prefix
         for dst_id in new_dsts {
             if let Some(dst_node) = node_map.get(&dst_id) {
-                lines.push(format!("{prefix}{}", display_label(dst_node)));
+                let (suffix, files) = resolved_files(store, dst_id);
+                lines.push(format!("{prefix}{}{suffix}", display_label(dst_node)));
                 queue.push_back((dst_id, hop + 1));
+                for f in files {
+                    if visited.insert(f) {
+                        queue.push_back((f, hop + 1));
+                    }
+                }
             }
         }
     }
@@ -193,7 +230,11 @@ fn get_dependencies_raw(store: &SqliteStore, file: &str) -> String {
         .collect();
     let mut lines: Vec<String> = ids
         .iter()
-        .filter_map(|id| node_map.get(id).map(|n| display_label(n).into_owned()))
+        .filter_map(|id| {
+            node_map
+                .get(id)
+                .map(|n| format!("{}{}", display_label(n), resolved_files(store, *id).0))
+        })
         .collect();
     if total_deps > DEFAULT_DEPS_TOP_K {
         lines.push(format!(
@@ -7808,7 +7849,7 @@ pub fn repos_prune() -> String {
 pub fn repos_remove(name: &str) -> String {
     use travsr_store::registry::UnregisterResult;
     match travsr_store::registry::unregister_resolving(name) {
-        Ok(UnregisterResult::Removed) => "ok".to_string(),
+        Ok(UnregisterResult::Removed(_)) => "ok".to_string(),
         Ok(UnregisterResult::NotFound) => "not found".to_string(),
         Ok(UnregisterResult::Ambiguous(paths)) => format!("ambiguous: {}", paths.join(", ")),
         Err(e) => {
@@ -11678,6 +11719,10 @@ fn get_graph_json_raw(
         // File mode: the import schema uses a two-hop chain
         //   file --[Depends]--> import_node --[ResolvesTo]--> file
         // Look through the intermediary to emit direct file→file edges.
+        // Rust's `mod foo;` is the same shape through a defined node,
+        //   file --[DefinesBinding]--> file-module --[ResolvesTo]--> file
+        // so it is followed too (#1130); other defined symbols have no
+        // ResolvesTo edges and add nothing.
         if kind_filter == "file" {
             use travsr_core::EdgeKind;
             if direction == "deps" || direction == "both" {
@@ -11685,8 +11730,30 @@ fn get_graph_json_raw(
                     // Batch: collect all ResolvesTo target ids across all Depends hops,
                     // then fetch once instead of one get_node per res.dst.
                     let mut res_targets: Vec<NodeId> = Vec::new();
+                    // Intermediaries to look through: every import (Depends),
+                    // and of the nodes the file defines only its `mod foo;`
+                    // declarations. One batched lookup keeps a file with
+                    // hundreds of functions from costing hundreds of edge
+                    // queries per step (review of #1132).
+                    let defined: Vec<NodeId> = dep_edges
+                        .iter()
+                        .filter(|e| matches!(e.kind, EdgeKind::DefinesBinding))
+                        .map(|e| e.dst)
+                        .collect();
+                    let file_modules: HashSet<NodeId> = store
+                        .get_nodes(&defined)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|n| n.kind == "file-module")
+                        .map(|n| n.id)
+                        .collect();
                     for dep in &dep_edges {
-                        if !matches!(dep.kind, EdgeKind::Depends) {
+                        let via = match dep.kind {
+                            EdgeKind::Depends => true,
+                            EdgeKind::DefinesBinding => file_modules.contains(&dep.dst),
+                            _ => false,
+                        };
+                        if !via {
                             continue;
                         }
                         if let Ok(res_edges) = store.iter_edges_from(dep.dst) {
@@ -11705,7 +11772,7 @@ fn get_graph_json_raw(
                         .collect();
                     for target_id in res_targets {
                         if let Some(target) = node_map.get(&target_id) {
-                            if target.kind != "file" {
+                            if target.kind != "file" || target.id == current_id {
                                 continue;
                             }
                             if edge_seen.insert((current_id, target.id, "imports")) {
@@ -11735,7 +11802,10 @@ fn get_graph_json_raw(
                         }
                         if let Ok(rev_dep_edges) = store.iter_edges_to(rev_res.src) {
                             for rev_dep in &rev_dep_edges {
-                                if matches!(rev_dep.kind, EdgeKind::Depends) {
+                                if matches!(
+                                    rev_dep.kind,
+                                    EdgeKind::Depends | EdgeKind::DefinesBinding
+                                ) {
                                     source_ids.push(rev_dep.src);
                                 }
                             }
@@ -11749,7 +11819,7 @@ fn get_graph_json_raw(
                         .collect();
                     for source_id in source_ids {
                         if let Some(source) = node_map.get(&source_id) {
-                            if source.kind != "file" {
+                            if source.kind != "file" || source.id == current_id {
                                 continue;
                             }
                             if edge_seen.insert((source.id, current_id, "imports")) {
@@ -15228,6 +15298,39 @@ mod tests {
         assert!(trans.contains("c.ts"), "transitive c.ts missing: {trans}");
     }
 
+    /// #1120: an import row names the file it resolves to, and the transitive
+    /// tree continues from that file's own imports. An import with no indexed
+    /// target (an external crate) keeps a bare row.
+    #[test]
+    fn get_dependencies_names_and_follows_the_resolved_file() {
+        use travsr_core::{EdgeKind, Node, VName};
+        let file = |path: &str| Node::new(VName::new("", "", path, "rust", "file"), "file");
+        let import =
+            |path: &str, sig: &str| Node::new(VName::new("", "", path, "rust", sig), "import");
+        let a = file("a/src/lib.rs");
+        let b = file("b/src/lib.rs");
+        let use_b = import("a/src/lib.rs", "use:b::Store");
+        let use_serde = import("b/src/lib.rs", "use:serde::Serialize");
+        let store = make_store(
+            &[a.clone(), b.clone(), use_b.clone(), use_serde.clone()],
+            &[
+                (a.id, use_b.id, EdgeKind::Depends),
+                (use_b.id, b.id, EdgeKind::ResolvesTo),
+                (b.id, use_serde.id, EdgeKind::Depends),
+            ],
+        );
+        let direct = get_dependencies(&store, "a/src/lib.rs", false, 3);
+        assert!(direct.contains("use:b::Store → b/src/lib.rs"), "{direct}");
+        let trans = get_dependencies(&store, "a/src/lib.rs", true, 3);
+        assert!(trans.contains("use:b::Store → b/src/lib.rs"), "{trans}");
+        assert!(
+            trans
+                .lines()
+                .any(|l| l.trim_start().trim_start_matches("↳ ").trim() == "use:serde::Serialize"),
+            "{trans}"
+        );
+    }
+
     /// A transitive tree is capped at 500 rows in BFS order and says so: the
     /// direct dependency stays, the 600-file second hop is cut.
     #[test]
@@ -15584,6 +15687,82 @@ mod tests {
     }
 
     // ── P3 overview / LOD tests ────────────────────────────────────────────────
+
+    /// #1130: Rust's `mod foo;` (file --DefinesBinding--> file-module
+    /// --ResolvesTo--> file) is a file-level link in both directions, and a
+    /// defined symbol without ResolvesTo edges adds nothing.
+    #[test]
+    fn file_graph_follows_rust_mod_declarations() {
+        use travsr_core::{Edge, EdgeKind, Node, VName};
+        let mut store = travsr_store::SqliteStore::open_in_memory().unwrap();
+        let parent = Node::new(VName::new("", "", "src/ui/mod.rs", "rust", "file"), "file");
+        let child = Node::new(
+            VName::new("", "", "src/ui/terminal.rs", "rust", "file"),
+            "file",
+        );
+        let filemod = Node::new(
+            VName::new("", "", "src/ui/mod.rs", "rust", "filemod:terminal"),
+            "file-module",
+        );
+        let func = Node::new(
+            VName::new("", "", "src/ui/mod.rs", "rust", "fn:run"),
+            "function",
+        );
+        for n in [&parent, &child, &filemod, &func] {
+            store.put_node(n).unwrap();
+        }
+        store
+            .put_edge(&Edge::new(parent.id, filemod.id, EdgeKind::DefinesBinding))
+            .unwrap();
+        store
+            .put_edge(&Edge::new(parent.id, func.id, EdgeKind::DefinesBinding))
+            .unwrap();
+        store
+            .put_edge(&Edge::new(filemod.id, child.id, EdgeKind::ResolvesTo))
+            .unwrap();
+
+        let graph = |query: &str| -> serde_json::Value {
+            let raw = get_graph_json(
+                &store,
+                &GraphJsonParams {
+                    query,
+                    direction: "both",
+                    depth: 2,
+                    kind_filter: "file",
+                    provenance: "",
+                    token_budget: 0,
+                    mode: "",
+                    path_prefix: "",
+                },
+            );
+            let body = raw
+                .trim_start_matches("<travsr-data>")
+                .split("</travsr-data>")
+                .next()
+                .unwrap()
+                .trim();
+            serde_json::from_str(body).unwrap()
+        };
+        for query in ["src/ui/terminal.rs", "src/ui/mod.rs"] {
+            let g = graph(query);
+            let nodes: Vec<&str> = g["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| n["path"].as_str().unwrap())
+                .collect();
+            assert_eq!(nodes.len(), 2, "{query}: both files, nothing else: {g}");
+            assert!(
+                nodes.contains(&"src/ui/mod.rs") && nodes.contains(&"src/ui/terminal.rs"),
+                "{g}"
+            );
+            assert_eq!(
+                g["edges"].as_array().unwrap().len(),
+                1,
+                "{query}: one mod.rs -> terminal.rs link: {g}"
+            );
+        }
+    }
 
     fn make_file_graph_store() -> travsr_store::SqliteStore {
         use travsr_core::{Edge, EdgeKind, Node, VName};
