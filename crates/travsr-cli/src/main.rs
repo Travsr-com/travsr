@@ -951,6 +951,7 @@ fn init_tracing(
                 );
             }
         }
+        None
     }
 }
 
