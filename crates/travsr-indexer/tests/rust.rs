@@ -475,12 +475,16 @@ fn a_single_segment_path_names_the_enclosing_module() {
     assert_eq!(got, vec!["crates/cli/src/lib.rs".to_string()]);
 
     // A file never links to itself, and a flat test's own root is itself.
-    let got = resolved_targets(
-        "use crate::Config;\n",
-        "crates/cli/src/lib.rs",
-        &["crates/cli/src/lib.rs", "crates/cli/src/main.rs"],
-    );
-    assert_eq!(got, vec!["crates/cli/src/main.rs".to_string()]);
+    // In a package with both `src/lib.rs` and `src/main.rs`, each is its own
+    // crate, so `crate::` from one never names the other.
+    for file in ["crates/cli/src/lib.rs", "crates/cli/src/main.rs"] {
+        let got = resolved_targets(
+            "use crate::Config;\n",
+            file,
+            &["crates/cli/src/lib.rs", "crates/cli/src/main.rs"],
+        );
+        assert!(got.is_empty(), "{file}: {got:?}");
+    }
     let got = resolved_targets(
         "use crate::Helper;\n",
         "crates/cli/tests/it.rs",

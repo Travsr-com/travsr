@@ -595,10 +595,17 @@ fn module_files(dir: &Path, module: &RustModule<'_>) -> Vec<String> {
         if root_dir_holds_crate_roots(&dir) {
             Vec::new()
         } else if last == "src" {
-            ["lib.rs", "main.rs"]
+            let roots: Vec<String> = ["lib.rs", "main.rs"]
                 .iter()
                 .map(|f| slash_path(&dir.join(f)))
-                .collect()
+                .collect();
+            // From `lib.rs` or `main.rs` itself, `crate::` names that file;
+            // the other root is a different crate (review of #1132).
+            if roots.contains(&slash_path(module.file)) {
+                Vec::new()
+            } else {
+                roots
+            }
         } else {
             vec![slash_path(&dir.join("main.rs"))]
         }
