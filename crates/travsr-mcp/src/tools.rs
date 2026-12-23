@@ -1457,9 +1457,10 @@ pub fn get_dependencies_global(
         let result = if result.is_empty() || single {
             result
         } else {
+            let label = repo_short_name(repo_name, repos);
             result
                 .lines()
-                .map(|l| format!("[{repo_name}] {l}"))
+                .map(|l| format!("[{label}] {l}"))
                 .collect::<Vec<_>>()
                 .join("\n")
         };
@@ -1514,9 +1515,10 @@ pub fn get_callers_global(
         if result.is_empty() || single {
             result
         } else {
+            let label = repo_short_name(repo_name, repos);
             result
                 .lines()
-                .map(|l| format!("[{repo_name}] {l}"))
+                .map(|l| format!("[{label}] {l}"))
                 .collect::<Vec<_>>()
                 .join("\n")
         }
@@ -3247,9 +3249,10 @@ pub fn find_references_global(
         let result = if result.is_empty() || single {
             result
         } else {
+            let label = repo_short_name(repo_name, repos);
             result
                 .lines()
-                .map(|l| format!("[{repo_name}] {l}"))
+                .map(|l| format!("[{label}] {l}"))
                 .collect::<Vec<_>>()
                 .join("\n")
         };
@@ -4388,9 +4391,10 @@ pub fn find_pattern_global(
         if result.is_empty() || single {
             result
         } else {
+            let label = repo_short_name(repo_name, repos);
             result
                 .lines()
-                .map(|l| format!("[{repo_name}] {l}"))
+                .map(|l| format!("[{label}] {l}"))
                 .collect::<Vec<_>>()
                 .join("\n")
         }
@@ -5013,9 +5017,10 @@ pub fn get_blast_radius_global(
         if result.is_empty() || single {
             result
         } else {
+            let label = repo_short_name(repo_name, repos);
             result
                 .lines()
-                .map(|l| format!("[{repo_name}] {l}"))
+                .map(|l| format!("[{label}] {l}"))
                 .collect::<Vec<_>>()
                 .join("\n")
         }
@@ -7007,9 +7012,10 @@ pub fn search_symbol_global(
             if result.is_empty() || single {
                 result
             } else {
+                let label = repo_short_name(repo_name, repos);
                 result
                     .lines()
-                    .map(|l| format!("[{repo_name}] {l}"))
+                    .map(|l| format!("[{label}] {l}"))
                     .collect::<Vec<_>>()
                     .join("\n")
             }
@@ -7039,9 +7045,10 @@ pub fn search_symbol_global(
                         let text = if single {
                             result
                         } else {
+                            let label = repo_short_name(repo_name, repos);
                             result
                                 .lines()
-                                .map(|l| format!("[{repo_name}] {l}"))
+                                .map(|l| format!("[{label}] {l}"))
                                 .collect::<Vec<_>>()
                                 .join("\n")
                         };
@@ -7696,6 +7703,24 @@ pub fn synonym_list(store: &SqliteStore) -> String {
 // fed to an LLM. The registry is global (independent of the open store), so these
 // are valid on the stdio server regardless of which repo it was started for.
 
+/// The name a repo is shown by: the shortest trailing part of its registry key
+/// `name` that `resolve_repo_arg` takes back to this repo's graph.db among all
+/// of `repos`, or the verbatim-stripped key when no trailing part does. Global
+/// results are labelled with it and `repos_list` lists repos by it, so every
+/// label works as the `repo` argument.
+pub(crate) fn repo_short_name(name: &str, repos: &HashMap<String, PathBuf>) -> String {
+    let full = travsr_store::registry::strip_verbatim_prefix(name).into_owned();
+    let db = repos.get(name);
+    let parts = travsr_store::registry::path_parts(&full);
+    (1..=parts.len())
+        .map(|n| parts[parts.len() - n..].join("/"))
+        .find(|tail| {
+            crate::server::resolve_repo_name(repos, tail, &|_| true)
+                .is_ok_and(|key| repos.get(&key) == db)
+        })
+        .unwrap_or(full)
+}
+
 /// List registry entries as TSV: `name\tdb_path\t{0|1}\tstatus`, where the
 /// boolean says whether graph.db is on disk and `status` (#454) is one of
 /// `indexed` / `index_missing` / `not_indexed` / `unknown`. The boolean column
@@ -7718,13 +7743,12 @@ pub fn repos_list_where(keep: impl Fn(&str) -> bool) -> String {
     let mut rows: Vec<(String, travsr_store::registry::RepoEntry)> =
         repos.into_iter().filter(|(k, _)| keep(k)).collect();
     rows.sort_by(|a, b| a.0.cmp(&b.0));
-    let keys: Vec<Vec<&str>> = rows
+    let dbs: HashMap<String, PathBuf> = rows
         .iter()
-        .map(|(name, _)| travsr_store::registry::path_parts(name))
+        .map(|(k, entry)| (k.clone(), entry.db_path.clone()))
         .collect();
     rows.iter()
-        .zip(&keys)
-        .map(|((name, entry), parts)| {
+        .map(|(name, entry)| {
             let status = entry.index_status();
             let exists = if status == travsr_store::registry::IndexStatus::Indexed {
                 "1"
@@ -7734,13 +7758,7 @@ pub fn repos_list_where(keep: impl Fn(&str) -> bool) -> String {
             // UX-018: emit the basename as the display Name and the verbatim-
             // stripped full path, matching the CLI `repos` table. `repos_remove`
             // resolves either back to the registry key.
-            let display = (1..=parts.len())
-                .map(|n| &parts[parts.len() - n..])
-                .find(|tail| keys.iter().filter(|other| other.ends_with(tail)).count() == 1)
-                .map_or_else(
-                    || travsr_store::registry::display_name(name),
-                    |tail| tail.join("/"),
-                );
+            let display = repo_short_name(name, &dbs);
             let path =
                 travsr_store::registry::strip_verbatim_prefix(&entry.db_path.to_string_lossy())
                     .into_owned();
@@ -8219,9 +8237,10 @@ pub fn get_execution_path_global(
         if result.is_empty() || single {
             result
         } else {
+            let label = repo_short_name(repo_name, repos);
             result
                 .lines()
-                .map(|l| format!("[{repo_name}] {l}"))
+                .map(|l| format!("[{label}] {l}"))
                 .collect::<Vec<_>>()
                 .join("\n")
         }
@@ -8313,14 +8332,15 @@ pub fn get_repo_map_global(repos: &HashMap<String, PathBuf>, repo: Option<&str>)
         // Multi-repo mode prefixes every line with `[repo] `; reserve those bytes
         // in the render so a prefixed section is not truncated mid-line by the
         // per-response cap. Single-repo mode adds no prefix, so it reserves none.
-        let reserve_per_line = if single { 0 } else { repo_name.len() + 3 };
+        let label = repo_short_name(repo_name, repos);
+        let reserve_per_line = if single { 0 } else { label.len() + 3 };
         let result = get_repo_map_raw(store, reserve_per_line);
         if result.is_empty() || single {
             result
         } else {
             result
                 .lines()
-                .map(|l| format!("[{repo_name}] {l}"))
+                .map(|l| format!("[{label}] {l}"))
                 .collect::<Vec<_>>()
                 .join("\n")
         }
@@ -10730,7 +10750,7 @@ pub fn get_context_global(
             parts.push(if single {
                 result
             } else {
-                format!("[repo: {name}]\n{result}")
+                format!("[repo: {}]\n{result}", repo_short_name(name, repos))
             });
         }
         if parts.is_empty() {
@@ -18234,7 +18254,7 @@ pub fn get_snippets_global(
         if result.is_empty() || single {
             result
         } else {
-            format!("[{repo_name}]\n{result}")
+            format!("[{}]\n{result}", repo_short_name(repo_name, repos))
         }
     });
     sanitize_for_mcp(&raw)
