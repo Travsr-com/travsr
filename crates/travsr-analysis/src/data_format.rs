@@ -285,7 +285,7 @@ pub fn workspace_provider_markers_for_member(
     let Ok(text) = std::fs::read_to_string(&root) else {
         return Vec::new();
     };
-    let Ok(doc) = text.parse::<toml::Value>() else {
+    let Ok(doc) = toml::from_str::<toml::Value>(&text) else {
         tracing::debug!("data_format: malformed workspace root Cargo.toml at {root:?}");
         return Vec::new();
     };
@@ -307,7 +307,7 @@ fn find_workspace_root(member_cargo: &Path, repo_root: &Path) -> Option<PathBuf>
         let candidate = dir.join("Cargo.toml");
         if candidate != member_cargo && candidate.is_file() {
             if let Ok(text) = std::fs::read_to_string(&candidate) {
-                if let Ok(doc) = text.parse::<toml::Value>() {
+                if let Ok(doc) = toml::from_str::<toml::Value>(&text) {
                     if doc.get("workspace").is_some() {
                         return Some(candidate);
                     }
@@ -338,7 +338,7 @@ fn parse_cargo_toml(_corpus: &str, path: &Path, file_id: NodeId, out: &mut Parse
     let Ok(text) = std::fs::read_to_string(path) else {
         return;
     };
-    let Ok(doc) = text.parse::<toml::Value>() else {
+    let Ok(doc) = toml::from_str::<toml::Value>(&text) else {
         tracing::debug!("data_format: malformed Cargo.toml at {:?}", path);
         return;
     };
@@ -639,7 +639,7 @@ fn parse_pyproject_toml(_corpus: &str, path: &Path, file_id: NodeId, out: &mut P
     let Ok(text) = std::fs::read_to_string(path) else {
         return;
     };
-    let Ok(doc) = text.parse::<toml::Value>() else {
+    let Ok(doc) = toml::from_str::<toml::Value>(&text) else {
         tracing::debug!("data_format: malformed pyproject.toml at {:?}", path);
         return;
     };

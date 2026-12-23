@@ -134,6 +134,32 @@ jobs:
       - name: Test
         run: npm test
 
+  opencode:
+    name: opencode (typecheck + test)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages/travsr-opencode
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: packages/travsr-opencode/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test
+        run: npm test
+
   emitter-bundle:
     name: emitter bundle (build + smoke) (${{ matrix.os }})
     # release.yml runs the bundle step on all five release targets, so the
@@ -212,6 +238,10 @@ jobs:
               node dist/travsr-lib/travsr-lsif-py \
               --root packages/travsr-lsif-py/fixtures/simple > dump.lsif
             grep -q '"label":"referenceResult"' dump.lsif
+            docker run --rm -v "$PWD:/w" -w /w "$image" \
+              node dist/travsr-lib/travsr-lsif-ts \
+              --project packages/travsr-lsif-ts/fixtures/tsconfig.json > dump.lsif
+            grep -q '"label":"referenceResult"' dump.lsif
           done
 
       # Asserts one narrow thing: the --omit=dev tree carries no native addon.
@@ -244,7 +274,7 @@ jobs:
           fi
 
   msrv:
-    name: MSRV (rust 1.89)
+    name: MSRV (rust 1.90)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -269,8 +299,8 @@ jobs:
       # RFC-012 addendum: those record what was true at the time. Rationale
       # that cites the MSRV needs rereading, not just renumbering; the 1.75
       # bump left a Cargo.toml note whose reason had expired at the new value.
-      - name: Install Rust toolchain (1.89.0)
-        uses: dtolnay/rust-toolchain@1.89.0
+      - name: Install Rust toolchain (1.90.0)
+        uses: dtolnay/rust-toolchain@1.90.0
 
       - name: Cache cargo registry and target
         uses: Swatinem/rust-cache@v2
@@ -289,7 +319,7 @@ jobs:
       - name: Check workspace compiles on MSRV
         run: cargo check --workspace
         env:
-          RUSTUP_TOOLCHAIN: 1.89.0
+          RUSTUP_TOOLCHAIN: 1.90.0
 
   deny:
     name: cargo-deny

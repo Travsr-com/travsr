@@ -82,7 +82,7 @@ pub fn parse(corpus: &str, abs_path: &Path, vname_path: &str) -> anyhow::Result<
     }
 
     while let Some(m) = iter.next() {
-        for cap in m.captures {
+        for cap in m.captures() {
             let cap_name = &names[cap.index as usize];
             let text = cap.node.utf8_text(&source).unwrap_or("").to_string();
             let line = cap.node.start_position().row as u32 + 1;

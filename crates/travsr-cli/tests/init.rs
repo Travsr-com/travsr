@@ -1410,3 +1410,104 @@ fn tracked_config_toml_alone_draws_no_warning_and_tracked_graph_only_a_note() {
         "graph.db and config.toml must stay out of the untrack command, got:\n{out}"
     );
 }
+
+// ── #798: the rebase warning follows git's own state, worktrees included ─────
+
+/// Divergent edits to `a.ts` on `main` and `feat`, with `main` checked out.
+fn diverged_branches(dir: &std::path::Path) {
+    git_init(dir);
+    std::fs::write(dir.join("a.ts"), "export function a() {}").unwrap();
+    git(dir, &["add", "a.ts"]);
+    git(dir, &["commit", "-q", "-m", "initial"]);
+    git(dir, &["checkout", "-q", "-b", "feat"]);
+    std::fs::write(dir.join("a.ts"), "export function feat() {}").unwrap();
+    git(dir, &["commit", "-qam", "feat"]);
+    git(dir, &["checkout", "-q", "main"]);
+    std::fs::write(dir.join("a.ts"), "export function main2() {}").unwrap();
+    git(dir, &["commit", "-qam", "main2"]);
+}
+
+/// Rebase the checked-out branch in `dir` onto `main`; it stops on the conflict.
+fn start_conflicted_rebase(dir: &std::path::Path) {
+    // rebase exits non-zero when it stops on a conflict, so do not assert success.
+    let _ = StdCommand::new("git")
+        .args(["rebase", "main"])
+        .current_dir(dir)
+        .output()
+        .expect("git rebase failed to spawn");
+}
+
+fn init_stderr(dir: &std::path::Path) -> String {
+    let assert = travsr_init(dir).success();
+    String::from_utf8_lossy(&assert.get_output().stderr).into_owned()
+}
+
+/// A REBASE_HEAD left behind by a finished rebase is not a rebase in progress.
+#[test]
+fn init_no_rebase_warning_with_stale_rebase_head() {
+    let tmp = tempfile::tempdir().unwrap();
+    git_init(tmp.path());
+    std::fs::write(tmp.path().join("a.ts"), "export function a() {}").unwrap();
+    git(tmp.path(), &["add", "a.ts"]);
+    git(tmp.path(), &["commit", "-q", "-m", "initial"]);
+    std::fs::write(
+        tmp.path().join(".git/REBASE_HEAD"),
+        "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\n",
+    )
+    .unwrap();
+
+    let stderr = init_stderr(tmp.path());
+    assert!(!stderr.contains("is in progress"), "stderr:\n{stderr}");
+}
+
+/// A real conflicted rebase, started by git itself, triggers the warning.
+#[test]
+fn init_warns_during_a_real_conflicted_rebase() {
+    let tmp = tempfile::tempdir().unwrap();
+    diverged_branches(tmp.path());
+    git(tmp.path(), &["checkout", "-q", "feat"]);
+    start_conflicted_rebase(tmp.path());
+    assert!(
+        tmp.path().join(".git/rebase-merge").is_dir(),
+        "expected git to start a rebase"
+    );
+
+    let stderr = init_stderr(tmp.path());
+    assert!(
+        stderr.contains("rebase or `git am` is in progress"),
+        "stderr:\n{stderr}"
+    );
+}
+
+/// In a linked worktree `.git` is a file and the rebase state lives under the
+/// main checkout's `.git/worktrees/<name>/`. The worktree warns; the main
+/// checkout, which has no rebase of its own, does not.
+#[test]
+fn a_rebase_in_a_linked_worktree_warns_there_and_not_in_the_main_checkout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let main = tmp.path().join("main");
+    let wt = tmp.path().join("wt");
+    std::fs::create_dir(&main).unwrap();
+    diverged_branches(&main);
+    git(
+        &main,
+        &["worktree", "add", "-q", wt.to_str().unwrap(), "feat"],
+    );
+    start_conflicted_rebase(&wt);
+    assert!(
+        wt.join(".git").is_file(),
+        "a linked worktree has a gitlink file"
+    );
+    assert!(
+        !main.join(".git/rebase-merge").exists(),
+        "the main checkout has no rebase of its own"
+    );
+
+    let stderr = init_stderr(&wt);
+    assert!(
+        stderr.contains("is in progress"),
+        "worktree stderr:\n{stderr}"
+    );
+    let stderr = init_stderr(&main);
+    assert!(!stderr.contains("is in progress"), "main stderr:\n{stderr}");
+}

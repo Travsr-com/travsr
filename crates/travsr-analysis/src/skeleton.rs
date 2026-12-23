@@ -1978,8 +1978,8 @@ fn extract_dart(
                     let Some(member) = body.named_child(i as u32) else {
                         continue;
                     };
-                    // class_member wraps each member; skip annotation nodes to find actual decl
-                    let member = if member.kind() == "class_member" {
+                    // member_declaration wraps each member; skip annotation nodes to find actual decl
+                    let member = if member.kind() == "member_declaration" {
                         let mut inner = member;
                         for j in 0..member.named_child_count() {
                             let Some(c) = member.named_child(j as u32) else {
@@ -2023,7 +2023,7 @@ fn extract_dart(
                     let Some(c) = body.named_child(i as u32) else {
                         continue;
                     };
-                    let c = if c.kind() == "class_member" {
+                    let c = if c.kind() == "member_declaration" {
                         c.named_child(0).unwrap_or(c)
                     } else {
                         c
@@ -2044,7 +2044,7 @@ fn extract_dart(
                     let Some(c) = body.named_child(i as u32) else {
                         continue;
                     };
-                    if c.kind() == "enum_constant" {
+                    if c.kind() == "enum_entry" {
                         fields.push(first_line(c, src));
                     }
                 }

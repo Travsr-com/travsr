@@ -164,7 +164,7 @@ fn detect(
     let mut cursor = QueryCursor::new();
     let mut iter = cursor.matches(&query, tree.root_node(), source);
     while let Some(m) = iter.next() {
-        for cap in m.captures {
+        for cap in m.captures() {
             let Some(cap_name) = capture_names.get(cap.index as usize).map(String::as_str) else {
                 continue;
             };

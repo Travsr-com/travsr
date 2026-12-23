@@ -1714,7 +1714,7 @@ fn is_own_cargo_workspace(dir: &Path) -> bool {
     }
     std::fs::read_to_string(dir.join("Cargo.toml"))
         .ok()
-        .and_then(|s| s.parse::<toml::Value>().ok())
+        .and_then(|s| toml::from_str::<toml::Value>(&s).ok())
         .is_some_and(|t| t.get("workspace").is_some() && !reaches_out(&t))
 }
 

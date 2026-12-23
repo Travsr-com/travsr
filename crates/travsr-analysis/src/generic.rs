@@ -236,7 +236,7 @@ pub fn parse_with_config(
     let mut test_signals = crate::test_role::TestSignals::default();
 
     while let Some(m) = iter.next() {
-        for cap in m.captures {
+        for cap in m.captures() {
             let cap_name = *capture_names.get(cap.index as usize).unwrap_or(&"");
 
             // #479: route test captures to the signal collector; they are not in
