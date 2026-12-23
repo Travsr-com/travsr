@@ -1639,7 +1639,7 @@ pub(crate) fn linked_context(
     if !graph.unavailable.is_empty() {
         lines.push(format!(
             "[note: partial repository coverage: {}]",
-            graph.unavailable.join(", ")
+            crate::tools::repo_short_names(&graph.unavailable, repos)
         ));
     }
     for node in &selected {
@@ -1649,7 +1649,7 @@ pub(crate) fn linked_context(
         let repo = &graph.repositories[&reference.repository];
         lines.push(format!(
             "[{}] {} ({}) @ {}:{}",
-            repo.name,
+            crate::tools::repo_short_name(&repo.name, repos),
             travsr_core::display_label(node),
             node.kind,
             node.vname.path,
@@ -1943,6 +1943,28 @@ mod tests {
         assert!(raw.contains("[app]"), "{raw}");
         assert!(raw.contains("1 recorded reference locations"), "{raw}");
         assert!(!raw.contains("0 recorded reference(s)"), "{raw}");
+        // Cross-repository rows carry the short labels local rows do (#1172),
+        // also when the registry keys repos by their full path.
+        let (app_key, sdk_key) = (
+            a.to_string_lossy().into_owned(),
+            b.to_string_lossy().into_owned(),
+        );
+        let full = HashMap::from([(app_key, app.clone()), (sdk_key.clone(), sdk.clone())]);
+        let root = format!("[{}", tmp.path().display());
+        for raw in [
+            crate::tools::get_callers_global(&full, "shared_api", None, Some(&sdk_key)),
+            crate::tools::find_references_global(&full, "shared_api", None, Some(&sdk_key)),
+            crate::tools::get_execution_path_global(
+                &full,
+                "entry",
+                "shared_api",
+                None,
+                &travsr_retrieval::OpenFilter,
+            ),
+            linked_context(&full, "entry", 100, false, None).unwrap(),
+        ] {
+            assert!(raw.contains("[app]") && !raw.contains(&root), "{raw}");
+        }
         let raw = crate::tools::get_graph_json_global(
             &repos,
             None,

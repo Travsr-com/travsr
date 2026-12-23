@@ -3134,7 +3134,8 @@ fn external_reference_lines(
             let (source_repo, node) = graph.node(&edge.source)?;
             let column = edge.column.map(|col| format!(":{col}")).unwrap_or_default();
             let mut line = format!(
-                "[{source_repo}] {} @ {}:{}{column} [lsif] [cross-repository]",
+                "[{}] {} @ {}:{}{column} [lsif] [cross-repository]",
+                repo_short_name(source_repo, catalog.paths()),
                 display_label(&node),
                 node.vname.path,
                 edge.line
@@ -3142,7 +3143,8 @@ fn external_reference_lines(
             if !unique_target {
                 let (target_repo, target) = graph.node(&edge.target)?;
                 line.push_str(&format!(
-                    " → [{target_repo}] {} @ {}:{}",
+                    " → [{}] {} @ {}:{}",
+                    repo_short_name(target_repo, catalog.paths()),
                     display_label(&target),
                     target.vname.path,
                     target.line.unwrap_or(0)
@@ -3194,7 +3196,8 @@ fn external_reference_lines(
                 let source = &site["source"];
                 let path = source["path"].as_str().unwrap_or_default();
                 candidates.push(format!(
-                    "[{consumer}] {} @ {path}:{}:{} [source candidate{}] [cross-repository]",
+                    "[{}] {} @ {path}:{}:{} [source candidate{}] [cross-repository]",
+                    repo_short_name(consumer, catalog.paths()),
                     source["caller"].as_str().unwrap_or(path),
                     source["line"],
                     source["column"],
@@ -3214,7 +3217,7 @@ fn external_reference_lines(
     if !graph.unavailable.is_empty() {
         lines.push(format!(
             "[note: external reference coverage incomplete or stale: {}]",
-            graph.unavailable.join(", ")
+            repo_short_names(&graph.unavailable, catalog.paths())
         ));
     }
     (lines.join("\n"), total, candidate_count)
@@ -5050,13 +5053,13 @@ pub fn get_blast_radius_global(
                 raw.push_str(
                     &files
                         .iter()
-                        .map(|(repo, path)| format!("[{repo}] {path}"))
+                        .map(|(repo, path)| format!("[{}] {path}", repo_short_name(repo, repos)))
                         .collect::<Vec<_>>()
                         .join("\n"),
                 );
             }
             if truncated || !graph.unavailable.is_empty() {
-                let unavailable = graph.unavailable.join(", ");
+                let unavailable = repo_short_names(&graph.unavailable, repos);
                 raw.push_str(&format!(
                     "\n[note: external call impact coverage incomplete; traversal truncated: \
                      {truncated}; unavailable repositories: {unavailable}]"
@@ -5067,13 +5070,17 @@ pub fn get_blast_radius_global(
         if !affected.is_empty() {
             raw.push_str(&format!(
                 "\nPotential package-level impact (declared dependencies):\n{}",
-                affected.join("\n")
+                affected
+                    .iter()
+                    .map(|name| repo_short_name(name, repos))
+                    .collect::<Vec<_>>()
+                    .join("\n")
             ));
         }
         if !unavailable.is_empty() {
             raw.push_str(&format!(
                 "\n[note: repository dependency coverage is partial: {}]",
-                unavailable.join(", ")
+                repo_short_names(&unavailable, repos)
             ));
         }
     }
@@ -7721,6 +7728,15 @@ pub(crate) fn repo_short_name(name: &str, repos: &HashMap<String, PathBuf>) -> S
         .unwrap_or(full)
 }
 
+/// `names` as their short labels, comma-separated.
+pub(crate) fn repo_short_names(names: &[String], repos: &HashMap<String, PathBuf>) -> String {
+    names
+        .iter()
+        .map(|name| repo_short_name(name, repos))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// List registry entries as TSV: `name\tdb_path\t{0|1}\tstatus`, where the
 /// boolean says whether graph.db is on disk and `status` (#454) is one of
 /// `indexed` / `index_missing` / `not_indexed` / `unknown`. The boolean column
@@ -8295,7 +8311,8 @@ pub(crate) fn federated_execution_path(
         .filter_map(|reference| {
             graph.node(reference).map(|(repo, node)| {
                 format!(
-                    "[{repo}] {} @ {}:{}",
+                    "[{}] {} @ {}:{}",
+                    repo_short_name(repo, catalog.paths()),
                     display_label(&node),
                     node.vname.path,
                     node.line.unwrap_or(0)
@@ -8319,7 +8336,7 @@ pub(crate) fn federated_execution_path(
     if !graph.unavailable.is_empty() {
         result.push_str(&format!(
             "\n[note: external reference coverage incomplete or stale: {}]",
-            graph.unavailable.join(", ")
+            repo_short_names(&graph.unavailable, catalog.paths())
         ));
     }
     Some(result)
@@ -12068,7 +12085,8 @@ pub fn get_graph_json_global(
         }
         for signal in parsed["signals"].as_array().into_iter().flatten() {
             signals.push(serde_json::json!(format!(
-                "[{name}] {}",
+                "[{}] {}",
+                repo_short_name(name, repos),
                 signal.as_str().unwrap_or("")
             )));
         }
@@ -12085,7 +12103,8 @@ pub fn get_graph_json_global(
                 unavailable.push(name);
             }
             signals.push(serde_json::json!(format!(
-                "[{repo}] external reference coverage incomplete or stale"
+                "[{}] external reference coverage incomplete or stale",
+                repo_short_name(repo, repos)
             )));
         }
         let mut scores: HashMap<String, f64> = nodes
