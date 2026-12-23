@@ -202,7 +202,7 @@ fn extract_cargo_deps(corpus: &str, root: &Path) -> anyhow::Result<(Vec<Node>, V
     }
 
     let root_text = std::fs::read_to_string(&root_cargo).context("reading root Cargo.toml")?;
-    let root_doc: toml::Value = root_text.parse().context("parsing root Cargo.toml")?;
+    let root_doc: toml::Value = toml::from_str(&root_text).context("parsing root Cargo.toml")?;
 
     // Collect all member Cargo.toml paths
     let mut cargo_paths: Vec<PathBuf> = if let Some(members) = root_doc
@@ -252,7 +252,7 @@ fn extract_cargo_deps(corpus: &str, root: &Path) -> anyhow::Result<(Vec<Node>, V
         .iter()
         .filter_map(|cargo_path| {
             let text = std::fs::read_to_string(cargo_path).ok()?;
-            let doc: toml::Value = text.parse().ok()?;
+            let doc: toml::Value = toml::from_str(&text).ok()?;
             let pkg_name = doc
                 .get("package")
                 .and_then(|p| p.get("name"))
