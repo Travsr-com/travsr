@@ -33,6 +33,7 @@ mod sidecar_health;
 mod status;
 mod synonym;
 mod ui;
+mod workspace;
 
 use anyhow::{Context as _, Result};
 use clap::{CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
@@ -118,6 +119,14 @@ enum Command {
         /// `repo` to MCP tools later.
         #[arg(long, value_name = "DIR")]
         path: Option<PathBuf>,
+        /// In a folder of git repos (a workspace), initialize them without
+        /// asking first.
+        #[arg(long)]
+        yes: bool,
+        /// In a folder of git repos (a workspace), list the repos that would be
+        /// initialized and stop.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Detect AI coding tools and wire them to the Travsr MCP server + rules.
     Connect {
@@ -204,6 +213,10 @@ enum Command {
         /// Serve all globally registered repos from ~/.travsr/registry.json.
         #[arg(long)]
         global: bool,
+        /// Serve the repos of the workspace `travsr init` made in this folder,
+        /// like --global but limited to them.
+        #[arg(long, value_name = "DIR", conflicts_with_all = ["global", "db"])]
+        workspace: Option<std::path::PathBuf>,
         /// Path to a specific graph.db file. Overrides automatic discovery from cwd.
         #[arg(long)]
         db: Option<std::path::PathBuf>,
@@ -219,6 +232,11 @@ enum Command {
         /// Emit the registry as JSON ([{name, db_path, exists}]).
         #[arg(long)]
         json: bool,
+    },
+    /// Manage a collection of repositories across local directories.
+    Workspace {
+        #[command(subcommand)]
+        action: workspace::WorkspaceAction,
     },
     /// Print index and graph status.
     Status {
@@ -314,8 +332,23 @@ enum Command {
         alias = "get-graph-json"
     )]
     Graph {
+        /// Query all registered repositories as one graph.
+        #[arg(long, conflicts_with = "workspace")]
+        global: bool,
+        /// Query repositories in this workspace.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
         /// Symbol or file name to start from. Mutually exclusive with --all.
         query: Option<String>,
+        /// Inspect evidence for a directed repository connection (source and target selectors).
+        #[arg(long, num_args = 2, conflicts_with_all = ["query", "all", "path"])]
+        connection: Option<Vec<String>>,
+        /// Offset into repository connection occurrences.
+        #[arg(long, requires = "connection", default_value = "0")]
+        offset: usize,
+        /// Maximum repository connection occurrences returned per page.
+        #[arg(long, requires = "connection", default_value = "100")]
+        limit: usize,
         /// Path hint to resolve ambiguity: a filename, relative path, directory,
         /// or path fragment (e.g. ppr.rs, crates/travsr-retrieval, retrieval).
         #[arg(long)]
@@ -390,6 +423,12 @@ enum Command {
     /// reindex, fsck, connect) run after a confirm. Serves on this machine
     /// only unless --allow-remote is given, which also turns the buttons off.
     Ui {
+        /// Browse all registered repositories even when started in a workspace.
+        #[arg(long, conflicts_with = "workspace")]
+        global: bool,
+        /// Restrict this UI to a workspace's repository collection.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
         /// Address to bind on: an IP address, or localhost. Must be a
         /// loopback address unless --allow-remote is also given.
         #[arg(long, default_value = "127.0.0.1")]
@@ -692,9 +731,10 @@ async fn async_main() {
     // daemon, in the global home next to registry.json, so `travsr daemon logs`
     // can read it with the same reader.
     let global_log_dir = match &cli.command {
-        Command::Mcp { global: true, .. } => {
-            dirs::home_dir().map(|h| travsr_daemon::logfile::log_dir(&h))
-        }
+        Command::Mcp { global: true, .. }
+        | Command::Mcp {
+            workspace: Some(_), ..
+        } => dirs::home_dir().map(|h| travsr_daemon::logfile::log_dir(&h)),
         _ => None,
     };
     // Held for the process lifetime: dropping the guard closes the log.
@@ -934,6 +974,8 @@ async fn run(cli: Cli) -> Result<()> {
             no_connect,
             guard,
             path,
+            yes,
+            dry_run,
         } => {
             if let Some(dir) = path {
                 std::env::set_current_dir(&dir)
@@ -947,6 +989,8 @@ async fn run(cli: Cli) -> Result<()> {
                 allow_unsandboxed_lsif,
                 no_connect,
                 guard,
+                yes,
+                dry_run,
             )?
         }
         // Before anything that prints: stdout is the hook's decision channel,
@@ -967,7 +1011,10 @@ async fn run(cli: Cli) -> Result<()> {
             // redirects a linked worktree to the main worktree (issue #302),
             // which would drop this checkout's AI config into a different one.
             // `travsr init` already wires connect through the write resolver.
-            let repo_root = repo::find_git_root_for_write(&cwd)?;
+            // A workspace root (RFC-031 D4) is wired too: its one server
+            // covers every member.
+            let repo_root = repo::find_git_root_for_write(&cwd)
+                .or_else(|e| travsr_store::workspace::find_workspace_root(&cwd).ok_or(e))?;
             if json {
                 println!("{}", connect::found_tools_json(&repo_root));
                 return Ok(());
@@ -1373,6 +1420,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Mcp {
             stdio: _,
             global,
+            workspace,
             db,
         } => {
             // #777: `travsr mcp` speaks JSON-RPC over stdin, so on a terminal it
@@ -1394,7 +1442,16 @@ async fn run(cli: Cli) -> Result<()> {
             {
                 anyhow::bail!(mcp_tty_message());
             }
-            if global {
+            // RFC-031: an editor opened at a workspace root runs plain `mcp --stdio`.
+            let workspace = workspace.or_else(|| {
+                let cwd = std::env::current_dir().ok()?;
+                (!global && db.is_none() && repo::find_git_root(&cwd).is_err())
+                    .then(|| travsr_store::workspace::find_workspace_root(&cwd))
+                    .flatten()
+            });
+            if let Some(root) = workspace {
+                travsr_mcp::serve_stdio_workspace(root)?;
+            } else if global {
                 travsr_mcp::serve_stdio_global()?;
             } else {
                 let db_path = if let Some(p) = db {
@@ -1470,6 +1527,7 @@ async fn run(cli: Cli) -> Result<()> {
             remove,
             json,
         } => repos::run(prune, remove.as_deref(), json)?,
+        Command::Workspace { action } => workspace::run(action)?,
         Command::Status { verbose } => status::run(verbose)?,
         Command::Ask {
             query,
@@ -1516,6 +1574,64 @@ async fn run(cli: Cli) -> Result<()> {
             format,
         } => pattern::run(&pattern, scope, fixed, context, format)?,
         Command::Graph {
+            global,
+            workspace,
+            connection: Some(endpoints),
+            offset,
+            limit,
+            budget,
+            ..
+        } => {
+            anyhow::ensure!(
+                global || workspace.is_some(),
+                "--connection requires --global or --workspace"
+            );
+            let mut catalog = travsr_store::registry::catalog()?;
+            if let Some(root) = workspace.as_deref() {
+                catalog = travsr_store::workspace::scoped_catalog(root, catalog)?;
+            }
+            let mut args = serde_json::json!({
+                "source_repo": endpoints[0],
+                "target_repo": endpoints[1],
+                "offset": offset,
+                "limit": limit
+            });
+            if budget > 0 {
+                args["token_budget"] = serde_json::json!(budget);
+            }
+            let connection =
+                travsr_mcp::browse_global_tool_call(&catalog, "get_repository_connection", args)
+                    .map_err(anyhow::Error::msg)?;
+            let payload: serde_json::Value = serde_json::from_str(&connection)?;
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        }
+        Command::Graph {
+            global,
+            workspace,
+            query,
+            path,
+            all,
+            depth,
+            direction,
+            format,
+            budget,
+            ..
+        } if global || workspace.is_some() => {
+            anyhow::ensure!(
+                !all || query.is_none(),
+                "--all and a query are mutually exclusive"
+            );
+            anyhow::ensure!(path.is_none(), "--path requires a single repository");
+            graph::run_federated(
+                workspace.as_deref(),
+                query.as_deref(),
+                depth,
+                direction,
+                format,
+                budget,
+            )?;
+        }
+        Command::Graph {
             query,
             path,
             all,
@@ -1525,6 +1641,7 @@ async fn run(cli: Cli) -> Result<()> {
             edges,
             include_noise,
             budget,
+            ..
         } => match (all, query.as_deref()) {
             (true, Some(_)) => anyhow::bail!("--all and a query are mutually exclusive"),
             (true, None) => graph::run_all(format, budget)?,
@@ -1603,7 +1720,10 @@ async fn run(cli: Cli) -> Result<()> {
                             .unwrap_or_default(),
                     ));
             let dirty = if whole_tree {
-                let (dirty, files) = travsr_daemon::reconcile_tracked_tree(&repo_root, &mut store)?;
+                let tracked = travsr_daemon::tracked_files_from_git(&repo_root)
+                    .context("enumerating tracked files for a whole-tree reconcile")?;
+                let (dirty, files) =
+                    travsr_daemon::reconcile_tracked_tree(&repo_root, &mut store, tracked)?;
                 tracing::debug!(
                     event = event.as_deref().unwrap_or(""),
                     files,
@@ -1657,11 +1777,13 @@ async fn run(cli: Cli) -> Result<()> {
             serve::run(host, port, tenants_dir).await?;
         }
         Command::Ui {
+            global,
+            workspace,
             host,
             port,
             allow_remote,
             open,
-        } => ui::run(host, port, allow_remote, open).await?,
+        } => ui::run(host, port, allow_remote, open, global, workspace).await?,
         Command::Lang { action } => lang::run(action)?,
         Command::Synonym { action } => synonym::run(action)?,
         Command::Rerank { action } => rerank::run(action)?,

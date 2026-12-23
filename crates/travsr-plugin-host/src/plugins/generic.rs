@@ -4,7 +4,10 @@
 //! and implements the `Plugin` trait. The core parse logic lives in
 //! `travsr_analysis::generic::parse_with_config`; this wrapper adds the
 //! pre-compiled query cache so the query string is only compiled once per
-//! plugin instance rather than once per file.
+//! language per process rather than once per file.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use travsr_core::Language;
 use travsr_plugin_protocol::{InvokeRequest, InvokeResponse, ParseRequest, ParseResponse, Plugin};
@@ -18,12 +21,12 @@ use crate::plugins::parse_output_to_response;
 /// Rust logic required. Phase B always returns empty (language-specific
 /// invokers live in dedicated plugin crates).
 ///
-/// Caches the compiled `Query` at construction so the query string is
-/// compiled once per plugin instance (not per file).
+/// Shares one compiled `Query` per language across every instance, so the
+/// query string is compiled once per process (not per file or per plugin).
 pub struct GenericTreeSitterPlugin {
     config: &'static LanguageConfig,
     grammar: tree_sitter::Language,
-    compiled_query: Query,
+    compiled_query: Arc<Query>,
 }
 
 impl GenericTreeSitterPlugin {
@@ -32,12 +35,23 @@ impl GenericTreeSitterPlugin {
     /// should be caught at development time, not silently at runtime.
     pub fn new(config: &'static LanguageConfig) -> Self {
         let grammar = (config.get_grammar)();
-        let compiled_query = Query::new(&grammar, config.queries).unwrap_or_else(|e| {
-            panic!(
-                "invalid tree-sitter query for language {:?}: {e}",
-                config.language.as_str()
-            )
-        });
+        // Compiling every language's query dominated a daemon save: the daemon
+        // builds a fresh `PluginIndexer` per reindex, so it paid this per file
+        // (#1002). Compile once per language and share it.
+        static COMPILED: OnceLock<Mutex<HashMap<&'static str, Arc<Query>>>> = OnceLock::new();
+        let mut compiled = COMPILED
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let compiled_query =
+            Arc::clone(compiled.entry(config.language.as_str()).or_insert_with(|| {
+                Arc::new(Query::new(&grammar, config.queries).unwrap_or_else(|e| {
+                    panic!(
+                        "invalid tree-sitter query for language {:?}: {e}",
+                        config.language.as_str()
+                    )
+                }))
+            }));
         Self {
             config,
             grammar,
