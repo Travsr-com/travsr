@@ -457,14 +457,30 @@ fn kill_command(pid: u32) {
     {
         use nix::sys::signal::{killpg, Signal};
         use nix::unistd::Pid;
+        // Every page command leads its own group, so a failed `killpg` means
+        // the group is gone. The pid may then already be reaped and reused, so
+        // nothing else is signalled (review of #1126).
         if let Ok(raw) = i32::try_from(pid) {
-            if killpg(Pid::from_raw(raw), Signal::SIGKILL).is_ok() {
-                return;
-            }
+            let _ = killpg(Pid::from_raw(raw), Signal::SIGKILL);
         }
     }
-    // No such group (a command spawned before it had one): the process alone.
+    #[cfg(not(unix))]
     travsr_plugin_host::watchdog::kill_pid(pid);
+}
+
+/// A 30 s sleeper spawned the way page commands are: in its own process
+/// group on macOS and Linux, so [`kill_command`] can stop it.
+#[cfg(test)]
+pub(super) fn test_sleeper() -> std::process::Child {
+    let mut cmd = std::process::Command::new(if cfg!(windows) { "cmd" } else { "sleep" });
+    cmd.args(if cfg!(windows) {
+        &["/C", "ping -n 30 127.0.0.1 >NUL"][..]
+    } else {
+        &["30"][..]
+    });
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    cmd.spawn().unwrap()
 }
 
 #[cfg(test)]
@@ -512,14 +528,7 @@ mod tests {
     #[test]
     fn a_tracked_command_is_listed_while_it_runs_and_killed_on_a_forced_exit() {
         let _serial = tracked_test_lock();
-        let mut child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "sleep" })
-            .args(if cfg!(windows) {
-                &["/C", "ping -n 30 127.0.0.1 >NUL"][..]
-            } else {
-                &["30"][..]
-            })
-            .spawn()
-            .unwrap();
+        let mut child = test_sleeper();
         let tracked = TrackedCommand::new(child.id());
         assert!(running_commands().lock().unwrap().contains(&child.id()));
         assert_eq!(kill_running_commands(), 1);

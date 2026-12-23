@@ -1605,31 +1605,17 @@ mod tests {
         assert_ne!(FORCED_EXIT_CODE, 0, "a forced stop must not read as clean");
     }
 
-    /// #1119: stopping because the parent closed stdin or because of SIGTERM
-    /// stops the page's running commands. Ctrl-C does too since the review of
-    /// #1126: each command has a process group of its own, out of the
-    /// terminal's reach. These sleepers have no group of their own, which also
-    /// covers the fallback to killing the process alone.
+    /// #1119: every stop (the parent closing stdin, SIGTERM, and since the
+    /// review of #1126 Ctrl-C, since each command has a process group of its
+    /// own, out of the terminal's reach) runs `stop_page_commands`, which ends
+    /// the page's running commands.
     #[test]
     fn every_stop_ends_the_page_commands() {
         let _serial = terminal::tracked_test_lock();
-        for reason in [
-            StopReason::ParentGone,
-            StopReason::Terminate,
-            StopReason::Interrupt,
-        ] {
-            let mut child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "sleep" })
-                .args(if cfg!(windows) {
-                    &["/C", "ping -n 30 127.0.0.1 >NUL"][..]
-                } else {
-                    &["30"][..]
-                })
-                .spawn()
-                .unwrap();
-            let _tracked = terminal::TrackedCommand::new(child.id());
-            assert_eq!(stop_page_commands(), 1, "{reason:?}");
-            let status = child.wait().unwrap();
-            assert!(!status.success(), "{reason:?}: the command was not stopped");
-        }
+        let mut child = terminal::test_sleeper();
+        let _tracked = terminal::TrackedCommand::new(child.id());
+        assert_eq!(stop_page_commands(), 1);
+        let status = child.wait().unwrap();
+        assert!(!status.success(), "the command was not stopped");
     }
 }
