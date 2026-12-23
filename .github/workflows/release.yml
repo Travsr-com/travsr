@@ -191,29 +191,35 @@ jobs:
         include:
           # musl = statically linked, runs on any Linux regardless of glibc version
           #
-          # No node_platform key: the emitter bundle that travsr-lib carries is
-          # the same bytes on every target (scripts/bundle-emitters.sh), so the
-          # matrix does not have to describe the user's node to it.
+          # ts_native: the TypeScript 7 compiler travsr-lib carries is a native
+          # binary, so scripts/bundle-emitters.sh stages the build for the
+          # target's platform-arch, in node's spelling. Its Linux builds are
+          # statically linked, so they serve the musl targets too.
           - target: x86_64-unknown-linux-musl
             artifact: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             cross: false
+            ts_native: linux-x64
           - target: aarch64-unknown-linux-musl
             artifact: aarch64-unknown-linux-gnu
             os: ubuntu-latest
             cross: true
+            ts_native: linux-arm64
           - target: x86_64-apple-darwin
             artifact: x86_64-apple-darwin
             os: macos-latest
             cross: false
+            ts_native: darwin-x64
           - target: aarch64-apple-darwin
             artifact: aarch64-apple-darwin
             os: macos-latest
             cross: false
+            ts_native: darwin-arm64
           - target: x86_64-pc-windows-msvc
             artifact: x86_64-pc-windows-msvc
             os: windows-latest
             cross: false
+            ts_native: win32-x64
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
@@ -252,6 +258,8 @@ jobs:
 
       - name: Bundle LSIF emitters
         shell: bash
+        env:
+          TS_NATIVE_PLATFORM: ${{ matrix.ts_native }}
         run: bash scripts/bundle-emitters.sh dist
 
       - name: Package
