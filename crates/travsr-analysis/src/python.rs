@@ -542,11 +542,111 @@ fn py_vname(corpus: &str, path: &str, signature: &str) -> VName {
     VName::new(corpus, "", path, "python", signature)
 }
 
+/// Locate imports of `module` (or a submodule of it) and calls through their bindings.
+pub fn package_uses(source: &[u8], module: &str) -> anyhow::Result<Vec<crate::go::PackageUse>> {
+    anyhow::ensure!(
+        source.len() <= MAX_FILE_BYTES as usize,
+        "Python source exceeds size limit"
+    );
+    let language = tree_sitter::Language::new(tree_sitter_python::LANGUAGE);
+    let mut parser = Parser::new();
+    parser.set_language(&language)?;
+    let tree = parser
+        .parse(source, None)
+        .context("parsing Python source")?;
+    let text = |node: tree_sitter::Node| node.utf8_text(source).unwrap_or_default();
+    let imported = |name: &str| {
+        name == module
+            || name
+                .strip_prefix(module)
+                .is_some_and(|rest| rest.starts_with('.'))
+    };
+    let site = |node: tree_sitter::Node, member: Option<String>, is_call| crate::go::PackageUse {
+        line: node.start_position().row as u32 + 1,
+        column: node.start_position().column as u32,
+        member,
+        is_call,
+    };
+    let mut named = std::collections::HashMap::new();
+    let mut namespaces = std::collections::HashSet::new();
+    let mut uses = Vec::new();
+    let mut calls = Vec::new();
+    let mut nodes = vec![tree.root_node()];
+    while let Some(node) = nodes.pop() {
+        let mut cursor = node.walk();
+        nodes.extend(node.named_children(&mut cursor));
+        let from = node.kind() == "import_from_statement";
+        if from || node.kind() == "import_statement" {
+            if from
+                && !node
+                    .child_by_field_name("module_name")
+                    .is_some_and(|name| name.kind() == "dotted_name" && imported(text(name)))
+            {
+                continue;
+            }
+            let mut cursor = node.walk();
+            let mut found = false;
+            for binding in node.children_by_field_name("name", &mut cursor) {
+                let (name, alias) = match binding.kind() {
+                    "aliased_import" => (
+                        binding
+                            .child_by_field_name("name")
+                            .map(text)
+                            .unwrap_or_default(),
+                        binding.child_by_field_name("alias").map(text),
+                    ),
+                    _ => (text(binding), None),
+                };
+                if from {
+                    named.insert(alias.unwrap_or(name), name);
+                    found = true;
+                } else if imported(name) {
+                    namespaces.insert(alias.unwrap_or(name));
+                    found = true;
+                }
+            }
+            if found {
+                uses.push(site(node, None, false));
+            }
+        } else if node.kind() == "call" {
+            if let Some(function) = node.child_by_field_name("function") {
+                calls.push(function);
+            }
+        }
+    }
+    for function in calls {
+        let member = match function.kind() {
+            "identifier" => named.get(text(function)).map(|name| name.to_string()),
+            "attribute" => function
+                .child_by_field_name("object")
+                .filter(|object| namespaces.contains(text(*object)))
+                .and(function.child_by_field_name("attribute"))
+                .map(|attribute| text(attribute).to_owned()),
+            _ => None,
+        };
+        if let Some(member) = member {
+            uses.push(site(function, Some(member), true));
+        }
+    }
+    uses.sort_by_key(|site| (site.line, site.column));
+    uses.dedup();
+    Ok(uses)
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn package_uses_follow_import_bindings() {
+        let source = b"from sdk import greet, other as alias\nfrom sdk.sub import deep\nimport sdk\nimport sdk.tools as tools\nimport sdkx\nfrom os import path\n\ndef run():\n    greet()\n    alias()\n    deep()\n    sdk.top()\n    tools.make()\n    sdkx.no()\n    path.join()\n";
+        let sites = package_uses(source, "sdk").unwrap();
+        let members: Vec<_> = sites.iter().filter_map(|s| s.member.as_deref()).collect();
+        assert_eq!(members, ["greet", "other", "deep", "top", "make"]);
+        assert_eq!(sites.iter().filter(|s| s.member.is_none()).count(), 4);
+    }
 
     fn fixture_path() -> std::path::PathBuf {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/python/simple.py")
