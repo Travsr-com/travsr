@@ -1,4 +1,4 @@
-# RFC-025: `get_execution_path` — Corridor Shape and Prize Function, and the Gate That Decides Whether GW Is Built
+# RFC-034: `get_execution_path` — Corridor Shape and Prize Function, and the Gate That Decides Whether GW Is Built
 
 **Status:** Draft — for discussion, not yet proposed for sign-off
 **Author:** Ritik
@@ -6,13 +6,14 @@
 **Crates affected:** `travsr-retrieval`
 **Depends on:** ADR-007 (λ selection, corrected), RFC-006 (graph RBAC session model), RFC-010 (knapsack budget enforcer)
 **Issue:** #527 — phase P1
+**Renumbered:** from RFC-025 during review. Master holds RFC-025-sidecar-version-contract (#702), and RFC-026 to RFC-033 are taken.
 
 ---
 
 ## Summary
 
-`get_execution_path` returns roughly ten times more nodes than the route it was asked
-for, and the padding is largely the same nodes regardless of the query. This RFC argues
+`get_execution_path` returns about 37 nodes for a 3-to-5 node route (about 9x for a
+4-node route, the reference size used throughout), and the padding is largely the same nodes regardless of the query. This RFC argues
 the cause is not the missing Goemans-Williamson (GW) solver that #527 scoped for S16.
 It is the shape of the node-selection rule: the shipped filter is a **ball around the
 source**, and it will keep admitting off-route nodes no matter which algorithm computes
@@ -122,6 +123,10 @@ This also disarms the hub cascade at its root. An off-route gateway hub has larg
 so neither it nor its neighbourhood enters the result — without any special-casing of
 degree.
 
+The `d_t = ∞` exclusion is the risky half (Unresolved Q3): on a directed graph,
+reachability to the sink may be rarer than intuition suggests. It is measured in P2
+before anything ships (Acceptance Criteria, gate 0), not assumed.
+
 ### D3 — Candidate C2: detour corridor without GW
 
 D2 yields a cheap change that needs no primal-dual solver. Replace the selection
@@ -133,6 +138,20 @@ detour(v)  ≤  λ · d(source, sink)
 
 Cost: one additional Dijkstra on the reversed subgraph. Same `O((n + m) log n)`, same
 `n ≤ 2000`, microseconds. No new failure surface, no change to the call boundary.
+
+**λ changes meaning under C2.** Under C1, λ multiplies a source radius. Under C2 it
+bounds detour relative to `d(source, sink)`. The two are not comparable, so ADR-007's
+λ = 0.5 and `PCST_LAMBDA` do not carry over: P2 re-derives the constant, the
+`TRAVSR_PCST_LAMBDA` knob changes meaning in the same change (its doc names the
+predicate it tunes), and the P4 ADR records the predicate as well as the value.
+
+**Absolute floor.** The corridor is relative: tight for near pairs, proportionally wide
+for distant ones. For a 1-hop route it admits only nodes with `detour ≤ λ`, which may
+starve close pairs of context. P2 reports the distribution of `d(source, sink)` over the
+pair set and sweeps C2 both without and with a floor,
+`detour(v) ≤ max(λ · d(source, sink), floor)`. The floor ships only if the floorless
+arm returns route-only answers for the shortest quartile of pairs while the floored arm
+still passes every gate; otherwise C2 ships without one.
 
 **If C2 captures most of the available win, GW is unjustified and #527 closes by
 re-affirming the heuristic** — an outcome P2's gate explicitly permits. C2 must
@@ -148,6 +167,13 @@ on `NodeId`.
 Both remaining candidates must preserve that discipline:
 
 - C2: sort context by `(detour, NodeId)`, mirroring today's `(cost, NodeId)`.
+  `detour` is a three-term float sum, so on-route nodes do not land at exactly `0.0`
+  and summation order can move the boundary. It is computed in one fixed order,
+  `(d_s(v) + d_t(v)) - d(source, sink)`, and the threshold comparison carries an
+  epsilon (`1e-9 · d(source, sink)`). A determinism test covers near-zero detour ties:
+  nodes whose detour differs only by float error are admitted or rejected alike, on
+  every run. Route nodes are emitted separately (A*, route first), so this affects
+  context only.
 - C3 (GW): the moat-growing phase has genuine simultaneous-event ties. Every
   edge-tighten event must carry a `NodeId`-based tie-break, with a determinism test
   analogous to `pcst_is_deterministic_on_tied_cost_topology`.
@@ -214,12 +240,14 @@ Worth doing as an ADR-007 amendment, independent of this RFC, but it does not to
 1. **The functional form of prize under C3.** Deliberately unsettled; D2 fixes only the
    argument. If C2 wins, this question dies with it.
 2. **The #533 pair set goes stale.** It scores 36.1% recall against a current index; the
-   same pairs regenerated score 100% with unmodified code. P2 is not reproducible until
-   the harness either regenerates at bench time or the pairs are refreshed on a schedule.
-   This needs an owner regardless of the outcome here.
+   same pairs regenerated score 100% with unmodified code. **Owner: the RFC author, as
+   part of P2.** P2 regenerates the pairs at bench time with `bench/gen-execpath-pairs.mjs`
+   against the index under test, so P2 is reproducible whatever the checked-in file says.
+   Refreshing or retiring the checked-in `bench/queries-execpath-travsr.json` is a
+   harness bug independent of #527 and is tracked on its own, not closed with #527.
 3. **Does `d_t = ∞` prune too aggressively on real graphs?** Directed reachability to the
-   sink may be rarer than intuition suggests. Measurable in P2 as a distribution before
-   anything is shipped.
+   sink may be rarer than intuition suggests. Answered by gate 0 below before anything
+   ships.
 
 ---
 
@@ -231,9 +259,10 @@ Corpus note, because #527's P2 text gets this wrong: the k8s data under `bench/`
 **`get_context` query sets**, and none of it contains a `(source, sink)` pair. The only
 execution-path pairs that exist are `bench/queries-execpath-travsr.json`. A k8s arm
 requires generating pairs first with `bench/gen-execpath-pairs.mjs` against a k8s index.
-Whether P2 is gated on that second corpus, or runs on the travsr self-graph alone, is a
-scoping call for sign-off — one corpus is enough to disqualify an arm, not enough to
-generalise a win.
+One corpus is enough to disqualify an arm, not enough to generalise a win, so **a
+shipping decision (gates 2 and 3) needs both corpora**: the travsr self-graph and a k8s
+pair set generated with `bench/gen-execpath-pairs.mjs`. A result on one corpus alone can
+only disqualify.
 
 | arm | description |
 |---|---|
@@ -243,13 +272,24 @@ generalise a win.
 
 Reported per arm: recall (sink returned), mean nodes returned, path share, and the
 count of symbols appearing in ≥ 10 of 36 queries (the query-independence measure that
-exposed the ball).
+exposed the ball). Reported once per corpus: the distribution of `d(source, sink)`, and
+per pair the share of local-subgraph nodes with `d_t = ∞` and how many of C1's context
+nodes that removes.
+
+The numeric thresholds for gates 2 and 3 (how much an arm must improve mean nodes
+returned, path share and query-independence) are fixed in the P2 harness spec and
+committed with it **before any arm is run**, so they cannot be chosen after seeing the
+results. Mean nodes returned is a gated metric, not only a reported one: the complaint
+is the padding, and an arm that raises path share without cutting it does not clear.
 
 Gates, in order:
 
+0. **The `d_t = ∞` distribution is reported** for both corpora before any arm ships.
+   If it shows the exclusion removing nodes on the source-to-sink route, D2's
+   exclusion is revisited before gate 2.
 1. **Recall must stay at 100%** for any arm to be eligible. An arm that loses the sink is
    disqualified regardless of its node count.
-2. If **C2 clears C1** on path share and query-independence, C2 ships and **C3 is not
+2. If **C2 clears C1** on mean nodes returned, path share and query-independence, C2 ships and **C3 is not
    built**. #527 closes with a P4 ADR recording that GW was evaluated and declined on
    evidence — *intentional and documented, not deferred*.
 3. C3 proceeds to P3 only if it **clears C2**, not merely C1. Beating the arm we are
@@ -262,7 +302,11 @@ Gates, in order:
 
 P1 is this document plus sign-off (Principal Architect + Tech Lead — retrieval algorithm
 change per CLAUDE.md). P2 is script-level only, under `bench/`, no production code. P3
-happens only under gate (3), behind the unchanged `pcst_path` boundary. P4 supersedes
+is the production change for whichever arm wins: C2 under gate (2), GW under gate (3).
+Either way it lands behind the unchanged `pcst_path` boundary, with
+`pcst_respects_rbac_filter` extended to the reverse Dijkstra pass (an RBAC leak there is
+the main new risk), `pcst_is_deterministic_on_tied_cost_topology` extended to the new
+tie-breaks, and the #317 route-first test unchanged. P4 supersedes
 ADR-007 by marking it Superseded rather than rewriting it in place; CLAUDE.md and the
 retrieval stack table are updated only after ship and verification.
 
