@@ -37,15 +37,20 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde::Serialize;
 use travsr_mcp::query::{self, StatusPayload, ToolPayload, ToolQueryArgs};
+use travsr_store::federation::{CatalogView, RepositoryCatalog};
 
 use crate::daemon_client;
 
 mod actions;
+mod changes;
 mod files;
 mod terminal;
 
 const HEALTH_HTML: &str = include_str!("assets/health.html");
 const PAGES_HTML: &str = include_str!("assets/pages.html");
+const SYSTEM_HTML: &str = include_str!("assets/system.html");
+const SYSTEM_CSS: &str = include_str!("assets/system.css");
+const SYSTEM_JS: &str = include_str!("assets/system.js");
 const GRAPH_HTML: &str = include_str!("assets/graph.html");
 const SHELL_CSS: &str = include_str!("assets/shell.css");
 const NAV_CSS: &str = include_str!("assets/nav.css");
@@ -54,6 +59,7 @@ const COMMON_JS: &str = include_str!("assets/common.js");
 const HEALTH_JS: &str = include_str!("assets/health.js");
 const PAGES_JS: &str = include_str!("assets/pages.js");
 const GRAPH_HOST_JS: &str = include_str!("assets/graph-host.js");
+const GRAPH_MENU_JS: &str = include_str!("assets/graph-menu.js");
 
 // The Graph page is the extension's, byte for byte: one source of truth, so a
 // change to the extension's graph view reaches `travsr ui` on the next build.
@@ -72,6 +78,7 @@ const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsa
                    form-action 'none'; frame-ancestors 'none'";
 
 struct UiState {
+    workspace: Option<PathBuf>,
     /// The repo `travsr ui` was started in, preselected in the picker.
     current: Option<NamedRepo>,
     /// Whether the Host-header check applies (loopback bind).
@@ -93,8 +100,100 @@ impl NamedRepo {
     }
 }
 
-/// Start the server and block until Ctrl-C.
-pub async fn run(host: String, port: u16, allow_remote: bool, open: bool) -> anyhow::Result<()> {
+/// Set to `1` by a parent that starts `travsr ui` with a piped stdin and holds
+/// it open for as long as it lives (the VS Code extension, #1060). The server
+/// then also stops when stdin reaches end of file. The operating system closes
+/// the pipe when the parent exits for any reason, a crash or a force-kill
+/// included, so a server is not left running after the editor that started
+/// it is gone. An environment variable rather than a flag so a parent can set
+/// it unconditionally: a binary that predates it ignores it instead of
+/// rejecting an unknown option.
+pub(crate) const EXIT_ON_STDIN_EOF_ENV: &str = "TRAVSR_UI_EXIT_ON_STDIN_EOF";
+
+/// How long a graceful shutdown may take once the parent is gone before the
+/// process exits anyway.
+const PARENT_GONE_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What one read of stdin says about the parent that holds the pipe.
+#[derive(Debug, PartialEq, Eq)]
+enum StdinRead {
+    /// End of file, or the pipe broke: the parent is gone.
+    Closed,
+    /// Bytes arrived (the parent never writes; they are discarded).
+    Data,
+    /// Nothing to read yet (a non-blocking pipe) or a signal: read again.
+    Again,
+    /// An error that says nothing about the parent. Watching stops; the
+    /// server keeps serving rather than shutting down while the parent may
+    /// well be alive (review of #1101).
+    Unreadable,
+}
+
+fn classify_stdin_read(read: &std::io::Result<usize>) -> StdinRead {
+    use std::io::ErrorKind;
+    match read {
+        Ok(0) => StdinRead::Closed,
+        Ok(_) => StdinRead::Data,
+        Err(e) => match e.kind() {
+            ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof => StdinRead::Closed,
+            ErrorKind::WouldBlock | ErrorKind::Interrupted => StdinRead::Again,
+            _ => StdinRead::Unreadable,
+        },
+    }
+}
+
+/// A receiver that completes with `Ok` when stdin closes. If stdin turns out
+/// to be unreadable the sender is dropped instead, and the receiver completes
+/// with `Err`, which the caller takes as "keep serving". The read blocks, so it
+/// runs on its own thread. `None` when the thread cannot be started, which
+/// leaves Ctrl-C as the only way to stop, as before.
+fn watch_stdin_eof() -> Option<tokio::sync::oneshot::Receiver<()>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("travsr-ui-stdin".into())
+        .spawn(move || {
+            use std::io::Read as _;
+            let mut stdin = std::io::stdin().lock();
+            let mut buf = [0u8; 256];
+            loop {
+                let read = stdin.read(&mut buf);
+                match classify_stdin_read(&read) {
+                    StdinRead::Closed => {
+                        let _ = tx.send(());
+                        return;
+                    }
+                    StdinRead::Data => {}
+                    // A short pause, so a non-blocking pipe is not spun on.
+                    StdinRead::Again => std::thread::sleep(std::time::Duration::from_millis(200)),
+                    StdinRead::Unreadable => {
+                        tracing::warn!(
+                            error = ?read.err(),
+                            "cannot read stdin; travsr ui will not stop when its parent exits"
+                        );
+                        return;
+                    }
+                }
+            }
+        })
+        .ok()?;
+    Some(rx)
+}
+
+/// Exit code of a forced stop: the parent was gone and the graceful shutdown
+/// did not finish within [`PARENT_GONE_GRACE`]. Not 0, so it does not read as
+/// a clean stop.
+const FORCED_EXIT_CODE: i32 = 2;
+
+/// Start the server and block until Ctrl-C (or, with
+/// [`EXIT_ON_STDIN_EOF_ENV`] set, until stdin closes).
+pub async fn run(
+    host: String,
+    port: u16,
+    allow_remote: bool,
+    open: bool,
+    global: bool,
+    workspace: Option<PathBuf>,
+) -> anyhow::Result<()> {
     let ip = parse_host(&host)?;
     if !ip.is_loopback() && !allow_remote {
         anyhow::bail!(
@@ -113,7 +212,32 @@ pub async fn run(host: String, port: u16, allow_remote: bool, open: bool) -> any
             name: repo_display_name(&root),
             root,
         });
+    let workspace = if global {
+        None
+    } else {
+        workspace.or_else(|| {
+            let root = std::env::current_dir()
+                .ok()
+                .and_then(|cwd| travsr_store::workspace::find_workspace_root(&cwd))?;
+            // Started in a repo the workspace does not hold (a linked worktree,
+            // a removed member): serve that repo, as `travsr mcp` does.
+            let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+            match &current {
+                Some(cur)
+                    if !travsr_store::workspace::read_members(&root)
+                        .is_ok_and(|m| m.iter().any(|p| canon(p) == canon(&cur.root))) =>
+                {
+                    None
+                }
+                _ => Some(root),
+            }
+        })
+    };
+    if let Some(root) = &workspace {
+        travsr_store::workspace::read_members(root)?;
+    }
     let state = Arc::new(UiState {
+        workspace,
         current,
         check_host: ip.is_loopback(),
         // A fresh random token per run; none at all under --allow-remote.
@@ -146,12 +270,47 @@ pub async fn run(host: String, port: u16, allow_remote: bool, open: bool) -> any
         open_browser(&url);
     }
 
+    let parent = if std::env::var_os(EXIT_ON_STDIN_EOF_ENV).is_some_and(|v| v == "1") {
+        watch_stdin_eof()
+    } else {
+        None
+    };
     axum::serve(listener, router(state))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
+        .with_graceful_shutdown(async move {
+            let Some(parent_gone) = parent else {
+                let _ = tokio::signal::ctrl_c().await;
+                return;
+            };
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                closed = parent_gone => {
+                    if closed.is_err() {
+                        // The watcher gave up on an unreadable stdin, which
+                        // says nothing about the parent: keep serving.
+                        let _ = tokio::signal::ctrl_c().await;
+                        return;
+                    }
+                    tracing::info!("stdin closed: the process that started travsr ui exited, stopping");
+                    // An in-flight query can hold a graceful shutdown for up
+                    // to its deadline; with nobody left to read the answer,
+                    // that wait is pointless.
+                    std::thread::spawn(|| {
+                        std::thread::sleep(PARENT_GONE_GRACE);
+                        // `exit` runs no destructors, so the terminal page's
+                        // commands are stopped here rather than by their
+                        // kill_on_drop. Action commands are left to finish.
+                        let killed = terminal::kill_running_commands();
+                        tracing::warn!(killed, "travsr ui did not stop in time after its parent exited; forcing exit");
+                        std::process::exit(FORCED_EXIT_CODE);
+                    });
+                }
+            }
         })
         .await?;
-    println!("travsr ui: stopped");
+    // Plain println! panics on a closed stdout, which is exactly the state
+    // after the parent that held the pipe has gone.
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stdout(), "travsr ui: stopped");
     Ok(())
 }
 
@@ -164,12 +323,22 @@ fn router(state: Arc<UiState>) -> Router {
         // Pages, one per extension webview.
         .route("/", get(|| async { asset(HTML, HEALTH_HTML) }))
         .route("/health", get(|| async { asset(HTML, HEALTH_HTML) }))
+        .route("/system", get(|| async { asset(HTML, SYSTEM_HTML) }))
+        .route(
+            "/assets/system.css",
+            get(|| async { asset(CSS, SYSTEM_CSS) }),
+        )
+        .route("/assets/system.js", get(|| async { asset(JS, SYSTEM_JS) }))
+        .route("/api/system-tool/:tool", get(system_tool))
+        .route("/api/system-graph", get(system_graph))
+        .route("/api/system-connection", get(system_connection))
         .route("/graph", get(|| async { asset(HTML, GRAPH_HTML) }))
         .route("/callers", get(|| async { asset(HTML, PAGES_HTML) }))
         .route("/dependencies", get(|| async { asset(HTML, PAGES_HTML) }))
         .route("/blast", get(|| async { asset(HTML, PAGES_HTML) }))
         .route("/context", get(|| async { asset(HTML, PAGES_HTML) }))
         .route("/path", get(|| async { asset(HTML, PAGES_HTML) }))
+        .route("/changes", get(|| async { asset(HTML, PAGES_HTML) }))
         .route("/architecture", get(|| async { asset(HTML, PAGES_HTML) }))
         .route("/terminal", get(|| async { asset(HTML, PAGES_HTML) }))
         .route("/repos", get(|| async { asset(HTML, PAGES_HTML) }))
@@ -183,6 +352,10 @@ fn router(state: Arc<UiState>) -> Router {
         .route(
             "/assets/graph-host.js",
             get(|| async { asset(JS, GRAPH_HOST_JS) }),
+        )
+        .route(
+            "/assets/graph-menu.js",
+            get(|| async { asset(JS, GRAPH_MENU_JS) }),
         )
         .route("/assets/graph.js", get(|| async { asset(JS, GRAPH_JS) }))
         .route("/assets/graph.css", get(|| async { asset(CSS, GRAPH_CSS) }))
@@ -206,6 +379,7 @@ fn router(state: Arc<UiState>) -> Router {
         .route("/api/logs", get(files::logs))
         .route("/api/source", get(files::source))
         .route("/api/files", get(files::files))
+        .route("/api/changes", get(changes::changes))
         .route("/api/run/:cmd", get(terminal::run))
         .layer(middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state)
@@ -308,6 +482,111 @@ struct RepoRow {
 #[derive(Serialize)]
 struct ReposResponse {
     repos: Vec<RepoRow>,
+    workspace: Option<String>,
+}
+
+fn scoped_registry(state: &UiState) -> anyhow::Result<RepositoryCatalog> {
+    let repos = travsr_store::registry::catalog()?;
+    match &state.workspace {
+        Some(root) => travsr_store::workspace::scoped_catalog(root, repos),
+        None => Ok(repos),
+    }
+}
+
+async fn system_tool(
+    State(state): State<Arc<UiState>>,
+    UrlPath(tool): UrlPath<String>,
+    Query(params): Query<BTreeMap<String, String>>,
+) -> Result<Json<ToolResponse>, ApiError> {
+    let repos = scoped_registry(&state)
+        .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    let args = serde_json::json!(params);
+    let name = tool.clone();
+    let text = tokio::task::spawn_blocking(move || {
+        travsr_mcp::browse_global_tool_call(&repos, &name, args)
+    })
+    .await
+    .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+    .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))?;
+    Ok(Json(ToolResponse {
+        tool,
+        route: Route::Direct,
+        text,
+    }))
+}
+
+async fn system_connection(
+    State(state): State<Arc<UiState>>,
+    Query(params): Query<BTreeMap<String, String>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let repos = scoped_registry(&state)
+        .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    let mut args = serde_json::Map::new();
+    for (key, value) in params {
+        let field = match key.as_str() {
+            "source" => "source_repo",
+            "target" => "target_repo",
+            other => other,
+        };
+        args.insert(field.to_owned(), serde_json::Value::String(value));
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        let json = travsr_mcp::browse_global_tool_call(
+            &repos,
+            "get_repository_connection",
+            serde_json::Value::Object(args),
+        )
+        .map_err(anyhow::Error::msg)?;
+        serde_json::from_str(&json).map_err(anyhow::Error::from)
+    })
+    .await
+    .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+    .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error.to_string()))?;
+    Ok(Json(result))
+}
+
+async fn system_graph(
+    State(state): State<Arc<UiState>>,
+    Query(params): Query<BTreeMap<String, String>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let repos = scoped_registry(&state)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let query = params.get("query").cloned().unwrap_or_default();
+    let repo = params.get("repo").cloned();
+    let mode = params.get("mode").cloned().unwrap_or_else(|| {
+        if query.is_empty() {
+            "repositories".into()
+        } else {
+            String::new()
+        }
+    });
+    let prefix = params.get("path_prefix").cloned().unwrap_or_default();
+    let depth = params
+        .get("depth")
+        .and_then(|v| v.parse::<u8>().ok())
+        .unwrap_or(2)
+        .clamp(1, 4);
+    let provenance = params.get("provenance").cloned().unwrap_or_default();
+    let result = tokio::task::spawn_blocking(move || {
+        let data = travsr_mcp::get_graph_json_global(
+            &repos,
+            repo.as_deref(),
+            &travsr_mcp::GraphJsonParams {
+                mode: &mode,
+                path_prefix: &prefix,
+                depth,
+                provenance: &provenance,
+                token_budget: 24000,
+                query: &query,
+                ..Default::default()
+            },
+        );
+        serde_json::from_str(&data)
+    })
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(result))
 }
 
 /// Every repo the page may open: the registry's entries plus the one `travsr
@@ -316,20 +595,20 @@ struct ReposResponse {
 /// a path of its choosing.
 fn known_repos(state: &UiState) -> Vec<NamedRepo> {
     let mut roots: Vec<PathBuf> = Vec::new();
-    if let Ok(entries) = travsr_store::registry::all_entries() {
-        for (_, entry) in entries {
-            // A registry entry whose index is gone (a deleted checkout, a test's
-            // temp dir) has nothing to show; `travsr repos --prune` drops them.
-            if !entry.db_path.is_file() {
+    if let Ok(entries) = scoped_registry(state) {
+        for db in entries.paths().values() {
+            if !db.is_file() {
                 continue;
             }
-            if let Some(root) = entry.db_path.parent().and_then(Path::parent) {
+            if let Some(root) = db.parent().and_then(Path::parent) {
                 roots.push(root.to_path_buf());
             }
         }
     }
-    if let Some(cur) = &state.current {
-        roots.push(cur.root.clone());
+    if state.workspace.is_none() {
+        if let Some(cur) = &state.current {
+            roots.push(cur.root.clone());
+        }
     }
     name_repos(roots)
 }
@@ -419,7 +698,10 @@ async fn repos(State(state): State<Arc<UiState>>) -> Json<ReposResponse> {
             name: r.name,
         })
         .collect();
-    Json(ReposResponse { repos: rows })
+    Json(ReposResponse {
+        repos: rows,
+        workspace: state.workspace.as_ref().map(|p| p.display().to_string()),
+    })
 }
 
 #[derive(Debug)]
@@ -500,12 +782,31 @@ where
     T: serde::de::DeserializeOwned + Send + 'static,
     F: FnOnce(&travsr_store::SqliteStore) -> anyhow::Result<T> + Send + 'static,
 {
+    run_query_turn(repo, tool, args, direct, use_daemon, deadline, TURN_WAIT).await
+}
+
+/// [`run_query_via`] with its own wait for the daemon turn: `Duration::ZERO`
+/// takes the daemon only when it is free right now and otherwise answers from
+/// the index at once (#1082 B2, suggestions).
+async fn run_query_turn<T, F>(
+    repo: NamedRepo,
+    tool: &'static str,
+    args: serde_json::Value,
+    direct: F,
+    use_daemon: bool,
+    deadline: std::time::Duration,
+    turn_wait: std::time::Duration,
+) -> Result<(T, Route), ApiError>
+where
+    T: serde::de::DeserializeOwned + Send + 'static,
+    F: FnOnce(&travsr_store::SqliteStore) -> anyhow::Result<T> + Send + 'static,
+{
     let work = tokio::task::spawn_blocking(move || {
-        // No turn within TURN_WAIT means another query is still talking to the
-        // daemon (possibly one whose page already gave up on it at the
+        // No turn within `turn_wait` means another query is still talking to
+        // the daemon (possibly one whose page already gave up on it at the
         // deadline): answer from the index, as the CLI does when no daemon
         // answers, instead of queueing behind it.
-        if let Some(_turn) = use_daemon.then(take_daemon_turn).flatten() {
+        if let Some(_turn) = use_daemon.then(|| take_daemon_turn(turn_wait)).flatten() {
             if let Some(v) = daemon_client::try_query::<T>(&repo.root, tool, args) {
                 return Ok((v, Route::Daemon));
             }
@@ -543,13 +844,23 @@ fn open_index_read_only(repo: &NamedRepo) -> anyhow::Result<travsr_store::Sqlite
 /// Longest a query waits for the daemon turn before answering from the index.
 const TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The daemon turn, or `None` if it stayed taken for [`TURN_WAIT`]. A poisoned
-/// lock only means an earlier query panicked; the turn guards no data that
-/// panic could have left half-written, so it is taken anyway.
-fn take_daemon_turn() -> Option<std::sync::MutexGuard<'static, ()>> {
-    let until = std::time::Instant::now() + TURN_WAIT;
+/// The daemon turn, or `None` if it stayed taken for `wait` (tried once when
+/// `wait` is zero). A poisoned lock only means an earlier query panicked; the
+/// turn guards no data that panic could have left half-written, so it is taken
+/// anyway.
+fn take_daemon_turn(wait: std::time::Duration) -> Option<std::sync::MutexGuard<'static, ()>> {
+    take_turn(&DAEMON_TURN, wait)
+}
+
+/// [`take_daemon_turn`] on any lock, so a test can use its own instead of
+/// holding the process-wide turn while other tests run.
+fn take_turn<'a>(
+    turn: &'a std::sync::Mutex<()>,
+    wait: std::time::Duration,
+) -> Option<std::sync::MutexGuard<'a, ()>> {
+    let until = std::time::Instant::now() + wait;
     loop {
-        match DAEMON_TURN.try_lock() {
+        match turn.try_lock() {
             Ok(g) => return Some(g),
             Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
@@ -656,6 +967,33 @@ async fn tool(
     // indexed (resolving one would 404 exactly when the listing is most
     // useful).
     if tool == "repos_list" {
+        if state.workspace.is_some() {
+            let repos = scoped_registry(&state)
+                .map_err(|error| ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+            let mut rows: Vec<_> = repos
+                .paths()
+                .iter()
+                .map(|(name, db)| {
+                    format!(
+                        "{}\t{}\t{}\t{}",
+                        travsr_store::registry::display_name(name),
+                        db.display(),
+                        usize::from(db.is_file()),
+                        if db.is_file() {
+                            "indexed"
+                        } else {
+                            "index_missing"
+                        }
+                    )
+                })
+                .collect();
+            rows.sort();
+            return Ok(Json(ToolResponse {
+                tool,
+                route: Route::Direct,
+                text: rows.join("\n"),
+            }));
+        }
         let payload = tokio::task::spawn_blocking(|| {
             let store = travsr_store::SqliteStore::open_in_memory()?;
             anyhow::Ok(query::tool_query(
@@ -676,6 +1014,12 @@ async fn tool(
         }));
     }
     let repo = resolve_repo(&state, params.remove("repo").as_deref())?;
+    // #1082 B2: a lookup box's suggestions fire on every pause in typing and
+    // are stale a keystroke later, so they must not queue behind a slow
+    // daemon query (a get_context can hold the turn for most of a minute).
+    // Marked by the page, never forwarded to the tool.
+    let for_suggestions =
+        params.remove("suggest").as_deref() == Some("1") && tool == "search_symbol";
     let args = ToolQueryArgs {
         tool: tool.clone(),
         args: serde_json::Value::Object(
@@ -701,13 +1045,19 @@ async fn tool(
         tool: args.tool.clone(),
         args: args.args.clone(),
     };
-    let (mut payload, mut route): (ToolPayload, Route) = run_query_via(
+    let turn_wait = if for_suggestions {
+        std::time::Duration::ZERO
+    } else {
+        TURN_WAIT
+    };
+    let (mut payload, mut route): (ToolPayload, Route) = run_query_turn(
         repo.clone(),
         "tool",
         wire,
         move |store| Ok(query::tool_query(store, &args)),
         use_daemon,
         deadline,
+        turn_wait,
     )
     .await?;
     // A daemon built before this tool joined BROWSE_TOOLS refuses it by name.
@@ -763,6 +1113,7 @@ mod tests {
 
     fn app() -> Router {
         router(Arc::new(UiState {
+            workspace: None,
             current: None,
             check_host: true,
             action_token: Some("test-token".into()),
@@ -1018,6 +1369,7 @@ mod tests {
     #[tokio::test]
     async fn allow_remote_turns_actions_off() {
         let remote = router(Arc::new(UiState {
+            workspace: None,
             current: None,
             check_host: false,
             action_token: None,
@@ -1036,6 +1388,7 @@ mod tests {
     #[tokio::test]
     async fn every_page_in_the_nav_is_served() {
         for page in [
+            "/system",
             "/health",
             "/architecture",
             "/graph",
@@ -1043,6 +1396,7 @@ mod tests {
             "/dependencies",
             "/blast",
             "/path",
+            "/changes",
             "/context",
             "/terminal",
             "/repos",
@@ -1050,6 +1404,41 @@ mod tests {
             let resp = get_with_host(page, "localhost").await;
             assert_eq!(resp.status(), StatusCode::OK, "{page}");
         }
+    }
+
+    /// #1082 B2: with no wait, a busy daemon turn is given up at once, so a
+    /// suggestion is answered from the index instead of queueing.
+    #[test]
+    fn a_zero_wait_never_queues_for_the_daemon_turn() {
+        // A private lock: holding the process-wide DAEMON_TURN here would make
+        // every ui test running beside this one wait out its turn (review of
+        // #1098). take_daemon_turn is take_turn on DAEMON_TURN.
+        let turn = std::sync::Mutex::new(());
+        let held = turn.lock().unwrap();
+        let started = std::time::Instant::now();
+        assert!(take_turn(&turn, std::time::Duration::ZERO).is_none());
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "{:?}",
+            started.elapsed()
+        );
+        let started = std::time::Instant::now();
+        assert!(take_turn(&turn, std::time::Duration::from_millis(100)).is_none());
+        assert!(started.elapsed() >= std::time::Duration::from_millis(100));
+        drop(held);
+        assert!(take_turn(&turn, std::time::Duration::ZERO).is_some());
+    }
+
+    #[tokio::test]
+    async fn every_asset_a_page_references_is_served() {
+        for html in [HEALTH_HTML, PAGES_HTML, GRAPH_HTML, SYSTEM_HTML] {
+            for part in html.split("\"/assets/").skip(1) {
+                let name = part.split('"').next().unwrap_or_default();
+                let resp = get_with_host(&format!("/assets/{name}"), "localhost").await;
+                assert_eq!(resp.status(), StatusCode::OK, "/assets/{name}");
+            }
+        }
+        assert!(GRAPH_HTML.contains("/assets/graph-menu.js"));
     }
 
     #[tokio::test]
@@ -1081,7 +1470,9 @@ mod tests {
 
     #[tokio::test]
     async fn non_loopback_bind_needs_allow_remote() {
-        let err = run("0.0.0.0".into(), 0, false, false).await.unwrap_err();
+        let err = run("0.0.0.0".into(), 0, false, false, false, None)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("--allow-remote"), "{err}");
     }
 
@@ -1089,7 +1480,7 @@ mod tests {
     async fn port_in_use_is_reported_plainly() {
         let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = held.local_addr().unwrap().port();
-        let err = run("127.0.0.1".into(), port, false, false)
+        let err = run("127.0.0.1".into(), port, false, false, false, None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("already in use"), "{err}");
@@ -1102,5 +1493,40 @@ mod tests {
         assert_eq!(page_url(v4), "http://localhost:7330/");
         let v6: SocketAddr = "[::1]:7330".parse().unwrap();
         assert_eq!(page_url(v6), "http://[::1]:7330/");
+    }
+
+    /// Review of #1101: only a real end of file (or a broken pipe) means the
+    /// parent is gone. A non-blocking pipe's WouldBlock is retried, and any
+    /// other error stops the watching but keeps the server up.
+    #[test]
+    fn only_a_closed_stdin_means_the_parent_is_gone() {
+        use std::io::{Error, ErrorKind};
+        let err = |k: ErrorKind| -> std::io::Result<usize> { Err(Error::from(k)) };
+        assert_eq!(classify_stdin_read(&Ok(0)), StdinRead::Closed);
+        assert_eq!(
+            classify_stdin_read(&err(ErrorKind::BrokenPipe)),
+            StdinRead::Closed
+        );
+        assert_eq!(
+            classify_stdin_read(&err(ErrorKind::UnexpectedEof)),
+            StdinRead::Closed
+        );
+        assert_eq!(classify_stdin_read(&Ok(12)), StdinRead::Data);
+        assert_eq!(
+            classify_stdin_read(&err(ErrorKind::WouldBlock)),
+            StdinRead::Again
+        );
+        assert_eq!(
+            classify_stdin_read(&err(ErrorKind::Interrupted)),
+            StdinRead::Again
+        );
+        for k in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::InvalidInput,
+            ErrorKind::Other,
+        ] {
+            assert_eq!(classify_stdin_read(&err(k)), StdinRead::Unreadable, "{k:?}");
+        }
+        assert_ne!(FORCED_EXIT_CODE, 0, "a forced stop must not read as clean");
     }
 }

@@ -1,7 +1,7 @@
 // Delegates to travsr_daemon::init_repo (DEBT-010 closed in Sprint 2).
 use anyhow::Context as _;
 
-use crate::repo::find_git_root_for_write;
+use crate::repo::find_root_for_init;
 use travsr_plugin_host::phase_b::status::Readiness;
 
 // One parameter per `travsr init` flag, the same shape `graph::run` uses. A
@@ -16,11 +16,47 @@ pub fn run(
     allow_unsandboxed_lsif: bool,
     no_connect: bool,
     guard: Option<crate::guard::GuardMode>,
+    yes: bool,
+    dry_run: bool,
 ) -> anyhow::Result<()> {
     let cwd = std::env::current_dir().context("getting current directory")?;
     // Write command: index the worktree we are standing in, never redirect to
-    // the main worktree (issue #586).
-    let repo_root = find_git_root_for_write(&cwd)?;
+    // the main worktree (issue #586). With no git repo, the folder itself
+    // (RFC-031 D1 plain mode).
+    let repo_root = find_root_for_init(&cwd)?;
+    // RFC-031 D4: a folder that is not a repo but holds repos is a workspace.
+    if !repo_root.join(".git").exists()
+        && crate::workspace::init(
+            &repo_root,
+            &crate::workspace::Opts {
+                quiet,
+                force,
+                jobs,
+                allow_unsandboxed_lsif,
+                json,
+                yes,
+                dry_run,
+                no_connect,
+                guard,
+            },
+        )?
+    {
+        return Ok(());
+    }
+    if dry_run {
+        anyhow::bail!(
+            "`--dry-run` lists the repos of a workspace (a folder of git repos), and {} is not \
+             one; nothing was changed",
+            repo_root.display()
+        );
+    }
+    if !quiet && !repo_root.join(".git").exists() {
+        eprintln!(
+            "plain mode: {} is not a git repository, so the index is kept fresh by the file \
+             watcher and a full re-scan whenever the daemon starts (no git hooks)",
+            repo_root.display()
+        );
+    }
 
     // Apply the operator opt-in before any indexing begins. This sets a
     // process-global flag consulted by run_ra_lsif via allow_unsandboxed_opt_in().
@@ -128,6 +164,14 @@ pub fn run(
     stats.travsrignore_scaffolded |= travsrignore_scaffolded;
     let elapsed = progress.elapsed();
     progress.finish();
+    if std::env::var("TRAVSR_DISABLE_REGISTRY").as_deref() != Ok("1") {
+        if let Err(e) = travsr_store::registry::all_entries() {
+            eprintln!(
+                "warning: indexed, but not registered, so `--global` and workspaces cannot \
+                 see this repo: {e:#}"
+            );
+        }
+    }
 
     // #893: a `.gitignore` entry cannot un-track a path git already holds, so on
     // a repo that committed `.travsr/` before this existed, `init_repo`'s
@@ -135,12 +179,35 @@ pub fn run(
     // against the permanently dirty WAL. Always stderr, so it reaches the `--json` path too without landing in
     // the machine-readable summary on stdout. Reported, not auto-fixed: removing
     // it rewrites the user's index.
-    if stats.travsr_dir_tracked {
+    // `graph.db` alone is the documented opt-in (ADR-020, `git add -f`), so it
+    // gets a quiet note; anything else tracked is almost certainly accidental.
+    let (opted_in, accidental): (Vec<&String>, Vec<&String>) = stats
+        .travsr_local_tracked
+        .iter()
+        .partition(|f| f.as_str() == ".travsr/graph.db");
+    if !accidental.is_empty() {
+        let files = accidental
+            .iter()
+            .map(|f| shell_quote(f))
+            .collect::<Vec<_>>()
+            .join(" ");
         eprintln!(
-            "warning: git tracks files under .travsr/, so ignoring it has no effect. \
+            "warning: git tracks travsr's local-only files ({}), so ignoring them has no effect. \
              The graph's WAL changes on every read, which keeps the working tree \
              dirty and makes `git revert`/`git merge` refuse to run. \
-             `git rm -r --cached .travsr` to untrack it, then commit."
+             `git rm --cached -- {files}` to untrack them, then commit. \
+             .travsr/config.toml can stay committed.",
+            accidental
+                .iter()
+                .map(|f| f.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    if !opted_in.is_empty() {
+        eprintln!(
+            "note: .travsr/graph.db is committed, so it will show as modified after each \
+             reindex. Run `travsr ask \"can my team commit the .travsr folder?\"` for the tradeoffs."
         );
     }
 
@@ -209,6 +276,9 @@ pub fn run(
             "elapsed_s": elapsed.as_secs(),
             "phase_b": phase_b,
             "db_path": db_path.display().to_string(),
+            // The registry key `init_repo` writes, so a caller that used
+            // `--path` knows what to pass as `repo` later (#1133).
+            "repo": repo_root.to_string_lossy(),
             // UX-023: expose the ghost sweep in JSON too, not just the human summary.
             "ghosts_pruned": stats.ghosts_pruned,
             "ghost_prune_aborted": stats.ghost_prune_aborted,
@@ -260,6 +330,7 @@ pub fn run(
             .ok()
             .and_then(|st| st.get_meta("last_commit").ok().flatten())
             .is_none(),
+        plain: !repo_root.join(".git").exists(),
         quiet,
     };
     SUMMARY_PRINTED.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -272,7 +343,7 @@ pub fn run(
 
 /// Detect AI coding tools and wire them to Travsr (RFC-026). Non-fatal: wiring
 /// is a convenience, so a failure here must never fail `travsr init`.
-fn maybe_connect(
+pub(crate) fn maybe_connect(
     repo_root: &std::path::Path,
     no_connect: bool,
     guard: Option<crate::guard::GuardMode>,
@@ -487,6 +558,19 @@ fn grant_unsandboxed_where_needed(languages: &[String], corpus: &str) {
                 Err(e) => eprintln!("warning: could not save the {lang} setting: {e:#}"),
             }
         }
+    }
+}
+
+/// Single-quote a path for the suggested command when it holds anything a shell
+/// would interpret, so the line can be pasted as printed.
+fn shell_quote(path: &str) -> String {
+    let plain = path
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | '='));
+    if plain {
+        path.to_string()
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
     }
 }
 

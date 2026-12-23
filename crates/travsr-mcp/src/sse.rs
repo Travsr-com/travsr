@@ -27,7 +27,6 @@ use uuid::Uuid;
 
 use crate::auth::{auth_error_status, verify_token, AuthError, TokenScope, VerifiedToken};
 use crate::session::SessionStore;
-use crate::tools;
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -700,6 +699,9 @@ async fn rpc_handler(
         .map(|r| r.clone())
         .unwrap_or_default();
 
+    let catalog =
+        travsr_store::federation::RepositoryCatalog::managed(&format!("tenant:{tenant_id}"), repos);
+
     // Dispatch tool call (same dispatch as server.rs global mode). Rerank and
     // other blocking work must not run on the async/tokio worker thread (RFC-021
     // §15 G5(a)); move the whole synchronous dispatch to a blocking pool.
@@ -721,7 +723,7 @@ async fn rpc_handler(
         let rpc_id_for_dispatch = rpc_id.clone();
         match tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            dispatch_tool_call(&req_value, &rpc_id_for_dispatch, &repos)
+            dispatch_tool_call(&req_value, &rpc_id_for_dispatch, &catalog)
         })
         .await
         {
@@ -773,16 +775,35 @@ async fn rpc_handler(
     StatusCode::OK.into_response()
 }
 
+/// The global tools SSE serves, and so advertises in `tools/list` (#1134).
+/// RFC-007 makes SSE a transport shim over the same tools. Left out:
+/// `repos_list` and `get_daemon_logs` read the host's own registry and logs,
+/// not the tenant's, the registry-mutating tools are stdio only, and
+/// `get_graph_json` returns raw JSON for renderers, not an enveloped answer.
+const SSE_TOOLS: &[&str] = &[
+    "get_dependencies",
+    "get_repository_connection",
+    "get_callers",
+    "find_references",
+    "find_pattern",
+    "get_blast_radius",
+    "get_lang_status",
+    "search_symbol",
+    "get_repo_map",
+    "get_execution_path",
+    "get_context",
+    "get_snippets",
+];
+
 /// Dispatch a JSON-RPC 2.0 tool call and return the response string.
 ///
 /// Mirrors the dispatch logic from server.rs global mode without touching that file.
 fn dispatch_tool_call(
     req: &serde_json::Value,
     rpc_id: &str,
-    repos: &HashMap<String, PathBuf>,
+    repos: &impl travsr_store::federation::CatalogView,
 ) -> String {
     use crate::protocol::{INVALID_PARAMS, METHOD_NOT_FOUND};
-    use travsr_retrieval::OpenFilter;
 
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let params = req
@@ -800,6 +821,13 @@ fn dispatch_tool_call(
                 "instructions": crate::INSTRUCTIONS
             }),
         ),
+        "tools/list" => {
+            let mut list = crate::server::tools_list_global();
+            if let Some(tools) = list["tools"].as_array_mut() {
+                tools.retain(|t| t["name"].as_str().is_some_and(|n| SSE_TOOLS.contains(&n)));
+            }
+            jsonrpc_ok(rpc_id, list)
+        }
         "tools/call" => {
             let tool_name = match params["name"].as_str() {
                 Some(n) => n,
@@ -807,85 +835,14 @@ fn dispatch_tool_call(
                     return jsonrpc_error(rpc_id, INVALID_PARAMS, "missing tool name");
                 }
             };
-            // SSE serves a subset of the global tools, with the same arguments.
-            let args = &match crate::server::check_tool_args(
-                &crate::server::tools_list_global(),
-                tool_name,
-                &params["arguments"],
-            ) {
-                Ok(args) => args,
-                Err(msg) => return jsonrpc_ok(rpc_id, crate::server::invalid_args_result(&msg)),
-            };
-            let repo_arg = args["repo"].as_str();
-
-            let _span = tracing::info_span!("mcp.sse.tool_call", tool = tool_name, tenant = "sse")
-                .entered();
-
-            let text = match tool_name {
-                "get_dependencies" => tools::get_dependencies_global(
-                    repos,
-                    args["file"].as_str().unwrap_or(""),
-                    repo_arg,
-                ),
-                "get_callers" => tools::get_callers_global(
-                    repos,
-                    args["symbol"].as_str().unwrap_or(""),
-                    args["path"].as_str().filter(|s| !s.is_empty()),
-                    repo_arg,
-                ),
-                "get_blast_radius" => {
-                    let mode = match args["analysis"].as_str().unwrap_or("tree-sitter") {
-                        "semantic" => tools::AnalysisMode::Semantic,
-                        _ => tools::AnalysisMode::TreeSitter,
-                    };
-                    tools::get_blast_radius_global(
-                        repos,
-                        args["file"].as_str().unwrap_or(""),
-                        repo_arg,
-                        mode,
-                        args["max_files"].as_u64().map(|n| n as usize),
-                    )
-                }
-                "get_lang_status" => tools::get_lang_status_global(
-                    repos,
-                    args["file"].as_str().unwrap_or(""),
-                    repo_arg,
-                ),
-                "search_symbol" => tools::search_symbol_global(
-                    repos,
-                    args["name"].as_str().unwrap_or(""),
-                    repo_arg,
-                    args["exact"].as_bool().unwrap_or(false),
-                ),
-                "get_repo_map" => tools::get_repo_map_global(repos, repo_arg),
-                // TODO(RFC-008 / #197): replace OpenFilter with per-session RbacFilter
-                // once token-scoped RBAC is implemented for the SSE path.
-                "get_execution_path" => tools::get_execution_path_global(
-                    repos,
-                    args["source"].as_str().unwrap_or(""),
-                    args["sink"].as_str().unwrap_or(""),
-                    repo_arg,
-                    &OpenFilter,
-                ),
-                other => {
-                    return jsonrpc_error(
-                        rpc_id,
-                        INVALID_PARAMS,
-                        &format!("unknown tool: {other}"),
-                    );
-                }
-            };
-
-            tracing::info!(
-                tool = tool_name,
-                tool_calls_total = 1u64,
-                "mcp.sse.tool_call complete"
-            );
-
-            jsonrpc_ok(
-                rpc_id,
-                json!({ "content": [{ "type": "text", "text": text }] }),
-            )
+            if !SSE_TOOLS.contains(&tool_name) {
+                return jsonrpc_error(
+                    rpc_id,
+                    INVALID_PARAMS,
+                    &format!("unknown tool: {tool_name}"),
+                );
+            }
+            crate::server::dispatch_global_tool(repos, json!(rpc_id), params, false)
         }
         other => jsonrpc_error(
             rpc_id,
@@ -1046,5 +1003,125 @@ mod tests {
         );
         drop(guard_b);
         assert!(map.is_empty());
+    }
+
+    /// #1134: SSE answered `tools/list` with "method not found" and served 7
+    /// tools. It now lists every stdio global tool except the ones left out on
+    /// purpose, and each listed tool reaches its handler.
+    #[test]
+    fn tools_list_matches_the_tools_sse_dispatches() {
+        // Spelled out here, not derived from SSE_TOOLS, so exposing one of these
+        // over SSE (or a new stdio tool) fails this test until it is decided.
+        const NOT_OVER_SSE: &[&str] = &[
+            "get_graph_json",
+            "repos_list",
+            "repos_remove",
+            "repos_prune",
+            "get_daemon_logs",
+            "get_index_status",
+            "get_graph_health",
+            "get_graph_stats",
+            "repo_languages",
+            "get_architecture_brief",
+            "get_subsystem_brief",
+            "check_invariants",
+        ];
+        let names = |v: &serde_json::Value| {
+            let mut n: Vec<String> = v["tools"]
+                .as_array()
+                .expect("a tools array")
+                .iter()
+                .filter_map(|t| t["name"].as_str().map(str::to_owned))
+                .collect();
+            n.sort_unstable();
+            n
+        };
+        let repos = HashMap::new();
+        let list: serde_json::Value = serde_json::from_str(&dispatch_tool_call(
+            &json!({ "jsonrpc": "2.0", "id": "1", "method": "tools/list" }),
+            "1",
+            &repos,
+        ))
+        .unwrap();
+        let mut want = names(&crate::server::tools_list_global());
+        want.retain(|n| !NOT_OVER_SSE.contains(&n.as_str()));
+        assert_eq!(names(&list["result"]), want);
+
+        for name in SSE_TOOLS {
+            let resp = dispatch_tool_call(
+                &json!({
+                    "jsonrpc": "2.0", "id": "2", "method": "tools/call",
+                    "params": { "name": name, "arguments": {} }
+                }),
+                "2",
+                &repos,
+            );
+            assert!(!resp.contains("unknown tool"), "{name}: {resp}");
+        }
+    }
+
+    /// #1134: the newly served get_context and get_snippets answer with source
+    /// over SSE, not only reach a dispatch arm.
+    #[test]
+    fn get_context_and_get_snippets_return_source_over_sse() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lib.ts"),
+            "function hello() {\n  return 'hi';\n}\n",
+        )
+        .unwrap();
+        let db = dir.path().join(".travsr/graph.db");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let mut store = travsr_store::SqliteStore::open(&db).unwrap();
+        let node = travsr_core::Node::new(
+            travsr_core::VName::new("corpus", "", "lib.ts", "typescript", "fn:hello"),
+            "function",
+        )
+        .with_line(1)
+        .with_end_line(3);
+        store
+            .write_file_graphs_batch(
+                &[travsr_store::FileGraph {
+                    nodes: vec![node],
+                    edges: vec![],
+                    vname_path: "lib.ts".to_string(),
+                    new_hash: "deadbeef".to_string(),
+                    source: None,
+                }],
+                false,
+            )
+            .unwrap();
+        store
+            .set_meta("repo_root", dir.path().to_str().unwrap())
+            .unwrap();
+        drop(store);
+        let key = dir.path().to_string_lossy().into_owned();
+        let repos = HashMap::from([(key.clone(), db)]);
+
+        let call = |name: &str, args: serde_json::Value| {
+            let resp: serde_json::Value = serde_json::from_str(&dispatch_tool_call(
+                &json!({
+                    "jsonrpc": "2.0", "id": "3", "method": "tools/call",
+                    "params": { "name": name, "arguments": args }
+                }),
+                "3",
+                &repos,
+            ))
+            .unwrap();
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let snippets = call(
+            "get_snippets",
+            json!({ "symbols": "hello", "path": "lib.ts", "repo": key }),
+        );
+        assert!(snippets.contains("return 'hi'"), "get_snippets: {snippets}");
+        let context = call(
+            "get_context",
+            json!({ "query": "hello", "include_snippets": true, "repo": key }),
+        );
+        assert!(context.contains("return 'hi'"), "get_context: {context}");
     }
 }

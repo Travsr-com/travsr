@@ -207,10 +207,10 @@ pub fn run(
             // *not* the re-runnable token. Append the exact signature whenever it
             // differs from the label so there is always a copy-pasteable query.
             if n.signature == n.label {
-                eprintln!("  {} ({}) \u{2014} {}{}", n.label, n.kind, n.path, loc);
+                eprintln!("  {} ({}) @ {}{}", n.label, n.kind, n.path, loc);
             } else {
                 eprintln!(
-                    "  {} ({}) \u{2014} {}{}   [re-run: {}]",
+                    "  {} ({}) @ {}{}   [re-run: {}]",
                     n.label, n.kind, n.path, loc, n.signature
                 );
             }
@@ -298,6 +298,112 @@ fn is_config_manifest_path(path: &str) -> bool {
     }
     let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
     travsr_core::is_manifest_file(name)
+}
+
+pub fn run_federated(
+    workspace: Option<&std::path::Path>,
+    query: Option<&str>,
+    depth: u8,
+    direction: Direction,
+    format: Format,
+    budget: usize,
+) -> anyhow::Result<()> {
+    let mut repos = travsr_store::registry::catalog()?;
+    if let Some(root) = workspace {
+        repos = travsr_store::workspace::scoped_catalog(root, repos)?;
+    }
+    let direction = match direction {
+        Direction::Deps => "deps",
+        Direction::Callers => "callers",
+        Direction::Both => "both",
+    };
+    let data = travsr_mcp::get_graph_json_global(
+        &repos,
+        None,
+        &travsr_mcp::GraphJsonParams {
+            mode: if query.is_some() { "" } else { "repositories" },
+            query: query.unwrap_or(""),
+            depth,
+            direction,
+            token_budget: budget,
+            ..Default::default()
+        },
+    );
+    let graph: serde_json::Value = serde_json::from_str(&data)?;
+    if matches!(format, Format::Json) {
+        println!("{}", serde_json::to_string_pretty(&graph)?);
+        return Ok(());
+    }
+    let nodes = graph["nodes"]
+        .as_array()
+        .context("graph response has no nodes")?;
+    let edges = graph["edges"]
+        .as_array()
+        .context("graph response has no edges")?;
+    let labels: HashMap<_, _> = nodes
+        .iter()
+        .filter_map(|n| {
+            Some((
+                n["id"].as_str()?,
+                format!(
+                    "{} [{}]",
+                    n["label"].as_str()?,
+                    n["repo"].as_str().unwrap_or("")
+                ),
+            ))
+        })
+        .collect();
+    match format {
+        Format::Tree => {
+            for n in nodes {
+                println!(
+                    "{}",
+                    labels
+                        .get(n["id"].as_str().unwrap_or(""))
+                        .map(String::as_str)
+                        .unwrap_or("")
+                );
+            }
+            for e in edges {
+                println!(
+                    "  {} -> {} ({})",
+                    labels
+                        .get(e["source"].as_str().unwrap_or(""))
+                        .map(String::as_str)
+                        .unwrap_or(""),
+                    labels
+                        .get(e["target"].as_str().unwrap_or(""))
+                        .map(String::as_str)
+                        .unwrap_or(""),
+                    e["kind"].as_str().unwrap_or("")
+                );
+            }
+        }
+        Format::Dot => {
+            println!("digraph repositories {{");
+            for (id, label) in &labels {
+                println!(
+                    "  \"{}\" [label=\"{}\"];",
+                    escape_dot(id),
+                    escape_dot(label)
+                );
+            }
+            for e in edges {
+                println!(
+                    "  \"{}\" -> \"{}\" [label=\"{}\"];",
+                    escape_dot(e["source"].as_str().unwrap_or("")),
+                    escape_dot(e["target"].as_str().unwrap_or("")),
+                    escape_dot(e["kind"].as_str().unwrap_or(""))
+                );
+            }
+            println!("}}");
+        }
+        Format::Json => unreachable!(),
+    }
+    if graph["partial"].as_bool() == Some(true) {
+        eprintln!("partial graph: {}", graph["unavailable_repositories"]);
+    }
+    Ok(())
 }
 
 pub fn run_all(format: Format, budget: usize) -> anyhow::Result<()> {
@@ -414,7 +520,9 @@ fn print_tree(payload: &GraphPayload) {
 }
 
 /// Each node's row text: `label (kind)`, plus `path:line` when another node
-/// in the tree shares its label, so three `fn:run` rows say which `run`.
+/// in the tree shares its label, so three `fn:run` rows say which `run`. An
+/// import always carries it: `import:..globals` names what is imported, and
+/// only the path says which file imports it.
 fn tree_labels(payload: &GraphPayload) -> HashMap<u64, String> {
     let mut count: HashMap<&str, usize> = HashMap::new();
     for n in &payload.nodes {
@@ -425,7 +533,7 @@ fn tree_labels(payload: &GraphPayload) -> HashMap<u64, String> {
         .iter()
         .map(|n| {
             let mut text = format!("{} ({})", n.label, n.kind);
-            if count[n.label.as_str()] > 1 {
+            if count[n.label.as_str()] > 1 || n.kind == "import" {
                 text.push(' ');
                 text.push_str(&n.path);
                 if let Some(line) = n.line {
@@ -813,6 +921,35 @@ mod tests {
         assert_eq!(labels[&1], "fn:run (method) src/init.rs:3");
         assert_eq!(labels[&2], "fn:run (method) src/main.rs:3");
         assert_eq!(labels[&3], "fn:cmd_detect (method)");
+    }
+
+    /// A file's importers: the one `..globals` import is unique by label, but
+    /// without its path the row does not say which file imports it.
+    #[test]
+    fn a_unique_import_still_carries_its_location() {
+        let mut import = node(
+            1,
+            "import:..globals",
+            "import:..globals",
+            "src/flask/json/__init__.py",
+        );
+        import.kind = "import".to_string();
+        import.line = None;
+        let payload = GraphPayload {
+            seed: None,
+            nodes: vec![import],
+            edges: vec![],
+            tree: vec![],
+            coverage: None,
+            last_commit: None,
+            candidates: None,
+            fuzzy: false,
+        };
+        let labels = tree_labels(&payload);
+        assert_eq!(
+            labels[&1],
+            "import:..globals (import) src/flask/json/__init__.py"
+        );
     }
 
     /// Pin the schema_version 1 contract the review regressed and this PR
