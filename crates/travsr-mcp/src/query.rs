@@ -234,6 +234,11 @@ pub struct AskPayload {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct StatusPayload {
+    /// RFC-031: `none` for a plain-mode folder (kept fresh by the watcher, not
+    /// git hooks), `git` otherwise. Absent from indexes made before it and from
+    /// old daemons, which are git repos.
+    #[serde(default)]
+    pub vcs: Option<String>,
     pub nodes: u64,
     /// L11: number of FTS rows — should equal `nodes`. A mismatch indicates a
     /// partial write or corrupt FTS index; user should re-run `travsr init`.
@@ -382,6 +387,36 @@ pub fn dirty_semantic_state(resolved: u64, pending: u64) -> String {
     }
 }
 
+/// Arguments of the `tool` query: one [`crate::BROWSE_TOOLS`] MCP tool call.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ToolQueryArgs {
+    pub tool: String,
+    #[serde(default)]
+    pub args: serde_json::Value,
+}
+
+/// The `tool` query's answer: the MCP tool's text, or the argument error an MCP
+/// client would get. A bad argument is an answer, not a failed query, so the
+/// daemon route does not fall back to a direct open just to fail again.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolPayload {
+    pub text: String,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Run one read-only MCP tool for `travsr ui` (#1036), through the same
+/// dispatch `tools/call` uses.
+pub fn tool_query(store: &SqliteStore, args: &ToolQueryArgs) -> ToolPayload {
+    match crate::browse_tool_call(store, &args.tool, &args.args) {
+        Ok(text) => ToolPayload { text, error: None },
+        Err(e) => ToolPayload {
+            text: String::new(),
+            error: Some(e),
+        },
+    }
+}
+
 pub fn status_query(store: &SqliteStore) -> anyhow::Result<StatusPayload> {
     let nodes = store.node_count()?;
     // L11: detect FTS/nodes skew — indicates a partial write or a bad migration.
@@ -396,6 +431,7 @@ pub fn status_query(store: &SqliteStore) -> anyhow::Result<StatusPayload> {
         .map(|(_, n)| n)
         .sum();
     Ok(StatusPayload {
+        vcs: store.get_meta("vcs")?,
         nodes,
         fts_nodes: fts_count,
         edges: store.edge_count()?,
@@ -459,8 +495,14 @@ const DOC_LINE_MAX_BYTES: usize = 512;
 /// envelope unforgeable. Slugification is what prevents an anchor from carrying
 /// such a run; a crafted *path* still could, which is a pre-existing property of
 /// every row `ask` already prints in its Path column, not something docs add.
-fn docs_section(store: &SqliteStore, query: &str, token_budget: usize) -> (Vec<String>, usize) {
-    let (entries, doc_tokens) = crate::tools::build_docs_section(store, query, token_budget);
+fn docs_section(
+    store: &SqliteStore,
+    query: &str,
+    token_budget: usize,
+    filter: &dyn EdgeFilter,
+) -> (Vec<String>, usize) {
+    let (entries, doc_tokens) =
+        crate::tools::build_docs_section(store, query, token_budget, filter);
     let lines = entries
         .into_iter()
         .map(|(_, _, line)| {
@@ -577,7 +619,7 @@ pub fn ask_query_with_filter(
     //
     // Docs are computed independently of `Confidence` and never feed it: they
     // cannot convert an abstention into a confident answer (§4.3).
-    let (docs, doc_tokens) = docs_section(store, query, DEFAULT_TOKEN_BUDGET);
+    let (docs, doc_tokens) = docs_section(store, query, DEFAULT_TOKEN_BUDGET, filter);
 
     // UX-022: a docs section can only appear when docs are enabled AND the
     // doc-space KNN hook is armed. The cold path arms the code embed hook but
@@ -695,9 +737,8 @@ pub fn ask_query_with_filter(
     let total_tokens: usize = selected.iter().map(token_cost).sum::<usize>() + doc_tokens;
     // F9: expanded neighbours cap at the best seed's rerank so none outranks its seed.
     let expanded_cap = seed_rerank.values().copied().reduce(f32::max);
-    // RFC-022 §14: emit the match-source tag only under the flag. `rows` order is
-    // never changed here — grouping is a text-surface concern (CLI table), so the
-    // JSON `rows` array stays in knapsack order and hit@k is unaffected.
+    // RFC-022 §14: emit the match-source tag only under the flag. Under the flag
+    // `rows` is also re-sorted below (#991); with it off they stay in knapsack order.
     let emit_match_source = crate::seed::match_source_grouping_enabled();
     // Nodes whose strongest seed source is an exact literal-name / FTS match →
     // the "exact" match-source bucket (RFC-022 §14). Everything else that is a
@@ -722,28 +763,50 @@ pub fn ask_query_with_filter(
     } else {
         std::collections::HashSet::new()
     };
-    let rows = selected
+    let mut rows: Vec<((u8, f32), AskRow)> = selected
         .into_iter()
         .map(|n| {
             let is_primary = primary_seed_ids.contains(&n.id);
+            let is_exact = matches!(
+                strongest_source.get(&n.id),
+                Some(crate::seed::SeedSource::Exact)
+            ) && crate::seed::names_a_query_term(&n, &seed_set.terms);
+            let score = crate::seed::display_score(
+                n.id,
+                score_map.get(&n.id).copied().unwrap_or(0.0),
+                &seed_rerank,
+                is_primary,
+                expanded_cap,
+                seed_set.confidence,
+            );
+            // #991: sort key, see the sort below.
+            let named = crate::seed::is_named_by(&n, query);
+            // #1114: a member of the named type leads the related section.
+            let member =
+                !named && !is_exact && crate::seed::is_member_of_named_type(&n, &seed_set.terms);
+            let order = if named {
+                (0, 0.0)
+            } else if member {
+                (2, score)
+            } else if is_primary {
+                (if is_exact { 1 } else { 3 }, score)
+            } else {
+                (4, 0.0)
+            };
             let signature = display_label(&n).into_owned();
-            AskRow {
-                score: crate::seed::display_score(
-                    n.id,
-                    score_map.get(&n.id).copied().unwrap_or(0.0),
-                    &seed_rerank,
-                    is_primary,
-                    expanded_cap,
-                    seed_set.confidence,
-                ),
+            let row = AskRow {
+                score,
                 match_source: emit_match_source.then(|| {
+                    // As `get_context` does: the named node leads the exact section.
+                    if named {
+                        return crate::seed::MatchSource::Exact.label().to_string();
+                    }
                     if test_node_ids.contains(&n.id) {
                         return crate::seed::MatchSource::Tests.label().to_string();
                     }
-                    let is_exact = matches!(
-                        strongest_source.get(&n.id),
-                        Some(crate::seed::SeedSource::Exact)
-                    );
+                    if member {
+                        return crate::seed::MatchSource::Semantic.label().to_string();
+                    }
                     crate::seed::match_source(is_primary, is_exact)
                         .label()
                         .to_string()
@@ -752,9 +815,25 @@ pub fn ask_query_with_filter(
                 signature,
                 path: n.vname.path,
                 line: n.line,
-            }
+            };
+            (order, row)
         })
         .collect();
+    // #991: knapsack order is damped-PPR order. It ignores the cross-encoder, so
+    // a graph hub or a weakly matched seed outranks the seed the query is about.
+    // Order instead: a node whose own name is the whole query (a bare-identifier
+    // lookup, where the cross-encoder scores a type and its own impl/methods/
+    // imports alike), then exact seeds, then members of a type the query names
+    // (#1114), then semantic seeds, each seed group by
+    // displayed score (the rerank score when the seed was reranked), then
+    // non-seeds. Other test nodes order by their seed provenance; only their label
+    // is "tests". The sort is stable, so ties and non-seeds keep knapsack order.
+    // Measured on SWE-bench Lite agent queries (#998): django Acc@1 57.9% ->
+    // 73.7%, sphinx 68.8% -> 75.0%.
+    if emit_match_source {
+        rows.sort_by(|((ta, sa), _), ((tb, sb), _)| ta.cmp(tb).then(sb.total_cmp(sa)));
+    }
+    let rows = rows.into_iter().map(|(_, row)| row).collect();
 
     Ok(AskPayload {
         matched: true,
@@ -907,14 +986,10 @@ pub fn next_edges(
         if is_seed {
             if let Some(node) = store.get_node(node_id)? {
                 if node.kind == "file" {
-                    // Cap the splice at 200 definitions: pathological generated
-                    // files can hold thousands, each costing an iter_edges_to
-                    // round-trip. Full fidelity remains available via per-symbol
-                    // queries.
-                    for def_id in store
-                        .definition_node_ids_in_file(&node.vname.corpus, &node.vname.path)?
-                        .into_iter()
-                        .take(200)
+                    // Every definition, uncapped: a cap at 200 silently dropped
+                    // the callers of the rest of a large file.
+                    for def_id in
+                        store.definition_node_ids_in_file(&node.vname.corpus, &node.vname.path)?
                     {
                         incoming.extend(
                             store
@@ -1705,6 +1780,38 @@ mod tests {
         assert!(payload.nodes.iter().any(|n| n.id == caller2.id.0));
     }
 
+    /// The splice covers every definition in the file: a caller of the 250th
+    /// function must surface (a cap at 200 used to drop it silently).
+    #[test]
+    fn file_seed_splices_callers_of_every_definition() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store.put_node(&node("file", "file", "src/big.ts")).unwrap();
+        let defs: Vec<Node> = (1..=250)
+            .map(|i| node(&format!("fn:f{i}"), "function", "src/big.ts").with_line(i))
+            .collect();
+        for d in &defs {
+            store.put_node(d).unwrap();
+        }
+        let caller = node("fn:caller", "function", "src/caller.ts");
+        store.put_node(&caller).unwrap();
+        store
+            .put_edge(&Edge::new(caller.id, defs[249].id, EdgeKind::RefCall))
+            .unwrap();
+        let payload = graph_query(
+            &store,
+            &GraphQueryArgs {
+                query: "src/big.ts".to_string(),
+                path: None,
+                depth: 1,
+                direction: QueryDirection::Callers,
+                edge_mode: QueryEdgeMode::Semantic,
+                include_noise: false,
+            },
+        )
+        .unwrap();
+        assert!(payload.nodes.iter().any(|n| n.id == caller.id.0));
+    }
+
     #[test]
     fn deps_direction_still_expands_the_file() {
         let (store, _file, class, sibling, ..) = seeded_store_with_sibling();
@@ -1794,6 +1901,229 @@ mod tests {
                 assert_eq!(ask.confidence, label, "confidence label diverged for {q:?}");
             }
         }
+    }
+
+    /// #991: the django `CommandError.__init__` shape. A seed raises a class whose
+    /// only out-edge is `defines` to its `__init__`, so the `__init__` collects
+    /// the PPR mass undamped. A non-seed row must never sit above a seed row.
+    #[test]
+    fn ask_orders_seeds_above_ppr_only_neighbours() {
+        // Hermetic: no installed reranker, and none cached for rerank.rs's tests.
+        let _guard = crate::rerank::RERANK_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::env::set_var("TRAVSR_NO_RERANK", "1");
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let seed = node("fn:dispatch_handler", "function", "src/manage.py");
+        let class = node("class:CommandError", "class", "src/base.py");
+        let init = node("method:CommandError.__init__", "method", "src/base.py");
+        for n in [&seed, &class, &init] {
+            store.put_node(n).unwrap();
+        }
+        // Callers damp the seed by in-degree; the `__init__` has in-degree 1.
+        for i in 0..4 {
+            let c = node(&format!("fn:caller_{i}"), "function", "src/cli.py");
+            store.put_node(&c).unwrap();
+            store
+                .put_edge(&Edge::new(c.id, seed.id, EdgeKind::RefCall))
+                .unwrap();
+        }
+        store
+            .put_edge(&Edge::new(seed.id, class.id, EdgeKind::RefCall))
+            .unwrap();
+        store
+            .put_edge(&Edge::new(class.id, init.id, EdgeKind::DefinesBinding))
+            .unwrap();
+        let payload = ask_query(&store, "dispatch handler", None).unwrap();
+        std::env::remove_var("TRAVSR_NO_RERANK");
+        let sources: Vec<_> = payload
+            .rows
+            .iter()
+            .map(|r| (r.signature.as_str(), r.match_source.as_deref()))
+            .collect();
+        assert_eq!(
+            payload.rows[0].signature, "fn:dispatch_handler",
+            "{sources:?}"
+        );
+        let first_relevant = sources
+            .iter()
+            .position(|(_, s)| *s == Some("relevant"))
+            .expect("the sink is returned as a neighbour");
+        assert!(
+            sources[first_relevant..]
+                .iter()
+                .all(|(_, s)| *s == Some("relevant")),
+            "a seed row follows a non-seed row: {sources:?}"
+        );
+    }
+
+    /// #991: for a bare identifier the cross-encoder scores a type and its own
+    /// members alike, so the node literally named by the query leads.
+    #[test]
+    fn ask_bare_identifier_puts_the_named_node_first() {
+        // Hermetic: no installed reranker, and none cached for rerank.rs's tests.
+        let _guard = crate::rerank::RERANK_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::env::set_var("TRAVSR_NO_RERANK", "1");
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let ty = node("struct:Breaker", "struct", "src/breaker.rs");
+        // The `impl` shares the type's name and, owning the methods, precedes it
+        // in knapsack order.
+        let imp = node("impl:Breaker", "impl", "src/breaker.rs");
+        store.put_node(&imp).unwrap();
+        // #463 makes the type's methods its exact anchors, ahead of the type.
+        for m in ["should_skip", "record"] {
+            let method = node(&format!("method:Breaker.{m}"), "method", "src/breaker.rs");
+            store.put_node(&method).unwrap();
+            store
+                .put_edge(&Edge::new(imp.id, method.id, EdgeKind::DefinesBinding))
+                .unwrap();
+        }
+        store.put_node(&ty).unwrap();
+        let payload = ask_query(&store, "Breaker", None).unwrap();
+        std::env::remove_var("TRAVSR_NO_RERANK");
+        let sigs: Vec<_> = payload.rows.iter().map(|r| r.signature.as_str()).collect();
+        assert_eq!(sigs.first(), Some(&"struct:Breaker"), "{sigs:?}");
+    }
+
+    /// The type its own methods crowd out of the anchor set still seeds through
+    /// the lexical leg; being named by a query token, it is labelled exact. Two
+    /// tokens, so #991 rule 1 (the whole query is the name) cannot label it.
+    #[test]
+    fn ask_labels_a_crowded_out_named_type_exact() {
+        let _guard = crate::rerank::RERANK_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::env::set_var("TRAVSR_NO_RERANK", "1");
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let ty = node("struct:Breaker", "struct", "src/breaker.rs");
+        for m in ["should_skip", "record"] {
+            let method = node(&format!("method:Breaker.{m}"), "method", "src/breaker.rs");
+            store.put_node(&method).unwrap();
+            store
+                .put_edge(&Edge::new(ty.id, method.id, EdgeKind::DefinesBinding))
+                .unwrap();
+        }
+        store.put_node(&ty).unwrap();
+        let payload = ask_query(&store, "Breaker record", None).unwrap();
+        std::env::remove_var("TRAVSR_NO_RERANK");
+        let ty_row = payload
+            .rows
+            .iter()
+            .find(|r| r.signature == "struct:Breaker")
+            .expect("the type is returned");
+        assert_eq!(ty_row.match_source.as_deref(), Some("exact"));
+    }
+
+    /// #1114: "what fields does T have" lists T's fields together, right after
+    /// above an unrelated seed that shares a query word, none left as context.
+    #[test]
+    fn ask_ranks_the_named_types_members_together() {
+        let _guard = crate::rerank::RERANK_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::env::set_var("TRAVSR_NO_RERANK", "1");
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let ty = node("struct:ModelCallRecord", "struct", "src/event.rs");
+        for f in ["provider", "tokens_in", "cost"] {
+            let field = node(
+                &format!("field:ModelCallRecord.{f}"),
+                "field",
+                "src/event.rs",
+            );
+            store.put_node(&field).unwrap();
+            store
+                .put_edge(&Edge::new(ty.id, field.id, EdgeKind::DefinesBinding))
+                .unwrap();
+        }
+        store.put_node(&ty).unwrap();
+        store
+            .put_node(&node("fn:merge_fields", "function", "src/merge.rs"))
+            .unwrap();
+        let payload = ask_query(&store, "what fields does ModelCallRecord have", None).unwrap();
+        std::env::remove_var("TRAVSR_NO_RERANK");
+        let rows: Vec<_> = payload
+            .rows
+            .iter()
+            .map(|r| (r.signature.as_str(), r.match_source.as_deref()))
+            .collect();
+        let unrelated = rows
+            .iter()
+            .position(|(s, _)| *s == "fn:merge_fields")
+            .expect("the unrelated seed is returned");
+        let fields: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, (s, _))| s.starts_with("field:ModelCallRecord."))
+            .collect();
+        assert_eq!(fields.len(), 3, "{rows:?}");
+        assert!(
+            fields
+                .iter()
+                .all(|(i, (_, l))| *i < unrelated && *l != Some("relevant")),
+            "{rows:?}"
+        );
+    }
+
+    /// Only the definition the query names is promoted: not a constant that
+    /// differs in case only (`ask Seed` labelled `var:SEED` exact).
+    #[test]
+    fn ask_does_not_label_a_case_variant_of_the_named_type_exact() {
+        let _guard = crate::rerank::RERANK_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::env::set_var("TRAVSR_NO_RERANK", "1");
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let ty = node("struct:Breaker", "struct", "src/breaker.rs");
+        for m in ["should_skip", "record", "trip"] {
+            let method = node(&format!("method:Breaker.{m}"), "method", "src/breaker.rs");
+            store.put_node(&method).unwrap();
+            store
+                .put_edge(&Edge::new(ty.id, method.id, EdgeKind::DefinesBinding))
+                .unwrap();
+        }
+        store.put_node(&ty).unwrap();
+        store
+            .put_node(&node("static:BREAKER", "static", "src/breaker.rs"))
+            .unwrap();
+        let payload = ask_query(&store, "Breaker", None).unwrap();
+        std::env::remove_var("TRAVSR_NO_RERANK");
+        let labels: Vec<_> = payload
+            .rows
+            .iter()
+            .map(|r| (r.signature.as_str(), r.match_source.as_deref()))
+            .collect();
+        assert!(
+            labels
+                .iter()
+                .all(|(s, l)| *s != "static:BREAKER" || *l != Some("exact")),
+            "{labels:?}"
+        );
+    }
+
+    /// #991 rule 1 labels the named node exact on `ask` as on `get_context`, a
+    /// test fn included, so the human table does not file it under tests.
+    #[test]
+    fn ask_labels_a_named_test_fn_exact() {
+        let _guard = crate::rerank::RERANK_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::env::set_var("TRAVSR_NO_RERANK", "1");
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let mut test_fn = node("fn:frob_handles_empty", "function", "src/frob.rs");
+        test_fn.test_role = travsr_core::TestRole::EntryPoint;
+        let frob = node("fn:frob", "function", "src/frob.rs");
+        store.put_node(&test_fn).unwrap();
+        store.put_node(&frob).unwrap();
+        store
+            .put_edge(&Edge::new(test_fn.id, frob.id, EdgeKind::RefCall))
+            .unwrap();
+        let payload = ask_query(&store, "frob_handles_empty", None).unwrap();
+        std::env::remove_var("TRAVSR_NO_RERANK");
+        let first = payload.rows.first().expect("a row");
+        assert_eq!(first.signature, "fn:frob_handles_empty");
+        assert_eq!(first.match_source.as_deref(), Some("exact"));
     }
 
     // ── #376: docs lane on the `ask` surface ─────────────────────────────────

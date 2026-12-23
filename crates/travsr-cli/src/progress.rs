@@ -424,6 +424,8 @@ pub struct InitSummary {
     pub embed_optional: bool,
     /// The repo has no commit yet, so freshness has no baseline (DEBT-013).
     pub no_commit: bool,
+    /// No git here (RFC-031 plain mode): kept fresh as files change, not per commit.
+    pub plain: bool,
     pub quiet: bool,
 }
 
@@ -495,7 +497,11 @@ pub fn render_summary(s: &InitSummary) -> Vec<String> {
             stage("Traced calls".to_string());
         }
         if s.keeping_fresh != "not_started" {
-            stage("Keeping it fresh on every commit".to_string());
+            stage(if s.plain {
+                "Keeping it fresh as files change".to_string()
+            } else {
+                "Keeping it fresh on every commit".to_string()
+            });
         }
         if !s.connected.tools.is_empty() {
             let names: Vec<&str> = s
@@ -539,7 +545,7 @@ pub fn render_summary(s: &InitSummary) -> Vec<String> {
         }
         if !changed.is_empty() {
             out.push(format!(
-                "  Updated {} so travsr's files stay on this machine.",
+                "  Updated {} so travsr's local files stay out of your commits.",
                 changed.join(", ")
             ));
         }
@@ -866,6 +872,7 @@ mod tests {
             ],
             embed_optional: true,
             no_commit: false,
+            plain: false,
             quiet: false,
         }
     }
@@ -991,7 +998,7 @@ mod tests {
                 "  Claude Code asks once whether to trust this project's tools: accept it \
                  (or run /mcp in Claude Code).",
                 "  Created .travsrignore: edit it to leave generated or vendored folders out.",
-                "  Updated .gitignore so travsr's files stay on this machine.",
+                "  Updated .gitignore so travsr's local files stay out of your commits.",
                 "  Optional: `travsr embed init` adds meaning-based search.",
                 "Ready. Ask your AI about this code.",
                 "  java        needs JDK, Maven or Gradle. Install JDK, Maven or Gradle, then \

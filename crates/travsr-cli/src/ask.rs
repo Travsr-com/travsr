@@ -189,6 +189,18 @@ fn note_cold_path_cannot_render_docs(repo_root: &std::path::Path) {
     if !enabled {
         return;
     }
+    // A daemon that holds the repository but did not answer in time is not
+    // "not running" (re-review of #1098); say what actually happened.
+    if crate::daemon_client::daemon_was_unresponsive(repo_root) {
+        eprintln!(
+            "note: docs.enabled is on, but the travsr daemon for this repository \
+             is running and did not answer in time, so this query is served by \
+             the read-only cold path, which does not load the doc index, so no \
+             docs section can appear. If it stays unresponsive, restart it with \
+             `travsr daemon restart`."
+        );
+        return;
+    }
     eprintln!(
         "note: docs.enabled is on, but no travsr daemon is running, this query \
          is served by the read-only cold path, which does not load the doc \
@@ -280,6 +292,30 @@ pub fn run(query_str: &str, format: OutputFormat) -> anyhow::Result<()> {
     let db_path = repo_root.join(".travsr/graph.db");
 
     if !db_path.exists() {
+        // Nothing to search here, so nothing a loose FAQ match could displace.
+        // `match_question` is strict on purpose, and on this path that strictness
+        // was costing the one question a new user actually asks: "how do I get
+        // started" reached this bail while the catalogue answers it under a
+        // different wording.
+        let hits = crate::faq::suggest(query_str);
+        if let Some(best) = hits.first() {
+            use std::io::IsTerminal as _;
+            let pal = crate::progress::Palette::for_stream(std::io::stdout().is_terminal());
+            println!(
+                "{}",
+                pal.dim("This repository has no index yet, so there is nothing to search.")
+            );
+            println!();
+            crate::faq::print_entry(best, pal);
+            if hits.len() > 1 {
+                println!();
+                println!("{}", pal.dim("Related:"));
+                for e in &hits[1..] {
+                    println!("{}", pal.dim(&format!("  travsr ask \"{}\"", e.question)));
+                }
+            }
+            return Ok(());
+        }
         anyhow::bail!("not initialized; run `travsr init`");
     }
 
@@ -424,6 +460,25 @@ pub fn run(query_str: &str, format: OutputFormat) -> anyhow::Result<()> {
             }
             println!("\n{}", pal.dim("or `travsr ask --examples` for more"));
         }
+
+        // The search already found nothing, so a loose FAQ match displaces
+        // nothing: the strictness in `match_question` exists to protect a real
+        // code search, and there is no longer one to protect. Offered as a
+        // question to ask, never asserted as the answer, because the reader may
+        // genuinely have meant a symbol this repo does not contain.
+        let meta = crate::faq::suggest(display_query);
+        if let Some(best) = meta.first() {
+            let pal = crate::progress::Palette::for_stream(std::io::stdout().is_terminal());
+            println!();
+            println!(
+                "{}",
+                pal.dim("if you meant travsr itself rather than this codebase:")
+            );
+            println!(
+                "{}",
+                pal.dim(&format!("  travsr ask \"{}\"", best.question))
+            );
+        }
         // #376 §4.3: doc hits may appear below the abstain message, but never
         // convert it into a match — `payload.matched` stays false and no
         // confidence, coverage or tier label is derived from them. This is the
@@ -461,8 +516,9 @@ pub fn run(query_str: &str, format: OutputFormat) -> anyhow::Result<()> {
     // RFC-022 §14: when match-source grouping is on (rows carry `match_source`)
     // and the result is large enough (N>4) that section headers pay for themselves,
     // print one table per Exact → Semantic → Docs → Tests → Relevant section.
-    // Otherwise a single flat table (unchanged default). This never reorders the
-    // JSON `rows` (that path returned above); it only regroups the human table.
+    // Otherwise a single flat table (unchanged default). Each section keeps the
+    // JSON `rows` order (#991: the backend already ranks them), except the capped
+    // tests section, which sorts by score so the cap keeps the best tests.
     let grouped = n > 4 && payload.rows.iter().any(|r| r.match_source.is_some());
     if grouped {
         for tag in SECTION_TAGS {
@@ -482,11 +538,11 @@ pub fn run(query_str: &str, format: OutputFormat) -> anyhow::Result<()> {
             if section.is_empty() {
                 continue;
             }
-            section.sort_by(|a, b| b.score.total_cmp(&a.score));
             // #479: cap the tests lane in the human table the same way
             // `get_context`'s `assemble_context_body` does (TESTS_CAP = 3) so a
             // test lane never dominates the summary. The JSON `rows` keep every row.
             if tag == "tests" {
+                section.sort_by(|a, b| b.score.total_cmp(&a.score));
                 section.truncate(3);
             }
             let rows: Vec<Row> = section.iter().map(|r| to_row(r)).collect();
@@ -760,10 +816,13 @@ const COMMAND_GROUPS: &[(&str, &[&str])] = &[
     // every tool call finds it in the same place. It is not hidden the way
     // `hook-run` is: the hook invokes it rather than a person, but unlike a git
     // hook its behaviour is configurable and worth being able to look up.
-    ("Set up a repo", &["init", "connect", "guard", "lang"]),
+    (
+        "Set up a repo",
+        &["init", "connect", "guard", "lang", "workspace"],
+    ),
     (
         "Ask about code",
-        &["ask", "graph", "references", "pattern", "explain"],
+        &["ask", "graph", "references", "pattern", "explain", "ui"],
     ),
     ("Run in the background", &["daemon", "mcp", "serve"]),
     (

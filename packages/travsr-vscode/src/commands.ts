@@ -169,7 +169,7 @@ export function parseExecutionPath(raw: string): GraphData {
   // PROTOCOL, not prose: `get_callers` and friends print
   // `<sig> (<kind>) — <path>` and this splits on that exact
   // separator, so a punctuation sweep that reaches it breaks it.
-  const lineRe = /^(?:\[[^\]]+\]\s*)?(.+?)\s+\((\w+)\)\s+—\s+(.+)$/;
+  const lineRe = /^(?:\[[^\]]+\]\s*)?(.+?)\s+\((\w+)\)\s+[@\u2014]\s+(.+)$/;
   const nodes: GraphNode[] = [];
   for (const line of inner.split("\n")) {
     const t = line.trim();
@@ -207,7 +207,9 @@ export function describeNoPath(raw: string, source: string, sink: string): strin
   return rest.length > 0 ? `${first} ${rest.join("; ")}` : first;
 }
 
-/** Parse `repos_list` TSV output (`name\tdb_path\t{0|1}`) into rows. */
+/** Parse `repos_list` TSV output (`name\tdb_path\t{0|1}\tstatus`) into rows.
+ *  The status column arrived with #454; a binary that predates it sends three
+ *  columns and the row is left without a status rather than given a guessed one. */
 export function parseReposList(raw: string): RepoRow[] {
   const inner = stripEnvelope(raw);
   return inner
@@ -216,7 +218,9 @@ export function parseReposList(raw: string): RepoRow[] {
     .filter((l) => l.trim())
     .map((l) => {
       const parts = l.split("\t");
-      return { name: parts[0] ?? "", path: parts[1] ?? "", exists: parts[2] === "1" };
+      const row: RepoRow = { name: parts[0] ?? "", path: parts[1] ?? "", exists: parts[2] === "1" };
+      if (parts[3]) row.status = parts[3];
+      return row;
     });
 }
 
@@ -738,6 +742,33 @@ function shortTarget(target: string): string {
 }
 
 /** Build the stats dashboard view from `get_graph_stats` + local graph.db. */
+/** How long the Health page waits for `get_index_status`. Longer than the
+ *  client's 10 s default: the tool runs git over the working tree and reads the
+ *  analyzers' state, which took 3.6 to 8.2 s on its own on a large Windows
+ *  repository, and the page asks several other tools at the same moment. */
+export const INDEX_STATUS_TIMEOUT_MS = 30_000;
+
+/** Read `get_index_status` for the Health page.
+ *
+ *  The client answers "" both for a tool this binary does not serve and for a
+ *  reply that did not arrive in time, and the page used to call either one "not
+ *  reported by this binary", sending the reader to check a binary that was
+ *  fine. An unknown tool is answered at once; an empty answer that took the
+ *  whole wait ran out of time, and is marked \`timedOut\`. */
+export async function readIndexHealth(
+  client: Pick<McpClient, "callTool">,
+  timeoutMs: number = INDEX_STATUS_TIMEOUT_MS,
+  now: () => number = Date.now
+): Promise<IndexHealth> {
+  const started = now();
+  const raw = await client.callTool("get_index_status", {}, undefined, timeoutMs);
+  const health = parseIndexHealth(raw);
+  if (!health.available && raw.trim() === "" && now() - started >= timeoutMs * 0.95) {
+    return { ...health, timedOut: true };
+  }
+  return health;
+}
+
 /** Parse the `get_index_status` envelope. Anything unparseable is reported as
  *  unavailable rather than as a healthy default. */
 export function parseIndexHealth(raw: string): IndexHealth {
@@ -1205,6 +1236,16 @@ export async function gatherHealth(
   })();
 
   const newest = logFiles.files[0];
+  // A repo sharing its folder name with another is listed as `parent/name`,
+  // so the open one is found by its index path (`<root>/.travsr/graph.db`).
+  const key = (p: string) => {
+    const resolved = path.resolve(p);
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  };
+  const activeRow =
+    root === undefined
+      ? undefined
+      : repos?.find((r) => key(path.dirname(path.dirname(r.path))) === key(root));
   return {
     daemonRunning,
     daemonDetail,
@@ -1223,7 +1264,7 @@ export async function gatherHealth(
     embedModels,
     agents,
     repos,
-    activeRepo: activeRepoName,
+    activeRepo: activeRow?.name ?? activeRepoName,
     languages,
     ...(languagesSkew !== undefined ? { languagesSkew } : {}),
     integrity,
@@ -1829,10 +1870,9 @@ export function registerShowGraphStats(
     const diags = reuse ? lastDiags : root ? await readDiagnostics(bin, root) : [];
     // Drift, straight from the daemon. An older binary does not serve this tool
     // and the client answers "" for an unknown tool, which parseIndexHealth
-    // reports as unavailable rather than as fresh.
-    const index = reuse
-      ? lastIndex
-      : parseIndexHealth(await client.callTool("get_index_status"));
+    // reports as unavailable rather than as fresh; a reply that ran out of time
+    // is told apart from that (readIndexHealth).
+    const index = reuse ? lastIndex : await readIndexHealth(client);
     // The sections. Skipped on a log-only refresh, which is what changing Lines
     // or File does: those spawns are the expensive half and nothing above the
     // log has changed.
@@ -2633,7 +2673,8 @@ function spawnManagedInstall(
   );
 }
 
-/** Register all VSCODE-247 commands. */
+/** Register all VSCODE-247 commands. Returns the repository picker they share,
+ *  for the commands registered elsewhere that act on one repository. */
 export function registerParityCommands(
   client: McpClient,
   context: vscode.ExtensionContext,
@@ -2641,7 +2682,7 @@ export function registerParityCommands(
   // Kept for the caller's sake: the Languages panel used it after an in-panel
   // `init`; the Health panel runs `init` in a terminal, so nothing to hook.
   _onAfterInit?: () => void
-): void {
+): ActiveRepo {
   const activeRepo = new ActiveRepo(context);
   context.subscriptions.push(
     vscode.commands.registerCommand("travsr.selectRepository", () => activeRepo.pick()),
@@ -2658,4 +2699,5 @@ export function registerParityCommands(
       vscode.commands.executeCommand("travsr.showGraphStats")
     )
   );
+  return activeRepo;
 }

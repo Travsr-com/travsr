@@ -7,19 +7,19 @@ import {
 import { CallersHoverProvider } from "../../hover";
 import { showWelcome, welcomeToolLines } from "../../welcome";
 import { StdioMcpClient } from "../../mcp";
-import { parseEnvelope } from "../../extension";
+import { blastCountLabel, parseEnvelope } from "../../extension";
 
 suite("parseEnvelope returns result rows only", () => {
   test("drops the name-match legend and a note after the envelope", () => {
     // Real get_callers output while semantic analysis is behind.
     const raw =
       "<travsr-data>\n" +
-      "[call] fn:blastCommand (function) — src/codelens.ts:67 ~\n" +
+      "[call] fn:blastCommand (function) @ src/codelens.ts:67 ~\n" +
       "~ = matched by name, not resolved by type\n" +
       "</travsr-data>\n" +
       "[note: call-graph index incomplete; call edges may be missing.]";
     assert.deepStrictEqual(parseEnvelope(raw), [
-      "[call] fn:blastCommand (function) — src/codelens.ts:67 ~",
+      "[call] fn:blastCommand (function) @ src/codelens.ts:67 ~",
     ]);
   });
 
@@ -29,6 +29,21 @@ suite("parseEnvelope returns result rows only", () => {
       "[note: nothing calls 'Point', but it is used at 2 place(s); find_references lists them.]\n" +
       "</travsr-data>";
     assert.deepStrictEqual(parseEnvelope(raw), []);
+  });
+});
+
+suite("blastCountLabel", () => {
+  test("marks a radius the server cut at max_files", () => {
+    const raw =
+      "<travsr-data>\na.rs\nb.rs\n" +
+      "[note: showing the 2 files nearest the change; more are affected, raise max_files for more]\n" +
+      "</travsr-data>";
+    assert.strictEqual(blastCountLabel(raw, parseEnvelope(raw).length), "2+");
+  });
+
+  test("leaves a complete radius exact", () => {
+    const raw = "<travsr-data>\na.rs\nb.rs\n</travsr-data>";
+    assert.strictEqual(blastCountLabel(raw, parseEnvelope(raw).length), "2");
   });
 });
 
@@ -149,7 +164,7 @@ suite("VSCODE-203: CallersHoverProvider", () => {
   test("renders caller lines and blast radius in hover card", async () => {
     const mcp = makeMcp({
       get_callers:
-        "[call] fn:bar (function) — src/bar.ts\n[structural] class:Foo (class) — src/foo.ts",
+        "[call] fn:bar (function) @ src/bar.ts\n[structural] class:Foo (class) @ src/foo.ts",
       get_blast_radius: "src/a.ts\nsrc/b.ts\nsrc/c.ts",
     });
     const provider = new CallersHoverProvider(mcp);
@@ -175,7 +190,7 @@ suite("VSCODE-203: CallersHoverProvider", () => {
   test("hover shows '… and N more' when callers exceed 5", async () => {
     const callerLines = Array.from(
       { length: 8 },
-      (_, i) => `[call] fn:fn${i} (function) — src/f${i}.ts`
+      (_, i) => `[call] fn:fn${i} (function) @ src/f${i}.ts`
     ).join("\n");
     const mcp = makeMcp({
       get_callers: callerLines,
@@ -207,7 +222,7 @@ suite("VSCODE-203: CallersHoverProvider", () => {
     let callCount = 0;
     const mcp: import("../../mcp").McpClient = {
       callTool: async (name: string) => {
-        if (name === "get_callers") { callCount++; return `[call] fn:caller${callCount} (function) — src/c.ts`; }
+        if (name === "get_callers") { callCount++; return `[call] fn:caller${callCount} (function) @ src/c.ts`; }
         return "";
       },
       isConnected: () => true,
@@ -231,7 +246,7 @@ suite("VSCODE-203: CallersHoverProvider", () => {
     const mcp: import("../../mcp").McpClient = {
       callTool: async (name: string) => {
         if (name === "get_blast_radius") { blastCallCount++; return "src/a.ts\n"; }
-        return `[call] fn:fn${blastCallCount} (function) — src/x.ts`;
+        return `[call] fn:fn${blastCallCount} (function) @ src/x.ts`;
       },
       isConnected: () => true,
       dispose: () => undefined,

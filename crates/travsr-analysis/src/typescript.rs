@@ -37,6 +37,8 @@ const QUERIES: &str = r"
 (abstract_method_signature name: (property_identifier) @method.name)
 (public_field_definition name: (property_identifier) @field.name)
 (property_signature name: (property_identifier) @field.name)
+(enum_body (property_identifier) @variant.name)
+(enum_body (enum_assignment name: (property_identifier) @variant.name))
 (program (lexical_declaration (variable_declarator) @topvar))
 (program (export_statement (lexical_declaration (variable_declarator) @topvar)))
 (program (variable_declaration (variable_declarator) @topvar))
@@ -297,6 +299,23 @@ pub fn parse(corpus: &str, abs_path: &Path, vname_path: &str) -> anyhow::Result<
                             .with_line(line)
                             .with_end_line(line);
                         output.edges.push(emit::defines_edge(container_id, node.id));
+                        output.nodes.push(node);
+                    }
+                }
+                "variant.name" => {
+                    // A named enum member → `variant:Enum.Member`, contained by
+                    // its enum. `enum_body` only ever sits in an
+                    // `enum_declaration`, one or two hops up.
+                    let owner = std::iter::successors(capture.node.parent(), |n| n.parent())
+                        .find(|n| n.kind() == "enum_declaration")
+                        .and_then(|d| d.child_by_field_name("name"))
+                        .and_then(|n| n.utf8_text(source.as_slice()).ok());
+                    if let Some(owner) = owner {
+                        let enum_id = emit::enum_node(corpus, vname_path, owner).id;
+                        let node = emit::variant_node(corpus, vname_path, owner, text)
+                            .with_line(line)
+                            .with_end_line(line);
+                        output.edges.push(emit::defines_edge(enum_id, node.id));
                         output.nodes.push(node);
                     }
                 }
@@ -572,9 +591,175 @@ fn find_parent_type(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<(&'sta
     }
 }
 
+/// Locate imports and requires of `package` (or a subpath of it) and calls through their bindings.
+pub fn package_uses(
+    source: &[u8],
+    tsx: bool,
+    package: &str,
+) -> anyhow::Result<Vec<crate::go::PackageUse>> {
+    anyhow::ensure!(
+        source.len() <= MAX_FILE_BYTES as usize,
+        "TypeScript source exceeds size limit"
+    );
+    let language = if tsx {
+        tree_sitter::Language::new(tree_sitter_typescript::LANGUAGE_TSX)
+    } else {
+        tree_sitter::Language::new(tree_sitter_typescript::LANGUAGE_TYPESCRIPT)
+    };
+    let mut parser = Parser::new();
+    parser.set_language(&language)?;
+    let tree = parser
+        .parse(source, None)
+        .context("parsing TypeScript source")?;
+    let text = |node: tree_sitter::Node| node.utf8_text(source).unwrap_or_default();
+    let imported = |node: tree_sitter::Node| {
+        let spec = text(node).trim_matches(|c| matches!(c, '"' | '\'' | '`'));
+        spec == package
+            || spec
+                .strip_prefix(package)
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
+    let site = |node: tree_sitter::Node, member: Option<String>, is_call| crate::go::PackageUse {
+        line: node.start_position().row as u32 + 1,
+        column: node.start_position().column as u32,
+        member,
+        is_call,
+    };
+    let mut named = std::collections::HashMap::new();
+    let mut namespaces = std::collections::HashSet::new();
+    let mut uses = Vec::new();
+    let mut nodes = vec![tree.root_node()];
+    let mut calls = Vec::new();
+    while let Some(node) = nodes.pop() {
+        let mut cursor = node.walk();
+        nodes.extend(node.named_children(&mut cursor));
+        match node.kind() {
+            "import_statement" => {
+                if !node.child_by_field_name("source").is_some_and(imported) {
+                    continue;
+                }
+                uses.push(site(node, None, false));
+                let mut cursor = node.walk();
+                let clauses: Vec<_> = node
+                    .named_children(&mut cursor)
+                    .filter(|child| child.kind() == "import_clause")
+                    .collect();
+                for clause in clauses {
+                    let mut cursor = clause.walk();
+                    for binding in clause.named_children(&mut cursor) {
+                        match binding.kind() {
+                            "identifier" => {
+                                namespaces.insert(text(binding));
+                            }
+                            "namespace_import" => {
+                                if let Some(name) = binding.named_child(0) {
+                                    namespaces.insert(text(name));
+                                }
+                            }
+                            "named_imports" => {
+                                let mut cursor = binding.walk();
+                                for specifier in binding.named_children(&mut cursor) {
+                                    let Some(name) = specifier.child_by_field_name("name") else {
+                                        continue;
+                                    };
+                                    let local =
+                                        specifier.child_by_field_name("alias").unwrap_or(name);
+                                    named.insert(text(local), text(name));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            "call_expression" => {
+                let function = node.child_by_field_name("function");
+                let argument = node
+                    .child_by_field_name("arguments")
+                    .and_then(|arguments| arguments.named_child(0));
+                if function.is_some_and(|f| text(f) == "require")
+                    && argument.is_some_and(|a| a.kind() == "string" && imported(a))
+                {
+                    uses.push(site(node, None, false));
+                    let declarator = node
+                        .parent()
+                        .filter(|parent| parent.kind() == "variable_declarator");
+                    match declarator.and_then(|d| d.child_by_field_name("name")) {
+                        Some(name) if name.kind() == "identifier" => {
+                            namespaces.insert(text(name));
+                        }
+                        Some(pattern) if pattern.kind() == "object_pattern" => {
+                            let mut cursor = pattern.walk();
+                            for property in pattern.named_children(&mut cursor) {
+                                match property.kind() {
+                                    "shorthand_property_identifier_pattern" => {
+                                        named.insert(text(property), text(property));
+                                    }
+                                    "pair_pattern" => {
+                                        if let (Some(key), Some(value)) = (
+                                            property.child_by_field_name("key"),
+                                            property.child_by_field_name("value"),
+                                        ) {
+                                            named.insert(text(value), text(key));
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if let Some(function) = function {
+                    calls.push(function);
+                }
+            }
+            _ => {}
+        }
+    }
+    for function in calls {
+        let member = match function.kind() {
+            "identifier" => named.get(text(function)).map(|name| name.to_string()),
+            "member_expression" => function
+                .child_by_field_name("object")
+                .filter(|object| {
+                    object.kind() == "identifier" && namespaces.contains(text(*object))
+                })
+                .and(function.child_by_field_name("property"))
+                .map(|property| text(property).to_owned()),
+            _ => None,
+        };
+        if let Some(member) = member {
+            uses.push(site(function, Some(member), true));
+        }
+    }
+    uses.sort_by_key(|site| (site.line, site.column));
+    uses.dedup();
+    Ok(uses)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn package_uses_follow_import_and_require_bindings() {
+        let source = br#"import { greet, other as alias } from "sdk";
+import * as ns from "sdk/sub";
+import unrelated from "elsewhere";
+const { make, build: b } = require("sdk");
+const whole = require('sdk');
+export function run() { greet(1); alias(); ns.deep(); make(); b(); whole.top(); unrelated(); local(); }
+"#;
+        let sites = package_uses(source, false, "sdk").unwrap();
+        let members: Vec<_> = sites.iter().filter_map(|s| s.member.as_deref()).collect();
+        assert_eq!(members, ["greet", "other", "deep", "make", "build", "top"]);
+        assert_eq!(sites.iter().filter(|s| s.member.is_none()).count(), 4);
+        assert!(sites
+            .iter()
+            .filter(|s| s.member.is_some())
+            .all(|s| s.is_call));
+        assert!(package_uses(source, false, "sd").unwrap().is_empty());
+    }
 
     /// Parse `src` as `name` and return every `import:` signature it emitted.
     fn imports_of(name: &str, src: &str) -> Vec<String> {
@@ -976,6 +1161,30 @@ mod tests {
                 .any(|(_, s)| *s == "var:local" || *s == "var:inner"),
             "locals must be dropped; got {sigs:?}"
         );
+    }
+
+    #[test]
+    fn enum_members_are_owner_qualified_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("e.ts");
+        std::fs::write(&path, "enum Tone {\n  Warm = \"warm\",\n  Terse,\n}\n").unwrap();
+        let out = parse("", &path, "e.ts").unwrap();
+        let id = |sig: &str| {
+            out.nodes
+                .iter()
+                .find(|n| n.vname.signature == sig)
+                .map(|n| n.id)
+                .expect(sig)
+        };
+        for member in ["variant:Tone.Warm", "variant:Tone.Terse"] {
+            assert!(
+                out.edges
+                    .iter()
+                    .any(|e| e.src == id("enum:Tone") && e.dst == id(member)),
+                "enum:Tone must contain {member}"
+            );
+        }
+        assert_eq!(out.nodes.iter().filter(|n| n.kind == "variant").count(), 2);
     }
 
     // #757: class fields (`public_field_definition`) and interface members

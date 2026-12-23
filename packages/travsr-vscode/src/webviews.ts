@@ -552,6 +552,22 @@ export interface RepoRow {
   name: string;
   path: string;
   exists: boolean;
+  /** #454: `indexed` / `index_missing` / `not_indexed` / `unknown`. Absent when
+   *  the binary predates the status column. */
+  status?: string;
+}
+
+/** Badge text for a repo with no graph.db on disk (#454). Falls back to the
+ *  pre-#454 wording when the binary did not say which case it is. */
+function missingIndexLabel(status?: string): string {
+  switch (status) {
+    case "index_missing":
+      return "index deleted";
+    case "not_indexed":
+      return "never indexed";
+    default:
+      return "stale";
+  }
 }
 
 /**
@@ -585,7 +601,7 @@ export function buildReposHtml(rows: RepoRow[]): string {
         // than safe.
         `<tr><td class="mono">${esc(r.name)}</td>
 <td class="mono muted" style="max-width:260px;overflow:hidden;text-overflow:ellipsis" title="${esc(r.path)}">${esc(r.path)}</td>
-<td>${r.exists ? '<span class="badge ok">active</span>' : '<span class="badge stale">stale</span>'}</td>
+<td>${r.exists ? '<span class="badge ok">active</span>' : `<span class="badge stale">${esc(missingIndexLabel(r.status))}</span>`}</td>
 <td><button class="x-btn" title="Remove from registry" data-name="${esc(r.name)}" onclick="removeRepo(this)">✕</button></td></tr>`
     )
     .join("\n");
@@ -843,6 +859,10 @@ export interface IndexHealth {
    *  not serve `get_index_status` looks like. The panel says so rather than
    *  rendering the gaps as answers. */
   available: boolean;
+  /** The reply did not arrive within the wait (Travsr was busy), which says
+   *  nothing about the binary: shown as "took too long", not as an old
+   *  binary. */
+  timedOut?: boolean;
 }
 
 export const UNKNOWN_INDEX: IndexHealth = {
@@ -1556,7 +1576,11 @@ export function buildStatsHtml(
           ? "Index status could not be read: Travsr is not answering."
           : !daemonRunning
             ? "Index status could not be read while the daemon is stopped."
-            : "Index status is not reported by this binary."
+            : index.timedOut
+              ? // A slow reply is not a missing one: on a large repository
+                // get_index_status takes seconds, more while an analyzer runs.
+                "Index status took too long to arrive (Travsr was busy). Press Refresh to read it again."
+              : "Index status is not reported by this binary."
       );
 
   const indexSec = section(

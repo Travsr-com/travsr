@@ -5,10 +5,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod federation;
 pub mod fts_tokenize;
 pub mod migration;
 pub mod registry;
 mod seed_lexicon;
+pub mod workspace;
 
 pub use migration::{Migration, MigrationRunner, StoreMigratable};
 
@@ -1097,6 +1099,23 @@ pub trait Store {
     }
 }
 
+/// Batched, read-only input to graph ranking algorithms.
+pub trait GraphReader {
+    /// Lookup nodes within the reader's identity space.
+    fn read_nodes(&self, ids: &[NodeId]) -> Result<Vec<Node>, StoreError>;
+    /// Read outgoing edges for a batch of node identities.
+    fn read_outgoing(&self, ids: &[NodeId]) -> Result<Vec<Edge>, StoreError>;
+}
+
+impl<S: Store> GraphReader for S {
+    fn read_nodes(&self, ids: &[NodeId]) -> Result<Vec<Node>, StoreError> {
+        self.get_nodes(ids)
+    }
+    fn read_outgoing(&self, ids: &[NodeId]) -> Result<Vec<Edge>, StoreError> {
+        self.iter_edges_from_batch(ids)
+    }
+}
+
 /// One file's worth of parsed graph data, ready to write in a batch transaction.
 ///
 /// Produced by the parallel parse workers in `travsr-daemon` and consumed by
@@ -1204,6 +1223,12 @@ fn backfill_counts(node_count: i64, map_count: i64) -> (i64, i64) {
 /// for both platforms so the rest of the code needs no `cfg`: unix fills two
 /// members and leaves the third zero, windows fills all three.
 type FileIdentity = (u64, u64, u64);
+
+/// Compiler occurrences with the manifest snapshot they were captured against.
+type ExternalReferenceSnapshot = (
+    Vec<travsr_core::ExternalReference>,
+    Option<Vec<(String, String)>>,
+);
 
 /// Identity of the file currently at `path`, or `None` when it cannot be
 /// stat-ed (absent, or unreadable), which callers treat the same as gone.
@@ -1321,6 +1346,17 @@ impl Drop for SqliteStore {
         // to zero bytes so the next open starts with no WAL replay overhead.
         // TRUNCATE mode requires an exclusive lock; it silently skips if any
         // reader holds a shared lock, which is always a safe WAL state.
+        //
+        // #1082 B1: never from a read-only open, which has nothing of its own
+        // to checkpoint. While a daemon holds the database, the TRUNCATE
+        // checkpoint waited out the busy timeout (up to 5 s) on every drop,
+        // and `travsr ask` drops one per run (its Phase B note), so asks were
+        // slower with a daemon than without. With that drop in place the
+        // daemon's `PRAGMA data_version` also moved on every ask, which keys
+        // its query cache, so a repeated question was never a cache hit.
+        if self.conn.is_readonly(rusqlite::MAIN_DB).unwrap_or(false) {
+            return;
+        }
         let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
     }
 }
@@ -2077,6 +2113,37 @@ impl SqliteStore {
         .map_err(|e| StoreError::Database(e.to_string()))
     }
 
+    /// #1050: whether `line` at `path` falls inside a node classified as test
+    /// code (`test_role != None`) in `corpus`. A textual `find_pattern` hit uses
+    /// this to tag a match `[test]` so a line inside `mod tests` or a `#[test]`
+    /// function is not cited as production code.
+    ///
+    /// True when ANY node whose span `[line, end_line]` contains `line` is a
+    /// test — a match inside a test function is covered by both the function
+    /// (`EntryPoint`) and the enclosing test module (`Support`), and either one
+    /// is enough. Scoped to one `corpus` because the store can hold several
+    /// (dependency graphs) that share repo-relative paths. Uses the
+    /// `idx_nodes_corpus_path` index.
+    pub fn line_in_test(&self, corpus: &str, path: &str, line: u32) -> Result<bool, StoreError> {
+        (|| -> AnyResult<bool> {
+            let hit: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM nodes \
+                     WHERE corpus = ?1 AND path = ?2 \
+                       AND line IS NOT NULL AND end_line IS NOT NULL \
+                       AND line <= ?3 AND end_line >= ?3 \
+                       AND test_role != 0 LIMIT 1",
+                    params![corpus, path, line as i64],
+                    |row| row.get(0),
+                )
+                .optional()
+                .context("line_in_test: query")?;
+            Ok(hit.is_some())
+        })()
+        .map_err(|e| StoreError::Database(e.to_string()))
+    }
+
     /// #478: word-segmented `(sig_words, path_words)` currently indexed for `id`
     /// (`nodes_fts_words_map`). `None` when absent. Test/diagnostic accessor.
     pub fn fts_words_entry(&self, id: NodeId) -> Result<Option<(String, String)>, StoreError> {
@@ -2312,6 +2379,25 @@ impl SqliteStore {
         .map_err(|e| StoreError::Database(e.to_string()))
     }
 
+    /// Return the indexed paths and hashes for supported package manifests.
+    pub fn package_manifest_hashes(&self) -> Result<Vec<(String, String)>, StoreError> {
+        let result = (|| -> AnyResult<Vec<(String, String)>> {
+            let mut statement = self.conn.prepare(
+                "SELECT path, sha256 FROM files \
+                 WHERE path IN ('Cargo.toml', 'package.json', 'go.mod', 'pyproject.toml', \
+                                'composer.json', 'pubspec.yaml', 'pom.xml') \
+                    OR path LIKE '%/Cargo.toml' OR path LIKE '%/package.json' \
+                    OR path LIKE '%/go.mod' OR path LIKE '%/pyproject.toml' \
+                    OR path LIKE '%/composer.json' OR path LIKE '%/pubspec.yaml' \
+                    OR path LIKE '%/pom.xml' OR path LIKE '%.csproj' \
+                 ORDER BY path",
+            )?;
+            let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })();
+        result.map_err(|error| StoreError::Database(error.to_string()))
+    }
+
     pub fn get_file_hash(&self, path: &str) -> Result<Option<String>, StoreError> {
         self.conn
             .query_row(
@@ -2322,6 +2408,27 @@ impl SqliteStore {
             .optional()
             .context("reading file hash")
             .map_err(|e| StoreError::Database(e.to_string()))
+    }
+
+    /// The indexed file paths under directory `dir` (repo-relative, `/`
+    /// separated). A range over the `path` key, so it reads only those rows.
+    pub fn file_paths_under(&self, dir: &str) -> Result<Vec<String>, StoreError> {
+        (|| -> AnyResult<Vec<String>> {
+            let dir = dir.trim_end_matches('/');
+            // `0` sorts right after `/`, so the range is exactly `dir/...`.
+            let mut stmt = self
+                .conn
+                .prepare("SELECT path FROM files WHERE path > ?1 AND path < ?2")
+                .context("preparing file_paths_under")?;
+            let rows = stmt
+                .query_map(params![format!("{dir}/"), format!("{dir}0")], |row| {
+                    row.get::<_, String>(0)
+                })
+                .context("executing file_paths_under")?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .context("collecting file_paths_under")
+        })()
+        .map_err(|e| StoreError::Database(e.to_string()))
     }
 
     pub fn put_file_hash(&mut self, path: &str, hex: &str) -> Result<(), StoreError> {
@@ -2883,6 +2990,88 @@ impl SqliteStore {
         .map_err(|e| StoreError::Database(e.to_string()))
     }
 
+    /// Delete the stored nodes among `ids`, with their edges and FTS rows, as
+    /// [`Self::delete_nodes_for_path`] does for a path. An id that is not stored
+    /// costs one lookup. Returns the number of nodes removed.
+    pub fn delete_nodes_by_id(&mut self, ids: &[NodeId]) -> Result<u64, StoreError> {
+        (|| -> AnyResult<u64> {
+            let tx = self
+                .conn
+                .transaction()
+                .context("starting delete transaction")?;
+            let mut removed = 0u64;
+            // #299 F7: `edge_sites` has no FK cascade; as in `delete_file`, a
+            // site into or out of a node that is gone for good goes too. It has
+            // no index on `dst`, so the ids go in a temp table and one delete
+            // scans it once, not once per node.
+            tx.execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS _deleted_nodes(id INTEGER PRIMARY KEY); \
+                 DELETE FROM _deleted_nodes;",
+            )
+            .context("creating _deleted_nodes temp table")?;
+            for id in ids {
+                let id = node_id_to_i64(*id);
+                let stored = tx
+                    .prepare_cached("SELECT 1 FROM nodes WHERE id = ?1")?
+                    .exists(params![id])
+                    .context("looking up node to delete")?;
+                if !stored {
+                    continue;
+                }
+                tx.execute("DELETE FROM edges WHERE src = ?1 OR dst = ?1", params![id])
+                    .context("deleting edges for node")?;
+                tx.prepare_cached("INSERT OR IGNORE INTO _deleted_nodes(id) VALUES(?1)")?
+                    .execute(params![id])
+                    .context("recording deleted node id")?;
+                let tokens: Option<String> = tx
+                    .query_row(
+                        "SELECT tokens FROM nodes_fts_map WHERE node_id = ?1",
+                        params![id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .context("loading FTS tokens for node")?;
+                if let Some(tokens) = tokens {
+                    tx.execute(
+                        "INSERT INTO nodes_fts(nodes_fts, rowid, tokens) VALUES('delete', ?1, ?2)",
+                        params![id, tokens],
+                    )
+                    .context("retracting FTS row for node")?;
+                    tx.execute("DELETE FROM nodes_fts_map WHERE node_id = ?1", params![id])
+                        .context("removing nodes_fts_map row for node")?;
+                    Self::vocab_decrement(&tx, &tokens)?;
+                }
+                tx.execute(
+                    "INSERT INTO nodes_fts_words(nodes_fts_words, rowid, sig, path) \
+                     SELECT 'delete', node_id, sig_words, path_words \
+                     FROM nodes_fts_words_map WHERE node_id = ?1",
+                    params![id],
+                )
+                .context("retracting FTS word row for node")?;
+                tx.execute(
+                    "DELETE FROM nodes_fts_words_map WHERE node_id = ?1",
+                    params![id],
+                )
+                .context("removing nodes_fts_words_map row for node")?;
+                removed += tx
+                    .execute("DELETE FROM nodes WHERE id = ?1", params![id])
+                    .context("deleting node")? as u64;
+            }
+            if removed > 0 {
+                tx.execute(
+                    "DELETE FROM edge_sites \
+                     WHERE src IN (SELECT id FROM _deleted_nodes) \
+                        OR dst IN (SELECT id FROM _deleted_nodes)",
+                    [],
+                )
+                .context("deleting edge_sites for nodes")?;
+            }
+            tx.commit().context("committing delete transaction")?;
+            Ok(removed)
+        })()
+        .map_err(|e| StoreError::Database(format!("{e:#}")))
+    }
+
     /// True file-deletion GC: removes all nodes, both-direction edges, FTS rows,
     /// and the `files` hash row for `path`. Returns the set of caller file paths
     /// that had inbound edges to the deleted nodes so the daemon can enqueue them
@@ -2894,7 +3083,8 @@ impl SqliteStore {
         (|| -> AnyResult<DirtySet> {
             let tx = self
                 .conn
-                .transaction()
+                // IMMEDIATE, as in `reindex_replace`: it reads before it writes.
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .context("starting delete_file transaction")?;
 
             // Collect callers BEFORE any delete.
@@ -3045,9 +3235,12 @@ impl SqliteStore {
         content: Option<&str>,
     ) -> Result<ReplaceReport, StoreError> {
         (|| -> AnyResult<ReplaceReport> {
+            // IMMEDIATE: a deferred transaction that reads first cannot wait
+            // for the write lock, so another writer failed it at once with
+            // "database is locked" and a watch burst lost the file (#1171).
             let tx = self
                 .conn
-                .transaction()
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .context("starting reindex_replace transaction")?;
 
             // Snapshot old NodeIds (i64) before any delete.
@@ -3844,7 +4037,7 @@ impl SqliteStore {
                 preserved_any: !preserved.is_empty(),
             })
         })()
-        .map_err(|e| StoreError::Database(e.to_string()))
+        .map_err(|e| StoreError::Database(format!("{e:#}")))
     }
 
     /// Tier-2 disk-vs-graph reconciliation with §6.5 safety guards.
@@ -4314,7 +4507,23 @@ impl SqliteStore {
   (
     CASE
       WHEN signature = ?1 THEN 0
+      WHEN kind = 'file' AND path = ?1 THEN 0
       WHEN signature LIKE ?1 || ':%' OR signature LIKE '%:' || ?1 OR signature LIKE '%:' || ?1 || ':%' THEN 10
+      -- #1052: a member-qualified signature (`variant:Enum.Member`,
+      -- `method:Class.m`, scip `Type#member`) is a genuine name match on its
+      -- trailing `.Member`/`#member`, just like the `:`-scoped case above. Rank
+      -- it above ELSE 40 so it is not buried under unrelated path-substring hits
+      -- and truncated away by the LIMIT before the caller's name filter runs.
+      -- #1076: rank it 11, one below the `:`-scoped tier, NOT a tie at 10: a
+      -- flood of member homonyms (`method:X.id`) past the LIMIT would otherwise
+      -- break the `path ASC` tie against a genuine `:`-scoped definition and
+      -- push it out of the window. 11 keeps the member-leaf above the 20/40
+      -- flood tiers (the #1052 win) while the `:`-scoped match always sorts first.
+      -- The leaf term here is `?2`: `?1` pre-escaped for LIKE and paired with
+      -- `ESCAPE '\\'`, so a `_`/`%` in a snake_case name (`get_context`) matches
+      -- literally and does not wildcard junk (`get1context`) into this protected
+      -- tier (parity with the `exact_leaf_name_count` member-leaf count).
+      WHEN signature LIKE '%.' || ?2 ESCAPE '\\' OR signature LIKE '%#' || ?2 ESCAPE '\\' THEN 11
       WHEN signature LIKE ?1 || '%' THEN 20
       WHEN path = ?1 THEN 5
       WHEN path LIKE '%/' || ?1 THEN 15
@@ -4361,6 +4570,15 @@ FROM nodes";
 
     /// Exact/word-boundary/prefix match: drops the loose `ELSE 40` substring
     /// tier so short, common names don't drag in unrelated symbols (#453).
+    ///
+    /// Deliberately does NOT treat `.`/`#` as boundaries. This is Leg A, the
+    /// precision anchor of the seed pipeline (`search_nodes_by_name_exact` ->
+    /// `fused_search_scored`), and a bare member leaf (`new`, `id`) must not
+    /// pull in every `method:X.new` / scip `Type#member` homonym in the corpus.
+    /// The #1052 member-qualified findability (`variant:Enum.Member`) is served
+    /// by the substring leg plus the rank-10 member branch in
+    /// `NAME_SEARCH_SELECT`, which `resolve_symbol_nodes` (get_snippets /
+    /// find_references / search_symbol) routes through; it never reaches here.
     const NAME_MATCH_BOUNDARY: &'static str = "(signature = ?1
    OR signature LIKE ?1 || ':%'
    OR signature LIKE '%:' || ?1
@@ -4408,6 +4626,22 @@ FROM nodes";
         name: &str,
         lang: Option<&str>,
     ) -> Result<Vec<Node>, StoreError> {
+        // `?2` is `name` with LIKE metacharacters escaped, bound for the
+        // member-leaf rank branch's `ESCAPE '\'` clauses in NAME_SEARCH_SELECT so
+        // a `_`/`%` in a snake_case name matches literally, not as a wildcard
+        // (parity with `exact_leaf_name_count`). `\` itself is escaped first. The
+        // other LIKE/equality branches keep the raw `?1`.
+        fn escape_like(s: &str) -> String {
+            let mut out = String::with_capacity(s.len());
+            for c in s.chars() {
+                if matches!(c, '\\' | '%' | '_') {
+                    out.push('\\');
+                }
+                out.push(c);
+            }
+            out
+        }
+        let escaped = escape_like(name);
         (|| -> AnyResult<Vec<Node>> {
             let mut sql =
                 String::with_capacity(Self::NAME_SEARCH_SELECT.len() + match_clause.len() + 96);
@@ -4416,7 +4650,9 @@ FROM nodes";
             sql.push_str(match_clause);
             sql.push_str("\n  AND kind != 'doc-chunk'");
             if lang.is_some() {
-                sql.push_str("\n  AND language = ?2");
+                // `?2` is the escaped leaf term (always bound); the language
+                // filter is `?3`.
+                sql.push_str("\n  AND language = ?3");
             }
             // Ties break on the name, not the NodeId: the id hashes the corpus
             // (the checkout's directory), so id order changed with it.
@@ -4426,8 +4662,8 @@ FROM nodes";
 
             let mut stmt = self.conn.prepare(&sql).context("preparing search query")?;
             let rows = match lang {
-                Some(l) => stmt.query_map(params![name, l], Self::map_search_row),
-                None => stmt.query_map(params![name], Self::map_search_row),
+                Some(l) => stmt.query_map(params![name, escaped, l], Self::map_search_row),
+                None => stmt.query_map(params![name, escaped], Self::map_search_row),
             }
             .context("executing search query")?;
 
@@ -4462,6 +4698,31 @@ FROM nodes";
         let _span =
             tracing::debug_span!("store.search_nodes_by_name_exact", query = name).entered();
         self.run_name_search(Self::NAME_MATCH_BOUNDARY, name, None)
+    }
+
+    /// Every node whose path is exactly `path`, uncapped (#1004). The name
+    /// search caps at [`NODE_NAME_SEARCH_LIMIT`], which drops most of a large
+    /// file's nodes; callers that must see all of them (blast-radius seeding)
+    /// use this instead.
+    pub fn nodes_at_path(&self, path: &str) -> Result<Vec<Node>, StoreError> {
+        (|| -> AnyResult<Vec<Node>> {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, corpus, root, path, language, signature, kind, package, line, \
+                     end_line, test_role FROM nodes WHERE path = ?1 AND kind != 'doc-chunk'",
+                )
+                .context("preparing nodes_at_path")?;
+            let rows = stmt
+                .query_map(params![path], Self::map_search_row)
+                .context("executing nodes_at_path")?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.context("decoding nodes_at_path row")?);
+            }
+            Ok(out)
+        })()
+        .map_err(|e| StoreError::Database(e.to_string()))
     }
 
     /// Exact-signature lookup with optional path-suffix pin.
@@ -4613,6 +4874,18 @@ LIMIT ?4",
                 out.push(row.context("decoding all_nodes row")?);
             }
             Ok(out)
+        })()
+        .map_err(|e| StoreError::Database(e.to_string()))
+    }
+
+    /// Read only the paths of nodes of a given kind for graph overviews.
+    pub fn node_paths_by_kind(&self, kind: &str) -> Result<Vec<String>, StoreError> {
+        (|| -> AnyResult<Vec<String>> {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT path FROM nodes WHERE kind = ?1")?;
+            let rows = stmt.query_map([kind], |row| row.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })()
         .map_err(|e| StoreError::Database(e.to_string()))
     }
@@ -4802,24 +5075,44 @@ LIMIT ?4",
     /// src_path is the path of the node making the import (any kind: file, function, etc.).
     /// dst_path is the path of the resolved target file.
     /// Used by the graph-overview aggregation to compute cross-package edges.
-    pub fn file_import_pairs(&self) -> Result<Vec<(String, String)>, StoreError> {
+    ///
+    /// `provenance` filters with the same grammar as [`resolved_dep_pairs`]: `""`
+    /// returns everything, `"ratified"` drops `live` overlay edges, and any other
+    /// value is matched exactly on both the `depends` and `resolves-to` edge.
+    pub fn file_import_pairs(&self, provenance: &str) -> Result<Vec<(String, String)>, StoreError> {
         (|| -> AnyResult<Vec<(String, String)>> {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    "SELECT n1.path, n2.path
+            // Built as SQL rather than a bound parameter because the shape of the
+            // predicate differs per mode, not just its value. `provenance` is
+            // never interpolated: the exact-match arm binds it.
+            let (pred_e1, pred_e2, bind_exact) = match provenance {
+                "" => ("", "", false),
+                "ratified" => (
+                    " AND e1.provenance <> 'live'",
+                    " AND e2.provenance <> 'live'",
+                    false,
+                ),
+                _ => (" AND e1.provenance = ?1", " AND e2.provenance = ?1", true),
+            };
+            let sql = format!(
+                "SELECT n1.path, n2.path
                      FROM edges e1
                      JOIN nodes n1 ON n1.id = e1.src
                      JOIN edges e2 ON e2.src = e1.dst AND e2.kind = 'resolves-to'
                      JOIN nodes n2 ON n2.id = e2.dst AND n2.kind = 'file'
-                     WHERE e1.kind = 'depends'",
-                )
+                     WHERE e1.kind = 'depends'{pred_e1}{pred_e2}"
+            );
+            let mut stmt = self
+                .conn
+                .prepare(&sql)
                 .context("preparing file_import_pairs query")?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })
-                .context("executing file_import_pairs query")?;
+            let map_row =
+                |row: &rusqlite::Row<'_>| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?));
+            let rows = if bind_exact {
+                stmt.query_map([provenance], map_row)
+            } else {
+                stmt.query_map([], map_row)
+            }
+            .context("executing file_import_pairs query")?;
             let mut out = Vec::new();
             for row in rows {
                 out.push(row.context("decoding file_import_pairs row")?);
@@ -4858,45 +5151,167 @@ LIMIT ?4",
         provenance: &str,
     ) -> Result<Vec<(String, String)>, StoreError> {
         (|| -> AnyResult<Vec<(String, String)>> {
-            // Built as SQL rather than a bound parameter because the shape of the
-            // predicate differs per mode, not just its value. `provenance` is
-            // never interpolated: the exact-match arm binds it.
-            let (pred_e1, pred_e2, pred_e, bind_exact) = match provenance {
-                "" => ("", "", "", false),
+            use std::collections::{HashMap, HashSet};
+
+            // All scans observe one SQLite snapshot. The caller may already be
+            // inside a store transaction, in which case that snapshot suffices.
+            let snapshot = self
+                .conn
+                .is_autocommit()
+                .then(|| self.conn.unchecked_transaction())
+                .transpose()?;
+            let mut paths = Vec::new();
+            let mut path_ids: HashMap<String, usize> = HashMap::new();
+            let mut nodes = HashMap::new();
+            {
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT id, path FROM nodes WHERE path <> ''")?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let node: i64 = row.get(0)?;
+                    let path = row.get_ref(1)?.as_str()?;
+                    let id = if let Some(&id) = path_ids.get(path) {
+                        id
+                    } else {
+                        let id = paths.len();
+                        paths.push(path.to_owned());
+                        path_ids.insert(path.to_owned(), id);
+                        id
+                    };
+                    nodes.insert(node, id);
+                }
+            }
+            // Resolve file paths once per node. This avoids two random node-table
+            // lookups for each call edge and groups the result by compact path IDs.
+            let (predicate, exact) = match provenance {
+                "" => ("", false),
+                "ratified" => (" AND provenance <> 'live'", false),
+                _ => (" AND provenance = ?1", true),
+            };
+            let mut pairs = HashSet::new();
+            let mut resolved_imports: HashMap<i64, Vec<usize>> = HashMap::new();
+            {
+                let sql = format!(
+                    "SELECT src, dst, kind FROM edges \
+                     WHERE kind IN ('resolves-to', 'ref/call'){predicate}"
+                );
+                let mut stmt = self.conn.prepare(&sql)?;
+                let mut rows = if exact {
+                    stmt.query([provenance])?
+                } else {
+                    stmt.query([])?
+                };
+                while let Some(row) = rows.next()? {
+                    let src: i64 = row.get(0)?;
+                    let dst: i64 = row.get(1)?;
+                    let Some(&target) = nodes.get(&dst) else {
+                        continue;
+                    };
+                    if row.get_ref(2)?.as_str()? == "resolves-to" {
+                        resolved_imports.entry(src).or_default().push(target);
+                    }
+                    if let Some(&source) = nodes.get(&src) {
+                        if source != target {
+                            pairs.insert((source, target));
+                        }
+                    }
+                }
+            }
+            // Compose depends -> resolves-to just as the former SQL join did.
+            // A repository with no resolved imports can skip this scan entirely.
+            if !resolved_imports.is_empty() {
+                let sql = format!("SELECT src, dst FROM edges WHERE kind = 'depends'{predicate}");
+                let mut stmt = self.conn.prepare(&sql)?;
+                let mut rows = if exact {
+                    stmt.query([provenance])?
+                } else {
+                    stmt.query([])?
+                };
+                while let Some(row) = rows.next()? {
+                    let src: i64 = row.get(0)?;
+                    let dst: i64 = row.get(1)?;
+                    if let (Some(&source), Some(targets)) =
+                        (nodes.get(&src), resolved_imports.get(&dst))
+                    {
+                        pairs.extend(
+                            targets
+                                .iter()
+                                .filter(|&&target| source != target)
+                                .map(|&target| (source, target)),
+                        );
+                    }
+                }
+            }
+            if let Some(snapshot) = snapshot {
+                snapshot.commit()?;
+            }
+            let mut out: Vec<_> = pairs
+                .into_iter()
+                .map(|(src, dst)| (paths[src].clone(), paths[dst].clone()))
+                .collect();
+            out.sort_unstable();
+            Ok(out)
+        })()
+        .map_err(|e| StoreError::Database(e.to_string()))
+    }
+
+    /// Cross-component dependencies **declared in a package manifest**, as
+    /// `(consumer_manifest_path, provider_manifest_path)` pairs.
+    ///
+    /// Phase A already records a manifest dependency as
+    /// `consumer_manifest --external-dependency--> pkg:<name>@<ver>`, and a local
+    /// package records `provider_manifest(crate:<name>) --resolves-to-->
+    /// pkg:<name>@<ver>` into the *same* package-identity node (see
+    /// `data_format::cargo_package_node`). Joining the two on that shared node
+    /// resolves a declared dependency to the local package that provides it,
+    /// without any per-language logic here.
+    ///
+    /// Only dependencies that resolve to a LOCAL provider are returned: a
+    /// third-party package's `crate:` node carries an empty path, so
+    /// `n_prov.path <> ''` drops it. This is the manifest counterpart to
+    /// [`resolved_dep_pairs`], which sees only code-resolved edges and therefore
+    /// misses a crate that is declared but used only through imports,
+    /// `pub use` re-exports or type-position mentions.
+    ///
+    /// `provenance` filters with the same grammar as [`resolved_dep_pairs`]: both
+    /// the `external-dependency` and the `resolves-to` edge behind a pair must
+    /// pass, so a caller asking for one provenance is never handed a pair that
+    /// rests on another. An unrecognised value matches nothing.
+    pub fn declared_dep_pairs(
+        &self,
+        provenance: &str,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        (|| -> AnyResult<Vec<(String, String)>> {
+            let (pred_dep, pred_res, bind_exact) = match provenance {
+                "" => ("", "", false),
                 "ratified" => (
-                    " AND e1.provenance <> 'live'",
-                    " AND e2.provenance <> 'live'",
-                    " AND e.provenance <> 'live'",
+                    " AND e_dep.provenance <> 'live'",
+                    " AND e_res.provenance <> 'live'",
                     false,
                 ),
                 _ => (
-                    " AND e1.provenance = ?1",
-                    " AND e2.provenance = ?1",
-                    " AND e.provenance = ?1",
+                    " AND e_dep.provenance = ?1",
+                    " AND e_res.provenance = ?1",
                     true,
                 ),
             };
             let sql = format!(
-                "SELECT DISTINCT src, dst FROM (
-                         SELECT n1.path AS src, n2.path AS dst
-                         FROM edges e1
-                         JOIN nodes n1 ON n1.id = e1.src
-                         JOIN edges e2 ON e2.src = e1.dst AND e2.kind = 'resolves-to'
-                         JOIN nodes n2 ON n2.id = e2.dst
-                         WHERE e1.kind = 'depends'{pred_e1}{pred_e2}
-                         UNION ALL
-                         SELECT ns.path AS src, nd.path AS dst
-                         FROM edges e
-                         JOIN nodes ns ON ns.id = e.src
-                         JOIN nodes nd ON nd.id = e.dst
-                         WHERE e.kind IN ('resolves-to', 'ref/call'){pred_e}
-                     )
-                     WHERE src <> '' AND dst <> '' AND src <> dst"
+                "SELECT DISTINCT n_con.path AS src, n_prov.path AS dst
+                     FROM edges e_dep
+                     JOIN nodes n_con ON n_con.id = e_dep.src
+                     JOIN edges e_res
+                         ON e_res.dst = e_dep.dst AND e_res.kind = 'resolves-to'
+                     JOIN nodes n_prov ON n_prov.id = e_res.src
+                     WHERE e_dep.kind = 'external-dependency'
+                       AND n_prov.signature LIKE 'crate:%'
+                       AND n_con.path <> '' AND n_prov.path <> ''
+                       AND n_con.path <> n_prov.path{pred_dep}{pred_res}"
             );
             let mut stmt = self
                 .conn
                 .prepare(&sql)
-                .context("preparing resolved_dep_pairs query")?;
+                .context("preparing declared_dep_pairs query")?;
             let map_row =
                 |row: &rusqlite::Row<'_>| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?));
             let rows = if bind_exact {
@@ -4904,10 +5319,10 @@ LIMIT ?4",
             } else {
                 stmt.query_map([], map_row)
             }
-            .context("executing resolved_dep_pairs query")?;
+            .context("executing declared_dep_pairs query")?;
             let mut out = Vec::new();
             for row in rows {
-                out.push(row.context("decoding resolved_dep_pairs row")?);
+                out.push(row.context("decoding declared_dep_pairs row")?);
             }
             Ok(out)
         })()
@@ -5274,6 +5689,45 @@ LIMIT ?4",
             Ok(out)
         })()
         .map_err(|e| StoreError::Database(e.to_string()))
+    }
+
+    /// Replace external semantic occurrences and their source manifest snapshot.
+    pub fn replace_external_references(
+        &mut self,
+        references: &[travsr_core::ExternalReference],
+    ) -> Result<(), StoreError> {
+        let manifests = self.package_manifest_hashes()?;
+        let value =
+            serde_json::json!({"references": references, "manifests": manifests}).to_string();
+        self.set_meta("external_references_v1", &value)
+    }
+
+    /// Read compiler occurrences and the associated manifest snapshot together.
+    pub fn external_reference_snapshot(&self) -> Result<ExternalReferenceSnapshot, StoreError> {
+        let Some(value) = self.get_meta("external_references_v1")? else {
+            return Ok((Vec::new(), None));
+        };
+        let mut value: serde_json::Value = serde_json::from_str(&value)
+            .map_err(|error| StoreError::Database(error.to_string()))?;
+        let manifests = serde_json::from_value(value["manifests"].take())
+            .map_err(|error| StoreError::Database(error.to_string()))?;
+        let references = serde_json::from_value(value["references"].take())
+            .map_err(|error| StoreError::Database(error.to_string()))?;
+        Ok((references, Some(manifests)))
+    }
+
+    /// Read compiler-resolved occurrences; older indexes have none.
+    pub fn external_references(&self) -> Result<Vec<travsr_core::ExternalReference>, StoreError> {
+        self.external_reference_snapshot()
+            .map(|(references, _)| references)
+    }
+
+    /// Return the indexed manifest snapshot associated with external occurrences.
+    pub fn external_reference_manifests(
+        &self,
+    ) -> Result<Option<Vec<(String, String)>>, StoreError> {
+        self.external_reference_snapshot()
+            .map(|(_, manifests)| manifests)
     }
 
     pub fn get_meta(&self, key: &str) -> Result<Option<String>, StoreError> {
@@ -5671,6 +6125,25 @@ LIMIT ?4",
         nodes: &[travsr_core::Node],
         refs: &[travsr_core::ScipRef],
     ) -> anyhow::Result<()> {
+        self.write_scip_attributed_batch_keeping(corpus, nodes, refs, &[])
+    }
+
+    /// [`Self::write_scip_attributed_batch`], except that a file whose language
+    /// is in `keep_languages` is not retracted first (#974).
+    ///
+    /// The retraction is right only when this batch holds everything the file
+    /// has. A language whose analyzer crashed or was skipped this run still
+    /// carries its files here (the native pass ran), with a fraction of their
+    /// references: retracting would replace the last complete run with that
+    /// fraction. Such a file keeps its rows and gains this run's on top, which
+    /// is what every file did before the retraction existed.
+    pub fn write_scip_attributed_batch_keeping(
+        &mut self,
+        corpus: &str,
+        nodes: &[travsr_core::Node],
+        refs: &[travsr_core::ScipRef],
+        keep_languages: &[String],
+    ) -> anyhow::Result<()> {
         if nodes.is_empty() && refs.is_empty() {
             return Ok(());
         }
@@ -5756,6 +6229,37 @@ LIMIT ?4",
             std::collections::HashMap::with_capacity(unique_paths.len());
         for path in unique_paths {
             span_cache.insert(path, fetch_all_fn_spans(&tx, corpus, path)?);
+            if file_language_is_kept(&tx, corpus, path, keep_languages)? {
+                continue;
+            }
+            // #974: this batch is authoritative for every file it carries
+            // occurrences for, so retract that file's owned rows before
+            // re-recording them. `line` is in the `edge_sites` key, so the
+            // upsert below can never overwrite a row left on another line; it
+            // survived every later run and `find_references` served it as fact.
+            // Owned rows only, the same rule as [`Self::reindex_replace`].
+            tx.execute(
+                "DELETE FROM edge_sites \
+                 WHERE src IN (SELECT id FROM nodes WHERE corpus=?1 AND path=?2)",
+                params![corpus, path],
+            )
+            .context("write_scip_attributed_batch: purging owned edge_sites")?;
+            // The edges those rows stood behind have the same problem: the
+            // upsert below keys on `(src, dst, kind)`, so an edge an earlier
+            // run attributed to the wrong enclosing function was never
+            // overwritten either, and `get_callers` kept listing a caller that
+            // does not call. Only edges labeled 'scip' (ref/call and ref/field):
+            // every one the file still has is re-derived below. That label is
+            // also on an edge Phase A wrote first and this writer's upsert then
+            // relabeled, so such an edge goes too when this run no longer
+            // reports it.
+            tx.execute(
+                "DELETE FROM edges \
+                 WHERE provenance = 'scip' AND kind IN ('ref/call', 'ref/field') \
+                   AND src IN (SELECT id FROM nodes WHERE corpus=?1 AND path=?2)",
+                params![corpus, path],
+            )
+            .context("write_scip_attributed_batch: purging owned scip edges")?;
         }
 
         // #650: count `src == dst` refs dropped by the guard below, so the
@@ -6345,6 +6849,74 @@ LIMIT ?4",
             )
             .context("querying language_has_edge_sites")?;
         Ok(present != 0)
+    }
+
+    /// #974: re-record the native resolver's occurrence rows, retracting first
+    /// the rows owned by every file that holds one of `srcs`.
+    ///
+    /// [`Self::record_edge_sites`] and [`Self::record_field_sites`] only upsert,
+    /// and `line` is in the `edge_sites` key, so a row an earlier pass left on
+    /// another line was never overwritten. Same ownership rule as
+    /// [`Self::write_scip_attributed_batch`], which does this for the files it
+    /// carries; this covers the files only the native resolver writes.
+    ///
+    /// Call it after that batch. `carried` are the paths the batch held
+    /// occurrences for: it has already retracted and re-recorded them, so they
+    /// are not retracted again here. A file whose language is in
+    /// `keep_languages` is not retracted either, for the reason given on
+    /// [`Self::write_scip_attributed_batch_keeping`]. One transaction, so a
+    /// failed write leaves the earlier rows in place.
+    pub fn replace_owned_edge_sites(
+        &mut self,
+        srcs: impl IntoIterator<Item = NodeId>,
+        carried: &std::collections::HashSet<String>,
+        keep_languages: &[String],
+        call_sites: &[(NodeId, NodeId, u32, Option<u32>)],
+        field_sites: &[(NodeId, NodeId, u32, Option<u32>)],
+    ) -> anyhow::Result<()> {
+        let tx = self
+            .conn
+            .transaction()
+            .context("replace_owned_edge_sites: begin")?;
+        let mut files: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        for src in srcs {
+            let file: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT corpus, path FROM nodes WHERE id = ?1",
+                    params![node_id_to_i64(src)],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .context("replace_owned_edge_sites: locating src")?;
+            files.extend(file);
+        }
+        for (corpus, path) in &files {
+            if carried.contains(path) || file_language_is_kept(&tx, corpus, path, keep_languages)? {
+                continue;
+            }
+            tx.execute(
+                "DELETE FROM edge_sites \
+                 WHERE src IN (SELECT id FROM nodes WHERE corpus=?1 AND path=?2)",
+                params![corpus, path],
+            )
+            .context("replace_owned_edge_sites: purging")?;
+        }
+        for (kind, sites) in [("ref/call", call_sites), ("ref/field", field_sites)] {
+            for &(src, dst, line, col) in sites {
+                // The rows [`Self::record_edge_sites`] skips.
+                if line == 0 || src == dst {
+                    continue;
+                }
+                tx.execute(
+                    "INSERT INTO edge_sites(src, dst, kind, line, col) VALUES(?1, ?2, ?3, ?4, ?5) \
+                     ON CONFLICT(src, dst, kind, line) DO UPDATE SET col = COALESCE(edge_sites.col, excluded.col)",
+                    params![node_id_to_i64(src), node_id_to_i64(dst), kind, line as i64, col.map(|c| c as i64)],
+                )
+                .context("replace_owned_edge_sites: insert")?;
+            }
+        }
+        tx.commit().context("replace_owned_edge_sites: commit")
     }
 
     /// Record `ref/call` occurrence lines directly (issue #299 WS-4).
@@ -9477,18 +10049,20 @@ impl SqliteStore {
     /// #778: how many definition nodes are named *exactly* `token` — i.e.
     /// `token` is the leaf of their `kind:Qualified.leaf` signature
     /// (`class:UI` -> `UI`, `method:Widget.id` -> `id`), case-insensitively.
-    /// This matches the exact leg's raw-score-1.0 name semantics
-    /// (`search_nodes_by_name_exact`), so it is the same scale the anchor path
-    /// treats as an exact match — unlike a substring or a segment count.
+    /// This is a NAME count, not a substring or segment count: it mirrors how
+    /// the search legs treat a name — the rank-10 member branch in
+    /// `NAME_SEARCH_SELECT` scores a `.leaf`/`#leaf` hit as a real name match on
+    /// the substring/word legs that `symbol_frequency` grounds.
     ///
     /// The distinction that matters for the [`Self::symbol_frequency`] fallback:
-    /// `NAME_MATCH_BOUNDARY`'s unqualified tail forms cannot see a qualified
-    /// member (`method:Widget.id` is invisible to a bare-`id` boundary match)
-    /// yet its prefix form over-counts (`id%` catches `Identifier`), so it both
-    /// fabricates rarity for a common member name and inflates a unique one.
-    /// The two leaf clauses below (`'%:' || tok` for an unqualified body,
-    /// `'%.' || tok` for a qualified leaf) count exactly the nodes whose own
-    /// name is the token, and nothing else.
+    /// a prefix form (`id%` catches `Identifier`) would over-count and inflate a
+    /// unique name's frequency, so it is excluded. The three leaf clauses below
+    /// (`'%:' || tok` for an unqualified body, `'%.' || tok` for a qualified
+    /// leaf, `'%#' || tok` for a scip `Type#member` leaf) count exactly the
+    /// nodes whose own name is the token, and nothing else. Counting the
+    /// qualified / scip leaves keeps a common member (`id`, `new`) from reading
+    /// as rare (#1052): under-counting floored IDF to specific and wrongly
+    /// anchored seed selection on it.
     ///
     /// Bounded by [`Self::LEAF_NAME_COUNT_CAP`]: only the rare/generic
     /// distinction (via the resulting IDF band) is used downstream, so the true
@@ -9519,12 +10093,16 @@ impl SqliteStore {
         }
         let escaped = escape_like(token);
         // `'%:' || ?1` matches an unqualified body (`class:UI`); `'%.' || ?1` a
-        // qualified leaf (`method:Widget.id`). Wrapped in a `LIMIT`-ed subquery
-        // so the scan stops after the cap is reached.
+        // qualified leaf (`method:Widget.id`); `'%#' || ?1` a scip `Type#member`
+        // leaf — the three member-leaf forms the rank CASE scores as a name
+        // match, so this frequency count stays on the same name scale.
+        // Wrapped in a `LIMIT`-ed subquery so the scan stops after the cap is
+        // reached.
         let sql = "SELECT count(*) FROM (\
                      SELECT 1 FROM nodes \
                      WHERE (signature LIKE '%:' || ?1 ESCAPE '\\' \
-                         OR signature LIKE '%.' || ?1 ESCAPE '\\') \
+                         OR signature LIKE '%.' || ?1 ESCAPE '\\' \
+                         OR signature LIKE '%#' || ?1 ESCAPE '\\') \
                        AND kind != 'doc-chunk' \
                      LIMIT ?2)";
         let n: i64 = self
@@ -10739,6 +11317,31 @@ struct FnSpan {
     end_line: i64,
 }
 
+/// #974: whether `path` holds a node of a language in `keep_languages`, i.e. a
+/// file a Phase B pass must not retract because its analyzer did not complete.
+fn file_language_is_kept(
+    tx: &rusqlite::Transaction<'_>,
+    corpus: &str,
+    path: &str,
+    keep_languages: &[String],
+) -> anyhow::Result<bool> {
+    if keep_languages.is_empty() {
+        return Ok(false);
+    }
+    let mut stmt = tx
+        .prepare_cached("SELECT DISTINCT language FROM nodes WHERE corpus=?1 AND path=?2")
+        .context("file_language_is_kept: prepare")?;
+    let langs = stmt
+        .query_map(params![corpus, path], |row| row.get::<_, String>(0))
+        .context("file_language_is_kept: query")?;
+    for lang in langs {
+        if keep_languages.contains(&lang.context("file_language_is_kept: row")?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Fetch all function/method spans for a single `path` in one query.
 ///
 /// Results are ordered by `(end_line - line) ASC, id ASC` so that
@@ -10866,6 +11469,46 @@ mod tests {
             None,
             "deriving a root from any database location invents a confident \
              wrong answer, which is worse than none"
+        );
+    }
+
+    #[test]
+    fn line_in_test_reports_a_span_containing_a_test_node() {
+        // #1050: find_pattern tags a hit `[test]` from this. A line is "in a
+        // test" when ANY node whose [line, end_line] span contains it is test
+        // code — the match need not land on the test's own declaration line.
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let test_fn = Node::new(
+            VName::new("c", "", "src/lib.rs", "rust", "fn:it_works"),
+            "function",
+        )
+        .with_line(10)
+        .with_end_line(20)
+        .with_test_role(travsr_core::TestRole::EntryPoint);
+        let prod_fn = Node::new(
+            VName::new("c", "", "src/lib.rs", "rust", "fn:charge"),
+            "function",
+        )
+        .with_line(30)
+        .with_end_line(40);
+        store.put_node(&test_fn).unwrap();
+        store.put_node(&prod_fn).unwrap();
+
+        assert!(
+            store.line_in_test("c", "src/lib.rs", 15).unwrap(),
+            "a line inside the test fn's body is in a test"
+        );
+        assert!(
+            !store.line_in_test("c", "src/lib.rs", 35).unwrap(),
+            "a line inside the production fn is not in a test"
+        );
+        assert!(
+            !store.line_in_test("c", "src/lib.rs", 100).unwrap(),
+            "a line inside no node is not in a test"
+        );
+        assert!(
+            !store.line_in_test("other", "src/lib.rs", 15).unwrap(),
+            "the same path in another corpus must not match"
         );
     }
 
@@ -11618,6 +12261,47 @@ mod tests {
             Some(v2),
             "stable when unchanged"
         );
+    }
+
+    /// #1082 B1: a read-only open must not change what another connection
+    /// reads as the database's version. The daemon keys its query cache on
+    /// `data_version`, and `travsr ask` opens the index read-only for a note
+    /// on every run; when that open checkpointed the WAL on drop, every ask
+    /// invalidated the daemon's cache and the same question recomputed.
+    #[test]
+    fn dropping_a_read_only_store_leaves_data_version_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("graph.db");
+        // The daemon's shape: a writer that stays open (its indexer) with
+        // frames in the WAL, and a long-lived read-only connection (its query
+        // store) whose data_version keys the cache.
+        let mut writer = SqliteStore::open(&path).unwrap();
+        for i in 0..50 {
+            writer.set_meta(&format!("b1_probe_{i}"), "1").unwrap();
+        }
+        let observer = SqliteStore::open_read_only(&path).unwrap();
+        let before = observer.data_version().unwrap();
+        for _ in 0..3 {
+            let reader = SqliteStore::open_read_only(&path).unwrap();
+            assert!(reader.data_version().is_ok());
+            // While the writer holds the database, a TRUNCATE checkpoint
+            // from here waited out the whole busy timeout (5 s) on drop.
+            let started = std::time::Instant::now();
+            drop(reader);
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(1),
+                "dropping a read-only store must not wait on the writer: {:?}",
+                started.elapsed()
+            );
+        }
+        assert_eq!(
+            observer.data_version().unwrap(),
+            before,
+            "a read-only open and drop must not look like a write to others"
+        );
+        // A real write still does.
+        writer.set_meta("b1_probe", "2").unwrap();
+        assert_ne!(observer.data_version().unwrap(), before);
     }
 
     /// #509: embed.db deleted and recreated at the same path between two polls
@@ -12415,6 +13099,42 @@ mod tests {
         assert_eq!(count, 0, "zero-line and self-loop rows are skipped");
     }
 
+    /// A node deleted by id takes its occurrence sites, call and field, in
+    /// both directions with it, as `delete_file` does; other sites stay.
+    #[test]
+    fn delete_nodes_by_id_removes_its_sites() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let mut node = |sig: &str| {
+            let n = travsr_core::Node::new(
+                travsr_core::VName::new("c", "", "a.rs", "rust", sig),
+                "function",
+            );
+            store.put_node(&n).unwrap();
+            n.id
+        };
+        let (gone, caller, callee, other) = (
+            node("fn:gone"),
+            node("fn:caller"),
+            node("fn:callee"),
+            node("fn:other"),
+        );
+        store
+            .record_edge_sites(&[(caller, gone, 3, None), (gone, callee, 4, None)])
+            .unwrap();
+        store
+            .record_field_sites(&[(caller, gone, 5, None)])
+            .unwrap();
+        store
+            .record_edge_sites(&[(caller, other, 6, None)])
+            .unwrap();
+        assert_eq!(store.delete_nodes_by_id(&[gone]).unwrap(), 1);
+        let count: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM edge_sites", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1, "only the site between surviving nodes is left");
+    }
+
     #[test]
     fn reference_sites_empty_when_no_occurrences() {
         let store = SqliteStore::open_in_memory().unwrap();
@@ -12899,6 +13619,39 @@ mod tests {
             .map(|(_, sig, _, _)| sig)
             .collect();
         assert_eq!(got, vec!["fn:Zoo.feed".to_string()]);
+    }
+
+    #[test]
+    fn reindex_replace_waits_for_another_writer() {
+        // #1171: a watch burst lost files to "database is locked" while another
+        // connection wrote. The write must wait out the busy timeout instead.
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("graph.db");
+        let mut store = SqliteStore::open(&db).unwrap();
+        let node = travsr_core::Node::new(
+            travsr_core::VName::new("c", "", "a.rs", "rust", "fn:a"),
+            "function",
+        );
+        store.put_node(&node).unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn({
+            let db = db.clone();
+            move || {
+                let conn = rusqlite::Connection::open(&db).unwrap();
+                conn.execute_batch(
+                    "BEGIN IMMEDIATE; INSERT OR REPLACE INTO meta(key, value) VALUES('x', 'y');",
+                )
+                .unwrap();
+                locked_tx.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                conn.execute_batch("COMMIT").unwrap();
+            }
+        });
+        locked_rx.recv().unwrap();
+        store
+            .reindex_replace("c", "a.rs", &[node], &[], "h", None)
+            .unwrap();
+        writer.join().unwrap();
     }
 
     #[test]
@@ -15168,6 +15921,24 @@ mod tests {
     }
 
     #[test]
+    fn file_paths_under_lists_only_that_directory() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        for p in [
+            "mv1/a.ts",
+            "mv1/in/b.ts",
+            "mv10/c.ts",
+            "mv1.ts",
+            "mv1-x/d.ts",
+        ] {
+            store.put_file_hash(p, "h").unwrap();
+        }
+        let mut got = store.file_paths_under("mv1").unwrap();
+        got.sort();
+        assert_eq!(got, vec!["mv1/a.ts", "mv1/in/b.ts"]);
+        assert!(store.file_paths_under("").unwrap().is_empty());
+    }
+
+    #[test]
     fn clear_file_hashes_empties_the_cache() {
         // #757 audit: `--force` clears the per-file hash cache so every file
         // re-parses. After clearing, no stored hash remains.
@@ -15354,6 +16125,157 @@ mod tests {
         assert_eq!(results[0].vname.signature, "fn:charge");
     }
 
+    /// #1052 Repro C: a member-qualified name (`variant:Enum.Member`) is a real
+    /// name match on its trailing `.Member`, and must survive the search cap
+    /// even when hundreds of unrelated nodes match only because their *path*
+    /// contains the query as a substring (the `travsr-mcp` crate vs. the `Mcp`
+    /// variant). Before the rank fix the variant sat at ELSE-40 and was
+    /// truncated away by the LIMIT behind the path-substring flood.
+    #[test]
+    fn member_qualified_name_outranks_path_substring_flood() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        // The variant, on a path that sorts AFTER the flood so only its rank can
+        // keep it in the window.
+        store
+            .put_node(&Node::new(
+                VName::new("", "", "zzz/cli/main.rs", "rust", "variant:Command.Mcp"),
+                "variant",
+            ))
+            .unwrap();
+        // Flood: more than the cap, each matching only via `path LIKE '%mcp%'`,
+        // on paths that sort before the variant's.
+        for i in 0..(NODE_NAME_SEARCH_LIMIT + 20) {
+            store
+                .put_node(&node_with_path(
+                    &format!("aaa/mcp/f{i}.rs"),
+                    &format!("fn:noise{i}"),
+                ))
+                .unwrap();
+        }
+        let hits = store.search_nodes_by_name("Mcp").unwrap();
+        assert!(
+            hits.iter()
+                .any(|n| n.vname.signature == "variant:Command.Mcp"),
+            "member-qualified variant was buried behind the path-substring flood"
+        );
+    }
+
+    /// #1076: the member-leaf tier (rank 11) sorts below the `:`-scoped tier
+    /// (rank 10), so a flood of same-kind member homonyms past the LIMIT can
+    /// never break the `path ASC` tie against a genuine `:`-scoped definition and
+    /// push it out of the window. This is the #1052 flood bug re-created for
+    /// `:`-scoped names if the two tiers were left tied at 10.
+    #[test]
+    fn scoped_name_survives_member_leaf_flood() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        // The `:`-scoped definition (`fn:id` -> `%:id`, rank 10), on a path that
+        // sorts AFTER the flood so only its rank can keep it in the window.
+        store
+            .put_node(&Node::new(
+                VName::new("", "", "zzz/defs.rs", "rust", "fn:id"),
+                "function",
+            ))
+            .unwrap();
+        // Flood of member homonyms (`method:Widget{i}.id` -> `%.id`, rank 11),
+        // same function/method kind penalty (0), on paths that sort before the
+        // definition's: only the base-rank gap keeps `fn:id` in the window.
+        for i in 0..(NODE_NAME_SEARCH_LIMIT + 20) {
+            store
+                .put_node(&Node::new(
+                    VName::new(
+                        "",
+                        "",
+                        format!("aaa/widget_{i}.rs"),
+                        "rust",
+                        format!("method:Widget{i}.id"),
+                    ),
+                    "method",
+                ))
+                .unwrap();
+        }
+        let hits = store.search_nodes_by_name("id").unwrap();
+        assert!(
+            hits.iter().any(|n| n.vname.signature == "fn:id"),
+            "`:`-scoped definition was buried behind the member-leaf flood"
+        );
+    }
+
+    #[test]
+    fn member_leaf_rank_matches_underscore_name_literally_not_as_wildcard() {
+        // #1076: the member-leaf rank branch binds the leaf term pre-escaped and
+        // paired with `ESCAPE '\'`, so a `_` in a snake_case name matches
+        // literally. Querying `get_context` must rank the genuine
+        // `method:Svc.get_context` leaf in the member tier (11) while an impostor
+        // `method:Svc.getXcontext` (a member-tier hit only if `_` is treated as a
+        // single-char wildcard) stays in the ELSE tier (40) and sorts after it.
+        // Both are admitted by the loose substring WHERE filter, so this asserts
+        // ranking, not membership; with an unescaped `_` both would rank 11 and
+        // the impostor (`X` < `_` on the signature tiebreak) would sort ahead.
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store
+            .put_node(&Node::new(
+                VName::new("", "", "svc.rs", "rust", "method:Svc.get_context"),
+                "method",
+            ))
+            .unwrap();
+        store
+            .put_node(&Node::new(
+                VName::new("", "", "svc.rs", "rust", "method:Svc.getXcontext"),
+                "method",
+            ))
+            .unwrap();
+
+        let hits = store.search_nodes_by_name("get_context").unwrap();
+        let genuine = hits
+            .iter()
+            .position(|n| n.vname.signature == "method:Svc.get_context")
+            .expect("genuine `.get_context` leaf must match");
+        let impostor = hits
+            .iter()
+            .position(|n| n.vname.signature == "method:Svc.getXcontext");
+        assert!(
+            impostor.map_or(true, |imp| genuine < imp),
+            "underscore leaf must outrank the wildcard impostor: {hits:?}"
+        );
+    }
+
+    /// #1052: the exact/word-boundary leg (`search_nodes_by_name_exact`, Leg A
+    /// of the seed pipeline) is the precision anchor and must NOT widen to
+    /// member leaves: a bare member name stays matched only through the
+    /// substring leg + rank CASE, not here, so Leg A can't flood with
+    /// `method:X.m` / scip `Type#member` homonyms of a common leaf.
+    #[test]
+    fn exact_search_does_not_match_member_leaf() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store
+            .put_node(&Node::new(
+                VName::new("", "", "cli/main.rs", "rust", "variant:Command.Mcp"),
+                "variant",
+            ))
+            .unwrap();
+        // Bare member leaf: only the substring leg should surface the variant.
+        let exact = store.search_nodes_by_name_exact("Mcp").unwrap();
+        assert!(
+            !exact
+                .iter()
+                .any(|n| n.vname.signature == "variant:Command.Mcp"),
+            "exact leg must not match a member leaf: {:?}",
+            exact.iter().map(|n| &n.vname.signature).collect::<Vec<_>>()
+        );
+        // The `:`-scoped exact form still resolves on the exact leg.
+        let scoped = store.search_nodes_by_name_exact("Command.Mcp").unwrap();
+        assert!(
+            scoped
+                .iter()
+                .any(|n| n.vname.signature == "variant:Command.Mcp"),
+            "exact leg lost the `:`-scoped qualified form: {:?}",
+            scoped
+                .iter()
+                .map(|n| &n.vname.signature)
+                .collect::<Vec<_>>()
+        );
+    }
+
     /// Equal-rank matches must not be ordered by NodeId: it hashes the corpus,
     /// which is the checkout's directory name (`local/<dir>`), so the same code
     /// picked a different anchor for a tie in another directory (bench hit@1
@@ -15382,6 +16304,41 @@ mod tests {
             "local/b", "local/c", "local/d", "local/e", "local/f", "local/g",
         ] {
             assert_eq!(order(corpus), first, "{corpus}");
+        }
+    }
+
+    /// #1004: an exact path must return that path's `file` node even when the
+    /// file holds more functions than the search cap, in every language; and
+    /// `nodes_at_path` must return all of the file's nodes, uncapped.
+    #[test]
+    fn exact_path_search_keeps_file_node_past_the_cap_in_every_language() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let files = [
+            ("rust", "src/big.rs"),
+            ("go", "pkg/big.go"),
+            ("python", "pkg/big.py"),
+            ("typescript", "src/big.ts"),
+            ("java", "src/Big.java"),
+        ];
+        let fns = NODE_NAME_SEARCH_LIMIT + 50;
+        for (lang, path) in files {
+            store
+                .put_node(&Node::new(VName::new("c", "", path, lang, "file"), "file"))
+                .unwrap();
+            for i in 0..fns {
+                store
+                    .put_node(&Node::new(
+                        VName::new("c", "", path, lang, format!("fn:f{i}")),
+                        "function",
+                    ))
+                    .unwrap();
+            }
+        }
+        for (lang, path) in files {
+            let hits = store.search_nodes_by_name(path).unwrap();
+            assert_eq!(hits[0].kind, "file", "{lang}: file node must rank first");
+            assert_eq!(hits[0].vname.path, path, "{lang}");
+            assert_eq!(store.nodes_at_path(path).unwrap().len(), fns + 1, "{lang}");
         }
     }
 
@@ -17218,7 +18175,7 @@ mod tests {
     #[test]
     fn file_import_pairs_empty_store_returns_empty() {
         let store = SqliteStore::open_in_memory().unwrap();
-        assert!(store.file_import_pairs().unwrap().is_empty());
+        assert!(store.file_import_pairs("").unwrap().is_empty());
     }
 
     #[test]
@@ -17238,7 +18195,7 @@ mod tests {
         store
             .put_edge(&Edge::new(src.id, imp.id, EdgeKind::Depends))
             .unwrap();
-        assert!(store.file_import_pairs().unwrap().is_empty());
+        assert!(store.file_import_pairs("").unwrap().is_empty());
     }
 
     #[test]
@@ -17266,10 +18223,67 @@ mod tests {
         store
             .put_edge(&Edge::new(imp.id, dst.id, EdgeKind::ResolvesTo))
             .unwrap();
-        let pairs = store.file_import_pairs().unwrap();
+        let pairs = store.file_import_pairs("").unwrap();
         assert_eq!(pairs.len(), 1);
         assert_eq!(pairs[0].0, "pkg/a/mod.ts");
         assert_eq!(pairs[0].1, "test/b/util.ts");
+    }
+
+    #[test]
+    fn file_import_pairs_honours_the_provenance_filter() {
+        // Same contract as resolved_dep_pairs: an un-ratified live import chain
+        // must not be handed to a caller that asked for ratified ground truth.
+        // Provenance is set by the write method; a whole chain is ratified only
+        // when both its edges are.
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let mk = |path: &str, sig: &str, kind: &str| {
+            Node::new(VName::new("", "", path, "typescript", sig), kind)
+        };
+        // Ratified chain: r_src --Depends--> r_imp --ResolvesTo--> r_dst
+        let r_src = mk("a/mod.ts", "a/mod.ts", "file");
+        let r_imp = mk("lib/x.ts", "import:x", "import");
+        let r_dst = mk("lib/x.ts", "lib/x.ts", "file");
+        // Live chain: l_src --Depends--> l_imp --ResolvesTo--> l_dst
+        let l_src = mk("a/mod2.ts", "a/mod2.ts", "file");
+        let l_imp = mk("lib/y.ts", "import:y", "import");
+        let l_dst = mk("lib/y.ts", "lib/y.ts", "file");
+        for n in [&r_src, &r_imp, &r_dst, &l_src, &l_imp, &l_dst] {
+            store.put_node(n).unwrap();
+        }
+        store
+            .put_edge(&Edge::new(r_src.id, r_imp.id, EdgeKind::Depends))
+            .unwrap();
+        store
+            .put_edge(&Edge::new(r_imp.id, r_dst.id, EdgeKind::ResolvesTo))
+            .unwrap();
+        store
+            .put_edge_live(&Edge::new(l_src.id, l_imp.id, EdgeKind::Depends))
+            .unwrap();
+        store
+            .put_edge_live(&Edge::new(l_imp.id, l_dst.id, EdgeKind::ResolvesTo))
+            .unwrap();
+
+        let all = store.file_import_pairs("").unwrap();
+        assert_eq!(all.len(), 2, "empty filter accepts every chain: {all:?}");
+
+        let ratified = store.file_import_pairs("ratified").unwrap();
+        assert_eq!(
+            ratified,
+            vec![("a/mod.ts".to_string(), "lib/x.ts".to_string())],
+            "`ratified` must drop the live import chain"
+        );
+
+        let live = store.file_import_pairs("live").unwrap();
+        assert_eq!(
+            live,
+            vec![("a/mod2.ts".to_string(), "lib/y.ts".to_string())],
+            "an exact provenance names one kind"
+        );
+
+        assert!(
+            store.file_import_pairs("ratifed").unwrap().is_empty(),
+            "unknown filter must match nothing"
+        );
     }
 
     // ── resolved_dep_pairs ────────────────────────────────────────────────────
@@ -17383,6 +18397,88 @@ mod tests {
         assert!(
             typo.is_empty(),
             "unknown filter must match nothing: {typo:?}"
+        );
+    }
+
+    #[test]
+    fn declared_dep_pairs_resolves_manifest_deps_to_local_providers() {
+        // A manifest dependency is `consumer_manifest --external-dependency-->
+        // pkg:<name>` and a local provider is `provider_manifest(crate:<name>)
+        // --resolves-to--> pkg:<name>`, both pointing at the same package node.
+        // The join must pair consumer with provider, and must NOT pair a
+        // third-party dependency (whose provider node carries no path).
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let con = Node::new(
+            VName::new("", "", "crates/x/Cargo.toml", "toml", "crate:x"),
+            "package",
+        );
+        // Shared package-identity node both edges point at.
+        let pkg_y = Node::new(
+            VName::new("crates.io", "", "", "toml", "pkg:y@*"),
+            "package",
+        );
+        let prov_y = Node::new(
+            VName::new("", "", "crates/y/Cargo.toml", "toml", "crate:y"),
+            "package",
+        );
+        // A third-party dependency: its provider node has no path, so it is not
+        // a local component and must be dropped.
+        let pkg_serde = Node::new(
+            VName::new("crates.io", "", "", "toml", "pkg:serde@1"),
+            "package",
+        );
+        let prov_serde = Node::new(
+            VName::new("crates.io", "", "", "toml", "crate:serde"),
+            "package",
+        );
+        for n in [&con, &pkg_y, &prov_y, &pkg_serde, &prov_serde] {
+            store.put_node(n).unwrap();
+        }
+        store
+            .put_edge(&Edge::new(con.id, pkg_y.id, EdgeKind::ExternalDependency))
+            .unwrap();
+        store
+            .put_edge(&Edge::new(prov_y.id, pkg_y.id, EdgeKind::ResolvesTo))
+            .unwrap();
+        store
+            .put_edge(&Edge::new(
+                con.id,
+                pkg_serde.id,
+                EdgeKind::ExternalDependency,
+            ))
+            .unwrap();
+        store
+            .put_edge(&Edge::new(
+                prov_serde.id,
+                pkg_serde.id,
+                EdgeKind::ResolvesTo,
+            ))
+            .unwrap();
+
+        let pairs = store.declared_dep_pairs("").unwrap();
+        assert_eq!(
+            pairs,
+            vec![(
+                "crates/x/Cargo.toml".to_string(),
+                "crates/y/Cargo.toml".to_string()
+            )],
+            "must pair consumer with its local provider and drop third-party deps"
+        );
+
+        // Manifest edges are tree-sitter provenance, so `ratified` (non-live)
+        // keeps them and an unrecognised filter matches nothing.
+        assert_eq!(
+            store.declared_dep_pairs("ratified").unwrap().len(),
+            1,
+            "ratified must keep the non-live manifest edge"
+        );
+        assert!(
+            store.declared_dep_pairs("live").unwrap().is_empty(),
+            "a live-only filter must drop the tree-sitter manifest edge"
+        );
+        assert!(
+            store.declared_dep_pairs("ratifed").unwrap().is_empty(),
+            "an unknown filter must match nothing"
         );
     }
 
@@ -17704,6 +18800,311 @@ mod tests {
             "non-call reference must record a find_references occurrence"
         );
         assert_eq!(sites[0].line, 5);
+    }
+
+    /// #974: a Phase B batch is authoritative for the files it carries
+    /// occurrences for. `line` is part of the `edge_sites` key, so a row an
+    /// earlier run left on another line is a different row and was never
+    /// overwritten: `find_references` kept serving it as fact until the owning
+    /// file was next re-parsed. Rows owned by a file this batch does not carry
+    /// are that file's to retract and must survive.
+    #[test]
+    fn attributed_batch_retracts_a_files_earlier_occurrence_lines() {
+        let corpus = "c";
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let user = Node::new(
+            VName::new(corpus, "", "a.rs", "rust", "fn:user"),
+            "function",
+        )
+        .with_line(1)
+        .with_end_line(10);
+        let other = Node::new(
+            VName::new(corpus, "", "c.rs", "rust", "fn:other"),
+            "function",
+        )
+        .with_line(1)
+        .with_end_line(10);
+        let target = Node::new(
+            VName::new(corpus, "", "b.rs", "rust", "fn:target"),
+            "function",
+        )
+        .with_line(1)
+        .with_end_line(3);
+        store
+            .write_scip_attributed_batch(
+                corpus,
+                &[user.clone(), other.clone(), target.clone()],
+                &[],
+            )
+            .unwrap();
+        let call = |path: &str, line: u32| travsr_core::ScipRef {
+            caller_path: path.to_string(),
+            caller_line: line,
+            callee_id: target.id,
+            is_call: true,
+            caller_col: None,
+        };
+
+        // First run: `user` calls `target` on line 5, `other` on line 4.
+        store
+            .write_scip_attributed_batch(corpus, &[], &[call("a.rs", 5), call("c.rs", 4)])
+            .unwrap();
+        // Second run carries a.rs only, with the call now on line 8.
+        store
+            .write_scip_attributed_batch(corpus, &[], &[call("a.rs", 8)])
+            .unwrap();
+
+        let mut sites: Vec<(String, u32)> = store
+            .reference_sites(target.id)
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.path, s.line))
+            .collect();
+        sites.sort();
+        assert_eq!(
+            sites,
+            vec![("a.rs".to_string(), 8), ("c.rs".to_string(), 4)],
+            "a.rs keeps only the line this run produced; c.rs, absent from this run, is untouched"
+        );
+    }
+
+    /// #974: the edge behind a retracted occurrence is retracted with it. An
+    /// earlier run attributed a call to the wrong enclosing function (its line
+    /// fell inside the next function's span); `(src, dst, kind)` is the `edges`
+    /// key, so the correct attribution is a different row and never replaced
+    /// it, and `get_callers` kept listing a caller that does not call. Edges
+    /// another writer owns, and edges of a file the batch does not carry, stay.
+    #[test]
+    fn attributed_batch_retracts_a_files_stale_caller_edges() {
+        let corpus = "c";
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let func = |path: &str, sig: &str, line: u32, end: u32| {
+            Node::new(VName::new(corpus, "", path, "rust", sig), "function")
+                .with_line(line)
+                .with_end_line(end)
+        };
+        let user = func("a.rs", "fn:user", 1, 10);
+        let next = func("a.rs", "fn:next", 11, 20);
+        let other = func("c.rs", "fn:other", 1, 10);
+        let target = func("b.rs", "fn:target", 1, 3);
+        let helper = func("b.rs", "fn:helper", 5, 7);
+        store
+            .write_scip_attributed_batch(
+                corpus,
+                &[
+                    user.clone(),
+                    next.clone(),
+                    other.clone(),
+                    target.clone(),
+                    helper.clone(),
+                ],
+                &[],
+            )
+            .unwrap();
+        let call = |path: &str, line: u32| travsr_core::ScipRef {
+            caller_path: path.to_string(),
+            caller_line: line,
+            callee_id: target.id,
+            is_call: true,
+            caller_col: None,
+        };
+        // A name-matched edge from the same file, owned by the native resolver.
+        store
+            .write_phase_b_batch(
+                &[],
+                &[Edge::new(next.id, helper.id, EdgeKind::RefCall)],
+                "tree-sitter",
+            )
+            .unwrap();
+
+        // First run saw the call on line 12, inside `next`; `other` calls too.
+        store
+            .write_scip_attributed_batch(corpus, &[], &[call("a.rs", 12), call("c.rs", 4)])
+            .unwrap();
+        // Second run carries a.rs only: the call is on line 5, inside `user`.
+        store
+            .write_scip_attributed_batch(corpus, &[], &[call("a.rs", 5)])
+            .unwrap();
+
+        let mut callers: Vec<NodeId> = store
+            .iter_edges_to(target.id)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.src)
+            .collect();
+        callers.sort_by_key(|id| node_id_to_i64(*id));
+        let mut want = vec![user.id, other.id];
+        want.sort_by_key(|id| node_id_to_i64(*id));
+        assert_eq!(callers, want, "`next` no longer calls `target`");
+        assert_eq!(
+            store.iter_edges_to(helper.id).unwrap().len(),
+            1,
+            "a tree-sitter edge is not this writer's to retract"
+        );
+    }
+
+    /// #974: the native resolver's occurrence rows are upsert-only too. A row
+    /// left on an old line must go when the pass re-records that file, while a
+    /// file the pass does not touch keeps its rows.
+    #[test]
+    fn replace_owned_edge_sites_clears_only_the_files_of_the_given_srcs() {
+        let corpus = "c";
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let func = |path: &str, sig: &str| {
+            Node::new(VName::new(corpus, "", path, "python", sig), "function")
+        };
+        let run = func("main.py", "fn:run");
+        let also = func("main.py", "fn:also");
+        let other = func("other.py", "fn:other");
+        let helper = func("util.py", "fn:helper");
+        for n in [&run, &also, &other, &helper] {
+            store.put_node(n).unwrap();
+        }
+        store
+            .record_edge_sites(&[
+                (run.id, helper.id, 9, None),
+                (also.id, helper.id, 14, None),
+                (other.id, helper.id, 3, None),
+            ])
+            .unwrap();
+
+        let none = std::collections::HashSet::new();
+        store
+            .replace_owned_edge_sites([run.id], &none, &[], &[(run.id, helper.id, 5, None)], &[])
+            .unwrap();
+
+        let mut sites: Vec<(String, u32)> = store
+            .reference_sites(helper.id)
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.path, s.line))
+            .collect();
+        sites.sort();
+        assert_eq!(
+            sites,
+            vec![("main.py".to_string(), 5), ("other.py".to_string(), 3)],
+            "every row main.py owned is retracted, other.py is untouched"
+        );
+    }
+
+    /// #974: a language whose analyzer did not complete still carries its files
+    /// in the batch, with a fraction of their references. Retracting them would
+    /// replace the last complete run with that fraction, so the earlier rows
+    /// and edges stay and this run's land on top.
+    #[test]
+    fn a_kept_language_is_not_retracted_by_either_writer() {
+        let corpus = "c";
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let func = |path: &str, sig: &str, line: u32, end: u32| {
+            Node::new(VName::new(corpus, "", path, "rust", sig), "function")
+                .with_line(line)
+                .with_end_line(end)
+        };
+        let user = func("a.rs", "fn:user", 1, 10);
+        let next = func("a.rs", "fn:next", 11, 20);
+        let lone = func("d.rs", "fn:lone", 1, 10);
+        let target = func("b.rs", "fn:target", 1, 3);
+        store
+            .write_scip_attributed_batch(
+                corpus,
+                &[user.clone(), next.clone(), lone.clone(), target.clone()],
+                &[],
+            )
+            .unwrap();
+        let call = |line: u32| travsr_core::ScipRef {
+            caller_path: "a.rs".to_string(),
+            caller_line: line,
+            callee_id: target.id,
+            is_call: true,
+            caller_col: None,
+        };
+        // A complete run: `user` and `next` both call `target`, and the native
+        // resolver records a call from d.rs.
+        store
+            .write_scip_attributed_batch(corpus, &[], &[call(5), call(12)])
+            .unwrap();
+        store
+            .record_edge_sites(&[(lone.id, target.id, 4, None)])
+            .unwrap();
+
+        // The analyzer failed: the batch carries a.rs with one call only, and
+        // the native resolver re-records d.rs on another line.
+        let keep = ["rust".to_string()];
+        store
+            .write_scip_attributed_batch_keeping(corpus, &[], &[call(5)], &keep)
+            .unwrap();
+        let carried: std::collections::HashSet<String> = ["a.rs".to_string()].into();
+        store
+            .replace_owned_edge_sites(
+                [lone.id],
+                &carried,
+                &keep,
+                &[(lone.id, target.id, 6, None)],
+                &[],
+            )
+            .unwrap();
+
+        let mut sites: Vec<(String, u32)> = store
+            .reference_sites(target.id)
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.path, s.line))
+            .collect();
+        sites.sort();
+        assert_eq!(
+            sites,
+            vec![
+                ("a.rs".to_string(), 5),
+                ("a.rs".to_string(), 12),
+                ("d.rs".to_string(), 4),
+                ("d.rs".to_string(), 6),
+            ],
+            "nothing the complete run recorded is retracted"
+        );
+        assert_eq!(
+            store.iter_edges_to(target.id).unwrap().len(),
+            2,
+            "`next` still calls `target`"
+        );
+    }
+
+    /// #974: a file the attributed batch carried has already been retracted and
+    /// re-recorded by it. The native re-record runs after, and must not retract
+    /// that file a second time.
+    #[test]
+    fn replace_owned_edge_sites_leaves_a_carried_file_to_the_batch() {
+        let corpus = "c";
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let func = |path: &str, sig: &str| {
+            Node::new(VName::new(corpus, "", path, "python", sig), "function")
+        };
+        let run = func("main.py", "fn:run");
+        let helper = func("util.py", "fn:helper");
+        store.put_node(&run).unwrap();
+        store.put_node(&helper).unwrap();
+        store
+            .record_edge_sites(&[(run.id, helper.id, 9, None)])
+            .unwrap();
+
+        let carried: std::collections::HashSet<String> = ["main.py".to_string()].into();
+        store
+            .replace_owned_edge_sites(
+                [run.id],
+                &carried,
+                &[],
+                &[(run.id, helper.id, 5, None)],
+                &[],
+            )
+            .unwrap();
+
+        let mut lines: Vec<u32> = store
+            .reference_sites(helper.id)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.line)
+            .collect();
+        lines.sort_unstable();
+        assert_eq!(lines, vec![5, 9]);
     }
 
     /// Reproduces issue #650's exact producer path: the rust-analyzer LSIF

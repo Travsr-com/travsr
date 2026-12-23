@@ -59,24 +59,54 @@ fn download_http_client() -> Result<reqwest::Client> {
 /// length, the total and percentage.
 fn render_download_progress(downloaded: u64, total: Option<u64>) {
     use std::io::Write as _;
-    let mb = |n: u64| n as f64 / (1024.0 * 1024.0);
     let mut err = std::io::stderr();
+    let _ = write!(err, "\r  {}   ", download_progress_text(downloaded, total));
+    let _ = err.flush();
+}
+
+/// `12.3/86.0 MB (14%)`, or `12.3 MB` when the size is unknown.
+fn download_progress_text(downloaded: u64, total: Option<u64>) -> String {
+    let mb = |n: u64| n as f64 / (1024.0 * 1024.0);
     match total {
         Some(t) if t > 0 => {
             let pct = (downloaded as f64 / t as f64 * 100.0).min(100.0);
-            let _ = write!(
-                err,
-                "\r  {:.1}/{:.1} MB ({:.0}%)   ",
-                mb(downloaded),
-                mb(t),
-                pct
-            );
+            format!("{:.1}/{:.1} MB ({:.0}%)", mb(downloaded), mb(t), pct)
         }
-        _ => {
-            let _ = write!(err, "\r  {:.1} MB   ", mb(downloaded));
-        }
+        _ => format!("{:.1} MB", mb(downloaded)),
     }
-    let _ = err.flush();
+}
+
+/// #1082 B6: progress for a stderr that is not a terminal (`travsr ui`'s
+/// action output, an editor's output channel, a CI log). The self-redrawing
+/// line is written only to a terminal, so these readers saw "Downloading
+/// scip-java ..." and then nothing for an 86 MB download. They get a plain
+/// line at every tenth of the way (every 10 MB when the size is unknown).
+struct PlainProgress {
+    step: u64,
+    next: u64,
+}
+
+impl PlainProgress {
+    const UNKNOWN_SIZE_STEP: u64 = 10 * 1024 * 1024;
+
+    fn new(total: Option<u64>) -> Self {
+        let step = match total {
+            Some(t) if t > 0 => (t / 10).max(1),
+            _ => Self::UNKNOWN_SIZE_STEP,
+        };
+        Self { step, next: step }
+    }
+
+    /// The line to print after `downloaded` bytes, if a step was crossed.
+    fn line(&mut self, downloaded: u64, total: Option<u64>) -> Option<String> {
+        if downloaded < self.next {
+            return None;
+        }
+        while self.next <= downloaded {
+            self.next += self.step;
+        }
+        Some(format!("  {}", download_progress_text(downloaded, total)))
+    }
 }
 
 /// Returns the Rust target triple for the current machine.
@@ -550,6 +580,12 @@ async fn fetch_verified(
     // `chunk()` avoids pulling in a `Stream` extension trait — no extra dependency.
     let total = bin_resp.content_length();
     let show_progress = std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let mut plain = (!show_progress).then(|| PlainProgress::new(total));
+    if plain.is_some() {
+        if let Some(t) = total {
+            eprintln!("  {:.1} MB to download", t as f64 / (1024.0 * 1024.0));
+        }
+    }
     let mut bin_bytes: Vec<u8> = Vec::with_capacity(total.unwrap_or(0).min(size_limit) as usize);
     while let Some(chunk) = bin_resp.chunk().await.context("reading binary body")? {
         bin_bytes.extend_from_slice(&chunk);
@@ -562,6 +598,8 @@ async fn fetch_verified(
         }
         if show_progress {
             render_download_progress(got, total);
+        } else if let Some(line) = plain.as_mut().and_then(|p| p.line(got, total)) {
+            eprintln!("{line}");
         }
     }
     if show_progress {
@@ -706,10 +744,29 @@ pub async fn download_and_install_wrapper(
     Ok(dest)
 }
 
+/// Fetches `<binary_name>-share.tar.gz` and its published `.sha256`, and returns
+/// the bytes only if they match.
+///
+/// `base` is a parameter rather than a read of `TRAVSR_LANG_RELEASES_BASE` for
+/// the same reason as [`fetch_and_verify_binary`]: the URL shape stays testable
+/// without mutating process-global state.
+async fn fetch_share_tarball(base: &str, version: &str, binary_name: &str) -> Result<Vec<u8>> {
+    let asset = share_asset_name(binary_name);
+    let url = format!("{base}/download/{version}/{asset}");
+    let client = download_http_client()?;
+
+    fetch_verified(&client, &url, &asset, SIZE_LIMIT, Integrity::Sidecar).await
+}
+
+fn share_asset_name(binary_name: &str) -> String {
+    format!("{binary_name}-share.tar.gz")
+}
+
 /// Downloads `<binary_name>-share.tar.gz` from the same travsr-lang release and
 /// extracts it into `~/.travsr/share/<binary_name>/`. Used for sidecars that
 /// spawn an external script (e.g. dart's emit.dart) rather than a compiled binary.
 /// The tarball is platform-independent (source + metadata only, no binaries).
+/// Verified against its published `.sha256` before any entry is written.
 pub async fn install_share_assets(version: &str, binary_name: &str) -> Result<()> {
     if std::env::var(SKIP_DOWNLOAD_ENV).is_ok() {
         return Ok(());
@@ -718,25 +775,8 @@ pub async fn install_share_assets(version: &str, binary_name: &str) -> Result<()
     let base =
         std::env::var(RELEASES_BASE_ENV).unwrap_or_else(|_| DEFAULT_RELEASES_BASE.to_string());
 
-    let asset = format!("{binary_name}-share.tar.gz");
-    let url = format!("{base}/download/{version}/{asset}");
-
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .user_agent(format!("travsr-cli/{}", env!("CARGO_PKG_VERSION")))
-        .build()
-        .context("building HTTP client")?;
-
-    let resp = client
-        .get(&url)
-        .send()
-        .await
-        .context("fetching share assets")?;
-    if !resp.status().is_success() {
-        bail!("share asset download failed ({}): {url}", resp.status());
-    }
-
-    let bytes = resp.bytes().await.context("reading share asset body")?;
+    let asset = share_asset_name(binary_name);
+    let bytes = fetch_share_tarball(&base, version, binary_name).await?;
 
     // Extract into ~/.travsr/share/<binary_name>/
     let home =
@@ -1023,6 +1063,39 @@ fn parse_sha256_line(line: &str) -> Result<String> {
 mod tests {
     use super::*;
     use travsr_plugin_host::phase_b::platform::WRAPPER_RELEASE_TARGETS;
+
+    /// #1082 B6: off a terminal, a download reports at each tenth, once per
+    /// step however the chunks fall, and at 10 MB steps when the size is
+    /// unknown.
+    #[test]
+    fn plain_progress_reports_each_tenth_once() {
+        const MB: u64 = 1024 * 1024;
+        let total = Some(100 * MB);
+        let mut p = PlainProgress::new(total);
+        let mut lines = Vec::new();
+        // 1 MB chunks, plus one large chunk that crosses three steps at once.
+        let mut got = 0;
+        for chunk in std::iter::repeat_n(MB, 35)
+            .chain([40 * MB])
+            .chain(std::iter::repeat_n(MB, 25))
+        {
+            got += chunk;
+            if let Some(l) = p.line(got, total) {
+                lines.push(l);
+            }
+        }
+        assert_eq!(got, 100 * MB);
+        assert_eq!(lines.first().unwrap(), "  10.0/100.0 MB (10%)");
+        assert_eq!(lines.last().unwrap(), "  100.0/100.0 MB (100%)");
+        // 10..=30 by 1 MB chunks (3 lines), one line for the jump to 75,
+        // then 80, 90, 100: seven lines, never one per chunk.
+        assert_eq!(lines.len(), 7, "{lines:?}");
+
+        let mut unknown = PlainProgress::new(None);
+        assert_eq!(unknown.line(5 * MB, None), None);
+        assert_eq!(unknown.line(10 * MB, None).as_deref(), Some("  10.0 MB"));
+        assert_eq!(unknown.line(15 * MB, None), None);
+    }
 
     /// A second repo's `init` found the tool installed and still asked GitHub
     /// for its latest release, although the answer from minutes before was
@@ -1531,6 +1604,9 @@ pub(crate) fn extract_tar_gz(bytes: &[u8], dest: &std::path::Path) -> Result<()>
     );
     let decoder = flate2::read::GzDecoder::new(bytes);
     let mut archive = tar::Archive::new(decoder);
+    // `set_mask` takes the bits to clear, and `unpack` already drops the
+    // setuid/setgid/sticky bits it is not asked to preserve.
+    archive.set_mask(0o777 & !EXTRACTED_MODE_MASK);
     for entry in archive.entries().context("reading tar entries")? {
         let mut entry = entry.context("reading a tar entry")?;
         let kind = entry.header().entry_type();
@@ -1564,6 +1640,27 @@ pub(crate) fn extract_tar_gz(bytes: &[u8], dest: &std::path::Path) -> Result<()>
     Ok(())
 }
 
+/// The only permission bits either extractor lets an archive set on what it
+/// unpacks: the owner's, plus read and execute for group and other. Everything
+/// else is dropped, so a release asset can ship an executable launcher (#835)
+/// but can neither hand out setuid/setgid nor leave a tool travsr later runs
+/// writable by another local user.
+const EXTRACTED_MODE_MASK: u32 = 0o755;
+
+#[cfg(unix)]
+fn apply_entry_mode(target: &std::path::Path, mode: Option<u32>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Some(mode) = mode else { return Ok(()) };
+    let permissions = std::fs::Permissions::from_mode(mode & EXTRACTED_MODE_MASK);
+    std::fs::set_permissions(target, permissions)
+        .with_context(|| format!("setting permissions on {}", target.display()))
+}
+
+#[cfg(not(unix))]
+fn apply_entry_mode(_target: &std::path::Path, _mode: Option<u32>) -> Result<()> {
+    Ok(())
+}
+
 /// Extract a zip archive into `dest`, in-process.
 pub(crate) fn extract_zip(bytes: &[u8], dest: &std::path::Path) -> Result<()> {
     anyhow::ensure!(
@@ -1578,9 +1675,12 @@ pub(crate) fn extract_zip(bytes: &[u8], dest: &std::path::Path) -> Result<()> {
         // `enclosed_name` is the crate's own traversal guard; `safe_entry_path`
         // is applied as well so the rule this repo enforces is stated here and
         // covered by its own tests, rather than resting on an upstream default.
-        let declared = file
-            .enclosed_name()
-            .ok_or_else(|| anyhow::anyhow!("zip entry has an unsafe name: {}", file.name()))?;
+        let declared = file.enclosed_name().ok_or_else(|| {
+            anyhow::anyhow!(
+                "zip entry has an unsafe name: {}",
+                file.name().unwrap_or_default()
+            )
+        })?;
         let target = safe_entry_path(dest, &declared)?;
         if file.is_dir() {
             std::fs::create_dir_all(&target)
@@ -1591,10 +1691,15 @@ pub(crate) fn extract_zip(bytes: &[u8], dest: &std::path::Path) -> Result<()> {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
+        // A previous extraction may have left the target read-only, which makes
+        // `File::create` fail rather than truncate. `tar::Entry::unpack` does the
+        // same before writing.
+        let _ = std::fs::remove_file(&target);
         let mut out = std::fs::File::create(&target)
             .with_context(|| format!("creating {}", target.display()))?;
         std::io::copy(&mut file, &mut out)
             .with_context(|| format!("writing {}", target.display()))?;
+        apply_entry_mode(&target, file.unix_mode())?;
     }
     Ok(())
 }
@@ -1828,9 +1933,13 @@ mod extraction_tests {
     /// writer, so a test that could only build well-formed names would never
     /// exercise the case the extractor exists to reject.
     fn tar_gz_with(name: &str, body: &[u8]) -> Vec<u8> {
+        tar_gz_with_mode(name, body, 0o644)
+    }
+
+    fn tar_gz_with_mode(name: &str, body: &[u8], mode: u32) -> Vec<u8> {
         let mut header = tar::Header::new_ustar();
         header.set_size(body.len() as u64);
-        header.set_mode(0o644);
+        header.set_mode(mode);
         header.set_entry_type(tar::EntryType::Regular);
         {
             let raw = header.as_old_mut();
@@ -1872,6 +1981,25 @@ mod extraction_tests {
             std::fs::read_to_string(dest.join("share/data.txt")).unwrap(),
             "hello"
         );
+    }
+
+    /// The tar path unpacks through `tar::Entry::unpack`, which applies the
+    /// header mode already. Pinned here because the zip path is now expected to
+    /// match it.
+    #[cfg(unix)]
+    #[test]
+    fn an_executable_tar_entry_stays_executable() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out");
+        std::fs::create_dir_all(&dest).unwrap();
+
+        extract_tar_gz(&tar_gz_with_mode("bin/tool", b"binary", 0o755), &dest).unwrap();
+        let mode = std::fs::metadata(dest.join("bin/tool"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755);
     }
 
     #[test]
@@ -1977,6 +2105,90 @@ mod extraction_tests {
         assert_eq!(std::fs::read(dest.join("bin/tool")).unwrap(), b"binary");
     }
 
+    /// Build a one-entry zip whose central directory records `mode` verbatim.
+    ///
+    /// `SimpleFileOptions::unix_permissions` masks the mode down to `0o777`, so
+    /// the setuid/setgid case is written straight into the central directory's
+    /// external-attributes field instead.
+    #[cfg(unix)]
+    fn zip_entry_with_mode(name: &str, body: &[u8], mode: u32) -> Vec<u8> {
+        const CENTRAL_HEADER_SIGNATURE: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
+        const EXTERNAL_ATTRIBUTES_OFFSET: usize = 38;
+        const S_IFREG: u32 = 0o100_000;
+
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        w.start_file::<_, ()>(
+            name,
+            zip::write::SimpleFileOptions::default().unix_permissions(mode & 0o777),
+        )
+        .unwrap();
+        std::io::Write::write_all(&mut w, body).unwrap();
+        let mut bytes = w.finish().unwrap().into_inner();
+
+        let header = bytes
+            .windows(CENTRAL_HEADER_SIGNATURE.len())
+            .position(|w| w == CENTRAL_HEADER_SIGNATURE)
+            .expect("central directory header");
+        let at = header + EXTERNAL_ATTRIBUTES_OFFSET;
+        bytes[at..at + 4].copy_from_slice(&((mode | S_IFREG) << 16).to_le_bytes());
+        bytes
+    }
+
+    #[cfg(unix)]
+    fn extract_and_read_mode(bytes: &[u8], entry: &str) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out");
+        std::fs::create_dir_all(&dest).unwrap();
+        extract_zip(bytes, &dest).unwrap();
+        std::fs::metadata(dest.join(entry))
+            .unwrap()
+            .permissions()
+            .mode()
+    }
+
+    /// #835: the KLS launcher ships 0755 inside `server.zip`; unpacked without
+    /// its mode the wrapper's `exec` gets EACCES and Phase B silently yields
+    /// zero symbols.
+    #[cfg(unix)]
+    #[test]
+    fn an_executable_zip_entry_stays_executable() {
+        let bytes = zip_entry_with_mode("server/bin/kotlin-language-server", b"#!/bin/sh\n", 0o755);
+        let mode = extract_and_read_mode(&bytes, "server/bin/kotlin-language-server");
+        assert_eq!(mode & 0o777, 0o755);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setuid_and_setgid_bits_in_a_zip_entry_are_dropped() {
+        let bytes = zip_entry_with_mode("bin/tool", b"binary", 0o6755);
+        let mode = extract_and_read_mode(&bytes, "bin/tool");
+        assert_eq!(mode & 0o7000, 0, "no setuid, setgid or sticky bit");
+        assert_eq!(mode & 0o777, 0o755);
+    }
+
+    /// Reinstalling over an earlier install must not trip over a read-only file
+    /// the earlier install created.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_zip_entry_extracts_twice() {
+        let bytes = zip_entry_with_mode("bin/tool", b"binary", 0o444);
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out");
+        std::fs::create_dir_all(&dest).unwrap();
+
+        extract_zip(&bytes, &dest).unwrap();
+        extract_zip(&bytes, &dest).unwrap();
+        assert_eq!(std::fs::read(dest.join("bin/tool")).unwrap(), b"binary");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_and_world_write_bits_in_a_zip_entry_are_dropped() {
+        let bytes = zip_entry_with_mode("bin/tool", b"binary", 0o777);
+        assert_eq!(extract_and_read_mode(&bytes, "bin/tool") & 0o777, 0o755);
+    }
+
     /// scip-go ships `scip-go-<os>-<arch>.tar.gz` holding the binary and a
     /// LICENSE; only the binary is installed.
     #[test]
@@ -2066,7 +2278,8 @@ mod extraction_tests {
 #[cfg(test)]
 mod download_tests {
     use super::{
-        fetch_and_verify_binary, fetch_verified, hex_encode_sha256, Integrity, SIZE_LIMIT,
+        fetch_and_verify_binary, fetch_share_tarball, fetch_verified, hex_encode_sha256, Integrity,
+        SIZE_LIMIT,
     };
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
@@ -2457,6 +2670,91 @@ mod download_tests {
         assert!(
             err.contains("exceeds the download size limit"),
             "a lengthless oversize body must be refused mid-stream: {err}"
+        );
+    }
+
+    // ── the share tarball (#410 M1) ──────────────────────────────────────────
+    //
+    // The share tarball is unpacked into ~/.travsr/share and run by the
+    // emitter, so it needs the same anchor as the wrapper binary published
+    // beside it under the same tag.
+
+    fn share_path() -> String {
+        format!("/download/{VERSION}/{BIN}-share.tar.gz")
+    }
+
+    fn share_sha_path() -> String {
+        format!("{}.sha256", share_path())
+    }
+
+    fn share_sha_line(body: &[u8]) -> Vec<u8> {
+        format!("{}  {BIN}-share.tar.gz\n", hex_encode_sha256(body)).into_bytes()
+    }
+
+    #[tokio::test]
+    async fn a_share_tarball_matching_its_published_sha256_is_returned() {
+        let body = b"\x1f\x8b a plausible share tarball".to_vec();
+        let base = serve(vec![
+            route(&share_path(), 200, body.clone()),
+            route(&share_sha_path(), 200, share_sha_line(&body)),
+        ]);
+
+        let got = fetch_share_tarball(&base, VERSION, BIN).await.unwrap();
+        assert_eq!(got, body);
+    }
+
+    #[tokio::test]
+    async fn a_share_tarball_swapped_after_publication_is_refused() {
+        // The failure has to happen here, before any entry is written: the
+        // extractor's traversal and mode guards bound what a hostile archive
+        // can do, they do not decide whether it should be unpacked at all.
+        let published = b"the tarball that was published".to_vec();
+        let swapped = b"the tarball that was served instead".to_vec();
+        let base = serve(vec![
+            route(&share_path(), 200, swapped),
+            route(&share_sha_path(), 200, share_sha_line(&published)),
+        ]);
+
+        let err = fetch_share_tarball(&base, VERSION, BIN)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("SHA256 mismatch"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn a_share_tarball_without_a_sidecar_is_not_extracted_unverified() {
+        let body = b"plausible tarball".to_vec();
+        let base = serve(vec![route(&share_path(), 200, body)]);
+
+        let err = fetch_share_tarball(&base, VERSION, BIN)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("sha256 sidecar"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn an_oversized_share_tarball_is_refused_before_its_body_is_read() {
+        let body = b"x".to_vec();
+        let base = serve(vec![
+            Route {
+                path: share_path(),
+                status: 200,
+                body: body.clone(),
+                advertised_len: Some(SIZE_LIMIT + 1),
+                omit_content_length: false,
+            },
+            route(&share_sha_path(), 200, share_sha_line(&body)),
+        ]);
+
+        let err = fetch_share_tarball(&base, VERSION, BIN)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("{} bytes > {SIZE_LIMIT}", SIZE_LIMIT + 1)),
+            "unexpected error: {err}"
         );
     }
 }
