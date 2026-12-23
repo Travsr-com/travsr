@@ -43,6 +43,12 @@ fn main() {
         println!("cargo:rerun-if-changed={}", file.display());
     }
     println!("cargo:rustc-env=TRAVSR_BUILD_ID={:016x}", hasher.finish());
+
+    // Windows gives the main thread 1 MiB of stack, Linux and macOS 8 MiB. An
+    // unoptimised build's clap parser for the whole CLI outgrew 1 MiB on its own.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bin=travsr=/STACK:8388608");
+    }
 }
 
 /// The files git knows under `dir`: tracked, plus untracked ones it does not

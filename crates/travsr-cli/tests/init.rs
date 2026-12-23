@@ -64,9 +64,13 @@ fn init_creates_db_in_git_repo() {
     );
 }
 
+/// RFC-031 D1: outside any git repo, init indexes the folder in plain mode
+/// instead of failing, and creates no `.git` (installing hooks would, and the
+/// folder would then pass for a repo).
 #[test]
-fn init_fails_outside_git_repo() {
+fn init_outside_git_repo_uses_plain_mode() {
     let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("app.ts"), "export function run() {}").unwrap();
 
     let output = Command::cargo_bin("travsr")
         .unwrap()
@@ -78,18 +82,38 @@ fn init_fails_outside_git_repo() {
         .output()
         .unwrap();
 
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "plain init must succeed: {stderr}");
+    assert!(stderr.contains("plain mode"), "must say so: {stderr}");
+    assert!(!tmp.path().join(".git").exists(), "no .git may be created");
+    let store = SqliteStore::open(&tmp.path().join(".travsr/graph.db")).unwrap();
+    assert_eq!(store.get_meta("vcs").unwrap().as_deref(), Some("none"));
+    assert!(store.node_count().unwrap() > 0);
+}
+
+/// `--dry-run` only lists a workspace's repos. In a folder with none it must
+/// refuse, not fall through to a real plain-mode init.
+#[test]
+fn init_dry_run_outside_a_workspace_changes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("app.ts"), "export function run() {}").unwrap();
+
+    let output = Command::cargo_bin("travsr")
+        .unwrap()
+        .env("TRAVSR_DISABLE_REGISTRY", "1") // UX-017: don't pollute the real registry
+        .current_dir(tmp.path())
+        .env("CI", "1")
+        .env("TRAVSR_SKIP_DOWNLOAD", "1")
+        .args(["init", "--dry-run"])
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "dry run must not init: {stderr}");
+    assert!(stderr.contains("nothing was changed"), "{stderr}");
     assert!(
-        !output.status.success(),
-        "init must fail outside a git repo"
-    );
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        combined.contains("not inside a git repository"),
-        "error message must mention 'not inside a git repository', got: {combined}"
+        !tmp.path().join(".travsr").exists(),
+        "no index may be written"
     );
 }
 
@@ -886,6 +910,46 @@ fn init_json_is_one_object_and_never_reads_stdin() {
         .unwrap();
     let v: serde_json::Value = serde_json::from_slice(&again.stdout).unwrap();
     assert_eq!(v["next"], "Ready. Nothing changed since the last run.");
+}
+
+// #1133: index a repo from another directory, and name the registry key.
+#[test]
+fn init_path_indexes_that_dir_and_reports_repo() {
+    let tmp = ts_repo();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let out = StdCommand::new(assert_cmd::cargo::cargo_bin("travsr"))
+        .env("TRAVSR_DISABLE_REGISTRY", "1")
+        .env("CI", "1")
+        .env("TRAVSR_SKIP_DOWNLOAD", "1")
+        .env("TRAVSR_LANG_TOML", tmp.path().join("lang.toml"))
+        .current_dir(elsewhere.path())
+        .args(["init", "--json", "--path"])
+        .arg(tmp.path())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    // `repo` is the cwd as the OS reports it (a Windows 8.3 short name, no
+    // `\\?\`), so compare the directories, not the spellings.
+    let root = tmp.path().canonicalize().unwrap();
+    let repo = std::path::Path::new(v["repo"].as_str().unwrap());
+    assert_eq!(repo.canonicalize().unwrap(), root);
+    assert!(root.join(".travsr/graph.db").is_file());
+    assert!(!elsewhere.path().join(".travsr").exists());
+
+    let missing = StdCommand::new(assert_cmd::cargo::cargo_bin("travsr"))
+        .current_dir(elsewhere.path())
+        .args(["init", "--path"])
+        .arg(elsewhere.path().join("missing"))
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("cannot index --path"));
 }
 
 /// Stops the repo's daemon when dropped, so a failed assert never leaks one.

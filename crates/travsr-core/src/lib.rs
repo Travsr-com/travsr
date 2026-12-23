@@ -856,6 +856,35 @@ pub struct LsifPositionalRef {
     pub callee_name: Option<String>,
 }
 
+/// Compiler-resolved occurrence whose definition belongs to another checkout.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalReference {
+    /// Caller node within the source graph.
+    pub caller: NodeId,
+    /// Source file path relative to its checkout.
+    pub caller_path: String,
+    /// Indexed source content hash.
+    pub caller_hash: String,
+    /// One-based occurrence line.
+    pub caller_line: u32,
+    /// Byte column of the source occurrence, when known.
+    #[serde(default)]
+    pub caller_col: Option<u32>,
+    /// Canonical local definition locator.
+    pub definition_path: String,
+    /// Content hash of the definition file observed by the analyzer.
+    pub definition_hash: String,
+    /// Absolute provider manifest path and observed content hash, if available.
+    #[serde(default)]
+    pub definition_manifest: Option<(String, String)>,
+    /// One-based definition line.
+    pub definition_line: u32,
+    /// Identifier observed at the definition position.
+    pub definition_name: String,
+    /// Whether this occurrence is a call.
+    pub is_call: bool,
+}
+
 /// A single reference occurrence returned by `find_references` (issue #299):
 /// the file path and 1-based line of one use site of a symbol.
 ///
