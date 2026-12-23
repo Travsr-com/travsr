@@ -4,6 +4,338 @@ All notable changes to Travsr are documented here.
 
 ---
 
+## Unreleased
+
+### Upgrading
+
+- **Building from source needs Rust 1.89 (was 1.88).** rusqlite 0.41, which bundles the SQLite that fixes RUSTSEC-2026-0459, declares 1.89; every rusqlite release with the fix does. Prebuilt binaries and npm installs are unaffected.
+- **Update the VS Code extension together with the binary (#1116).** Result rows now separate kind from path with ` @ ` instead of an em-dash (`fn:run (function) @ src/a.rs:1`). The new extension reads both forms, but an extension from before this release reads only the em-dash form, so with a new binary its context, snippet, caller and hover views come up empty until it is updated. Git hooks are unaffected: new hooks carry the old marker line as well, so an older `travsr` binary still recognises them as its own.
+
+### Added
+
+- **`travsr init` works in a folder without git (#1002, RFC-031).** Outside any git repo, init indexes the folder itself ("plain mode") instead of erroring. No git hooks are installed; the file watcher keeps the index fresh while the daemon runs, the whole folder is re-scanned whenever the daemon starts, after the watcher dropped events and after an ignore file changed, and semantic analysis reruns after a re-scan or a save that changed a file. The folder's own `.gitignore` is honored, one above it is not. `travsr status` shows `freshness: watcher`, and `init --guard` applies there too. The home directory and `/` are refused, as is a folder below a git repo at the home directory (a dotfiles repo), which would otherwise index all of it.
+- **`travsr init` in a folder of repos makes a workspace (#1002, RFC-031).** In a folder that is not a repo but holds git repos, init lists them, asks first (`--yes`, `--dry-run`), initializes each exactly as `travsr init` inside it would, and writes `.travsr/workspace.toml`. Graphs are not merged, so each repo's node ids match a standalone init. `travsr mcp --workspace <folder>` serves the members like `--global` limited to them, and picks up a member added by re-running init without a restart; `travsr connect` at the folder writes that command, and a plain `travsr mcp --stdio` there (as an editor runs it) serves the workspace too. `travsr status` there reports each member, and the `init --guard` hook checks each member's graph. Init in a folder inside a workspace is refused rather than making a second, nested workspace; a member whose folder is gone is dropped from the manifest and named, with a `travsr repos --prune` hint. `--global` and `--workspace` now also serve `get_architecture_brief`, `get_subsystem_brief`, `check_invariants` and `repo_languages`, with `repo` required.
+- **Repositories connect across `--global` and `--workspace` (RFC-031 Amendment 1, refs #670).** Each repo keeps its own index, and a query over several now links them. A dependency on another registered checkout becomes a repository edge when the consumer declares it by path or by an exact identity: Cargo path or version requirements (a crate's `version.workspace = true` included), npm `file:`/`link:`, Python path dependencies and `[tool.uv.sources]`, C# `ProjectReference`, PHP `composer.json` path repositories, Dart `pubspec.yaml` path dependencies, Maven `groupId:artifactId` at the exact version of exactly one registered `pom.xml`, and Go modules when the module path, Git origin, release tag and indexed commit agree. Ruby (`Gemfile` is not indexed), Gradle, sbt, Swift and C/C++ builds get no repository edge yet. Calls across repositories come in two strengths. Rust calls are compiler-resolved: `get_callers`, `find_references`, `get_execution_path`, `get_context`, `get_graph_json` and `get_blast_radius` with `analysis: semantic` use them, each only while the provider's file still matches what was analyzed, and when it changes the consumer's daemon reruns its semantic analysis once. A provider registered after the consumer was indexed is picked up the same way, once its own index is complete. Go, TypeScript, JavaScript and Python calls are source-syntax candidates: an import of the dependency's package plus a call through that binding, matched by name to a definition in the provider's package and labeled `[source candidate]` in `get_callers` and `find_references` and on the System page. Other languages have repository edges only. Repositories get a stable id kept in `.travsr/repository.id` and the registry.
+- **`travsr workspace` manages a set of repositories wherever they live (RFC-031 Amendment 1).** `create`, `add <path>`, `clone <git-url> <dest>` (indexes the clone, optionally at `--revision`), `remove` and `list` edit the workspace's `.travsr/workspace.toml`. `travsr graph --global` and `travsr graph --workspace <dir>` print the repository dependency graph, and `travsr ui --global` / `--workspace <dir>` add a System page (`/system`) that draws it, expands a repository into its folders and files, and shows each cross-repository edge with its evidence.
+- **`travsr ui` can stop when the process that started it exits (#1060).** With `TRAVSR_UI_EXIT_ON_STDIN_EOF=1` set, `travsr ui` also stops when its stdin reaches end of file, which the operating system causes when the parent exits for any reason, a crash or force-kill included. The VS Code extension sets it and holds the pipe open, so a server it started does not keep running after the editor dies. Off by default, so a terminal `travsr ui` with stdin redirected is unaffected. An environment variable rather than a flag, so an older binary ignores it.
+- **`travsr ui` first-run guide on Health (#1082 A7).** A "Getting started" checklist (index, start the daemon, connect AI tools, then optionally semantic search) shows each step's state and runs the next one from its button; it disappears once the three required steps are done. Hiding it leaves a "Show getting started" link in its place while a step remains, which brings it back. The Health page's Agent connections section reads the same data: one row per AI tool found, connected, not connected, or needing a step in its own settings, instead of a fixed "see CLI". `travsr connect --print --json` now also reports, per tool, whether the config `connect` writes for it already names travsr (`connected`; `null` for a tool that needs a step in its own settings).
+- **`travsr ui` Terminal page: history, rerun, kept log, filter (#1082 A6).** Up and Down in a text box step through what was run from it (last 30 per box, kept in the browser); each result has a rerun button that runs exactly the same command again; the log is kept for the tab across reloads and page changes (last 20 results, the first 200 KB of each output); a filter box shows only the output lines containing some text, with a per-result count; "clear log" empties it.
+- **`travsr ui` Graph right-click menu (#1082 A5).** Right-click a symbol on the Graph page for Callers, References, Context, its file's blast radius, Path from here / Path to here (the second draws the path on the graph) and Open in editor; a file node offers Dependencies, Blast radius and its file graph. The extension's graph.js runs unchanged; the menu is a separate script.
+- **`travsr ui` inline code preview (#1082 A4).** A "code" button beside each location on the Callers, Path, Context and Changes pages opens the lines around it in place, the definition marked. `GET /api/source` takes an optional `symbol=` and finds the line (and the definition's end) from the index when the page has only a name, as for the Path page's steps; it still serves only files the index holds.
+- **`travsr ui` search from any page (#1082 A3).** Ctrl+K (Cmd+K on macOS), or the Search button in the strip, opens one box over symbols, indexed files and pages. Each result lists where it can open (a symbol in Graph, Callers, References, Context, or as either end of a Path; a file in Graph, Dependencies, Blast radius or the editor); Enter takes the first, Left and Right pick another. Recent picks are kept per repository.
+- **`travsr ui` Changes page (#1082 A1).** Shows what the uncommitted work touches: the files changed since the commit the index describes (diffed against that commit, so line numbers match the index), the indexed symbols each edit overlaps (innermost only), their callers, each file's blast radius on demand, and the architecture rules the current state breaks, checked over every edge including the live overlay. Read-only `GET /api/changes` (bounded `git diff` / `git ls-files`, read-only SQLite).
+- **`travsr ui` shows the VS Code extension's pages in a web browser (#1036).** It serves `http://localhost:7330/` with the extension's Health, Architecture, Graph, Callers, Dependencies, Blast radius, Path, Context, Terminal and Repos pages and a repo picker, in the travsr.com palette. The Context page is the extension's Context Explorer: what get_context hands an agent for a question, with each symbol's reason and relevance, tokens used against the budget, retrieval confidence, optional code and a copy-for-chat button. The Architecture page draws get_architecture_brief: components in layers, dependency cycles, weighted edges and what each component owns, with a component selected to show what it depends on and what depends on it. The Path page shows the lowest-cost call chain between two symbols (get_execution_path) as steps and on the Graph page (?from=&to=), with an ambiguous name's candidates to pick from. The Terminal page runs the read-only CLI commands (ask, graph, references, pattern, explain, status, invariants) and shows their own output with clickable symbols and paths; only those commands, with read-only options, as this binary with no shell. Lookup boxes suggest symbols or indexed files as you type (files from a read-only GET /api/files). The Graph page is the extension's own graph view, run unchanged; the others reproduce its webviews on the same design tokens, light and dark. Answers come from the same MCP tool code agents call and the same read-only CLI commands the extension runs, graph queries routed through the repository's daemon like `travsr status` (or read from the index when no daemon runs). Index diagnostics that shell out to git are answered from a direct open of the index and refused by the daemon, so they never hold up its control pipe. Everything is compiled into the binary. Action buttons (start/stop/restart the daemon, reindex, full rebuild, fsck, connect, set up or list embeddings, disable a language, prune or remove registry entries) run their command after a confirm and show its output; only that fixed list runs, one at a time, from POST /api/action guarded by a per-session token and an Origin check, and never under `--allow-remote`, where the buttons copy the command instead. Open pages redraw when the index changes, like the extension's graph.db watcher, by polling a content fingerprint of the index (commit markers, row counts and the newest file reindex time, read over a read-only connection that never writes, never through the daemon) and acting once it settles. The definition peek serves only files the index holds. The server binds loopback only and rejects non-loopback `Host` headers against DNS rebinding; another address needs `--allow-remote`. A port already in use is reported with a `--port` hint.
+
+### Changed
+
+- **`repos_list` tells same-named checkouts apart.** Two registered repos with the same folder name (`team-a/api`, `team-b/api`) are listed by the shortest end of their path that differs instead of both as `api`, and every `repo` argument, `repos_remove` included, accepts any trailing part of a path. A bare name that matches several is still refused as ambiguous.
+- **An unreadable `~/.travsr/registry.json` is no longer replaced.** A registry file that is not valid JSON used to be overwritten by the next `travsr init`, losing every other repo's entry; it is now left as it is, and `travsr init` warns that it indexed the repo but could not register it. A single damaged entry is still skipped, as before.
+- **`travsr init` now lets a team commit `.travsr/config.toml` (#1000).** The `.gitignore` entry is a managed block (`# travsr-local:begin` ... `# travsr-local:end`) that ignores everything under `.travsr/` except `config.toml`, so team settings can be shared while the graph, locks, logs, embeddings and guard sessions stay local. A repo with the old `/.travsr/` entry is migrated in place on the next `travsr init`; any rule of your own is left alone, and a damaged block is left untouched with a warning. The warning for runtime files git already tracks now names those files and suggests `git rm --cached -- <files>` instead of untracking the whole folder. `graph.db` stays ignored because every reindex rewrites it and a committed copy stops `git pull`; `git add -f .travsr/graph.db` opts in. See ADR-020 and `travsr ask "can my team commit the .travsr folder?"`.
+
+### Fixed
+
+- **Calls in a burst of saved files are traced right away (RFC-031).** When 64 or more files changed at once (a formatter, a codemod, an unzip), they were indexed as one batch but their calls were left untraced until the next commit. They are now traced as single saves are.
+- **Renaming a file or folder keeps the index right (RFC-031).** On macOS a renamed file stayed indexed under its old name. A renamed file older than the daemon was never indexed under its new name. A renamed folder, or one moved in from outside, indexed none of its files and left the old ones in place. A git repo caught up at its next commit; a folder without git did not until the daemon restarted. All of these now update as they happen.
+- **Background semantic indexing runs one analyzer per machine at a time (#1118).** Each worktree runs its own daemon, and several commits at once started several analyzers together (`rust-analyzer lsif` alone takes 1.5 to 2.4 GB), which could exhaust memory on a small machine. A daemon now waits for another repository's run to finish, logging a `phase_b.wait` event, and goes ahead anyway after 10 minutes or when the lock file cannot be locked at all. `travsr init` runs its own analysis outside this lock.
+- **`url` is updated to 2.5.9, which keeps `cargo-deny` green.** RUSTSEC-2026-0592 reports a stack overflow in `Url::origin()` on nested `blob:` URLs in `url` 2.5.8, and 2.5.9 is the patched release (it also pulls `form_urlencoded` 1.2.3, which it requires) in both the root and `fuzz/` lockfiles.
+- **`cargo-deny` is green again.** A new advisory (RUSTSEC-2026-0543) marks `chrono` unmaintained, with no patched release; it is now an accepted ignore in `deny.toml` and `osv-scanner.toml`, noted as a future jiff or time migration (`travsr-cli` only, log-time formatting and `--since`).
+- **JS/TS calls are no longer linked to an unrelated same-named function in another part of the repository (#1082 B7).** Two changes to how tree-sitter call sites are resolved. A bare call to a variable the file itself declares (a `const` helper inside a function or IIFE, which has no node of its own) is no longer sent out to be matched by name elsewhere. And a JS/TS bare call whose only candidate sits in another component (`crates/<x>`, `packages/<y>`, or another top-level folder) that the caller does not import is treated as a name collision and dropped, since ES modules have no implicit cross-file scope. On this repository that removed all 9 such edges (for example the browser's `fetch` in the `travsr ui` assets linked to `fetch` in the npm installer script), the kind that once made `travsr invariants` report a dependency cycle that did not exist. Parameters keep Phase B's recall-biased resolution (#811).
+- **`travsr init` no longer downloads scip-java for a Maven project on Windows, and shows download progress everywhere (#1082 B6).** The Windows Java driver builds Gradle projects only, yet a `pom.xml` counted as a Java project there, so `init` fetched scip-java (86 MB) for a run that could only fail. On Windows only a Gradle build counts now, and status says so ("needs a Gradle build ... on Windows Java calls are traced through Gradle only"). Analyzer downloads also report progress when stderr is not a terminal (`travsr ui`, an editor's output, CI): the size up front, then a line at each tenth.
+- **`travsr ask` is no longer slower with a daemon running (#1082 B1).** Three causes. A read-only open of the index (every `ask` makes one for its Phase B note) checkpointed the WAL when dropped, which waited out the 5 s busy timeout while a daemon held the database. The same drop also moved the daemon's `data_version`, which keys its query cache, so asking the same question again never hit the cache. And the CLI waited at most 20 s for a daemon answer, so a slow `ask` was computed twice, once by the daemon and again from a direct open while the daemon was still on it. A read-only store no longer checkpoints, and a daemon query now gets 90 s (other control messages keep 15 s). Measured on a debug build: a repeated `ask` went from a 20 to 40 s recompute to 0.8 s, and a new one from double the daemon's time to the daemon's own.
+- **`travsr ui` symbol suggestions no longer wait behind a busy daemon (#1082 B2).** The server sends one query at a time to a repository's daemon, so suggestions queued for up to 5 s behind a slow query from another panel (a Context or Architecture read). A suggestion lookup now uses the daemon only when it is free and otherwise answers at once from a read-only open of the index.
+- **The daemon log names what asked it to shut down (#1082 B4).** A control-pipe shutdown now carries a reason (`daemon stop`, `daemon restart`, or `version skew (daemon X, client Y)`), the requesting process id and its version, logged on receipt and on the final line: `travsr daemon shutting down (control pipe: daemon stop, from pid 4242 (travsr 1.4.0+...))`. Wire compatible both ways: an older client's bare shutdown still works (logged as an unknown requester), and an older daemon ignores the new fields.
+- **PR CI no longer fails on an expiring advisory ignore for a crate the build stopped using.** `osv-scanner.toml` and `deny.toml` still ignored RUSTSEC-2026-0173 (`proc-macro-error2`, unmaintained), with the OSV entry set to lapse on 2026-11-30, so `check-advisory-expiry.sh` failed every pull request from 2026-11-15 on. The crate has not been in `Cargo.lock` since tabled 0.22 (#959), whose `tabled_derive` 0.12 dropped it, which also removes the E0365 future-incompatibility (rust-lang/rust#127909) that the expiry was guarding against. Both ignores are removed rather than extended.
+- **A daemon left over from an older binary is replaced for every repository, not only the first one a process queries (#1082 B3).** The version check before a daemon-routed query ran once per process, so `travsr ui` (which switches between repositories) and a long-running `travsr mcp` serving several kept answering from the other repositories' stale daemons. It now runs once per repository.
+
+---
+
+## v1.4.0 - 2026-11-01
+
+> Install with `npm i -g @travsr.com/travsr` or
+> `curl -fsSL https://travsr.com/install.sh | sh`.
+>
+> A fresh build from `master`, carrying everything merged since `v1.3.0`.
+
+### Upgrading from 1.3.0
+
+Run `travsr init` once in every repository after upgrading. The index
+signature format moves from v3 to v4 (enum members are now indexed as
+`variant:Enum.Member` nodes), and an older index is not updated in place: the
+commit hook skips it until it is rebuilt, and `travsr status` warns
+"this index was built with an older version of travsr". This applies to every
+existing index, not only repositories that define enums. Identifier lookups now
+match by prefix instead of substring by default (see Changed). No config key
+changes.
+
+### Added
+
+- **`travsr ui` opens the VS Code extension's pages in a browser (#1036).** Health, repo map, graph, Callers, Dependencies, Blast radius, Execution path, Architecture, a Context explorer and a Terminal page for read-only commands such as `travsr ask` and `travsr graph`, all served locally from the CLI. Pages redraw when the index changes, the graph search box suggests symbols, and action buttons run their commands from the page behind an in-page confirmation dialog. The fallback that talks to the index directly never writes.
+- **`travsr connect` configures Open Code and Kilo Code (#999).** The entry it writes points at the running binary's path.
+- **Enum members are first-class graph nodes.** The tree-sitter, TypeScript and Python indexers emit `variant:Enum.Member` nodes and references to members resolve to them.
+- **`get_architecture_brief` includes manifest-declared edges (#1047).**
+- **`find_pattern` shows context lines and marks test files (#1050), and `get_snippets` notes unresolved names and takes a path hint (#1052).**
+- **A long-lived `mcp --stdio` server warns when it is older than the binary on disk (#1049).**
+- **Every MCP tool call is checked against its advertised input schema (#1009).** String integers and booleans are converted before dispatch and negative values are rejected.
+
+### Changed
+
+- **Identifier lookups default to prefix matching, not substring (#1055).** Pass a substring pattern explicitly if you relied on the old behavior.
+- **The blast radius is capped at 500 files by default and keeps the nearest files when cut.** The response names the files a loose path resolved to, says when a loose name search may have missed files, and the VS Code extension shows `N+` when it was cut at `max_files`.
+- **MCP responses are no longer truncated at 4 KB.**
+- **`get_graph_json` is bounded at its node cap and charges its header and returned JSON to `token_budget` (#1054).**
+- **Dependency updates:** rusqlite 0.40, scip 0.10, tabled 0.22, dirs 7, tokenizers 0.23.2, zip 9 and refreshed rustls crates, which also clear RUSTSEC-2026-0367, -0368, -0369, -0385 and -0386.
+
+### Fixed
+
+- **A daemon whose binary was deleted could not be replaced, and a stale daemon could be replaced from the wrong path.** Any client can now replace a daemon whose binary is gone, and only from the binary path it runs.
+- **Blast radius marked an import resolved before its edges were read, and re-walked imports that had already resolved.**
+- **Phase B documents outside the repo (absolute and Windows parent-relative or drive paths) could land in the graph.** They are now kept out, and untracked files are pruned at commit and ranked below tracked ones in name lookups (#1063).
+- **Go imports of modules checked in under a subdirectory did not resolve.**
+- **`get_subsystem_brief` entries and width cut, `get_graph_json` overview ghost imports, and callers of a file with several definitions were wrong (#1061, #1054).**
+- **`ask` and `get_context` ranking fixes.** A bare name that exists only as an import alias is now grounded, the definition the query names is budgeted before the PPR knapsack and labeled exact, anchor noise is dropped from the pool, and an `impl` no longer triggers the bare name rule.
+- **The VS Code extension returned MCP tool errors as data.** They now show as warnings.
+- **Release and CI hardening.** The release preflight requires the tagged commit to be on the default branch, release sanity runs from `release.yml`, and Actions cache use and superseded-run cancellation were tightened.
+
+## v1.3.0 - 2026-10-13
+
+> Install with `npm i -g @travsr.com/travsr` or
+> `curl -fsSL https://travsr.com/install.sh | sh`.
+>
+> A fresh build from `master`, carrying everything merged since `v1.2.1`.
+> Ships alongside VS Code extension 0.12.1, which offers this release when no
+> `travsr` binary resolves.
+
+### Upgrading from 1.2.1
+
+The index format is unchanged. In a TypeScript or Python repository, run
+`travsr init --force` once after upgrading to pick up the Next.js tsconfig,
+path-alias, JSX reference and Python attribute-type fixes below; any
+repository that uses inheritance picks up the new inherited-method call edges
+the same way. If Kotlin is already installed, rerun
+`travsr lang install kotlin` to replace its launcher with an executable one.
+
+### Added
+
+- **`travsr init` now sets up everything in one command (#940).** It detects the repo's languages, installs their language tools, indexes, traces calls, connects Claude Code and Cursor, and keeps the index fresh in the background afterward. Every surface that reports a language's readiness (`init`, `status`, `lang list`, MCP notes, the VS Code extension) now shares one predicate (`ready`, `needs_toolchain`, `unsupported_os`, `setting_up`, `failed`) instead of three that could disagree, and every line a user or agent reads carries one concrete next step.
+- **The daemon restarts itself after a binary upgrade instead of silently running old code (#942).** Upgrading the `travsr` binary (npm, `travsr install`) used to leave the already-running daemon serving queries and reindexing with the old build until someone ran `travsr daemon restart`, with nothing detecting or warning about it. The client now compares the daemon's reported version against its own on every terminal query, `mcp` lazy-start and `init`, and restarts the daemon on a mismatch, treating an older daemon that reports no version at all as skewed too. A lock file single-flights it, so two callers upgrading at the same time cannot race each other's restart.
+
+### Fixed
+
+- **Phase B could go on serving a reference line or a caller edge from a stale earlier run (#975).** The write path only ever upserted occurrence rows keyed by line, so a row left on a since-changed line survived every later Phase B run, `fsck`, and even a fresh `init`, and `find_references`/`get_callers` served it as fact. Each Phase B run now retracts a file's previously recorded occurrence lines and `scip`-labeled caller edges before re-recording them, in the same transaction; a language whose analyzer did not complete this run keeps its last complete result instead of being retracted down to a partial one.
+- **`get_callers`, `find_references` and `find_pattern` returned the same empty result for an unknown symbol and for a known one with nothing to report (#975).** Each now says which kind of empty it is: an unresolved name points at `search_symbol`, a known symbol with nothing calling or containing it says so directly, and a search that ran and found nothing is told apart from input the tool rejected outright. The multi-repo variants say the same when no repo answered.
+- **The version-skew check above (#942) could not tell two builds of the same version apart (#975).** It compared only the released version number, so a rebuilt binary carrying local changes never restarted the already-running daemon. The binary now also carries a build id, a digest of its own workspace sources, as semver build metadata, and the daemon's own version line reports it.
+- **The `get_context` abstain message described a missing capability rather than a missing name match (#975).** It told the caller a query "isn't in this repo" when the pipeline had only established that no symbol name matched.
+- **A Next.js `tsconfig.json` with `compilerOptions.plugins` failed TypeScript analysis outright (#944).** Stock `create-next-app` ships that field, which tsserver-only plugins never used for LSIF emission anyway, so every Next.js repo got `semantic: partial` with zero cross-file edges. The field, including one pulled in through `extends`, is now stripped before the config reaches the compiler instead of tripping the SEC-003 guard.
+- **`@/*` and other `tsconfig.json` path aliases never resolved to files (#944).** Import linking only followed relative specifiers, so an aliased import dead-ended `get_dependencies` and blast radius at the first hop. Aliases are now rewritten against `compilerOptions.paths` and `baseUrl` before resolution.
+- **JSX element usage (`<Foo/>`) was not recorded as a reference (#944).** `find_references` on a component only ever found its import, and `get_callers` reported nothing rendering it. A render site now resolves the tag name as a callee and emits a reference, so the rendering component shows up as a caller.
+- **Python did not resolve a call made through a type-annotated instance attribute (#943).** `self.app.add_url_rule(...)` with `app: App` produced no edge in either the committed Phase B pass or the native live resolver, even though the type was explicit; on flask this dropped real edges such as `BlueprintSetupState.add_url_rule -> App.add_url_rule`. Both resolvers now read the annotation, whether from a constructor parameter, an inline `self.attr: App`, or a class-body field, including names imported only under `TYPE_CHECKING`, and resolve through it.
+- **A method inherited from a base class produced no call edge (#850, closes #836).** `self.method()`, where `method` is defined on `Bar` in `class Foo(Bar)`, was invisible to `get_callers` and `find_references`, because the resolver modelled a class's own methods but never consulted the inheritance edges Phase B already emits. It now walks the same-file inheritance chain breadth-first and resolves only an exact base method, so it stays fail-closed the same way every other resolution tier already does.
+- **`get_execution_path` guessed between ambiguous endpoints instead of saying so (#799, closes #779).** A bare name with several definitions silently took the first match, so two genuinely connected symbols could be reported as having no path between the wrong pair. It now goes through the same tiered resolver `graph` and `search_symbol` already use, and an ambiguous endpoint returns the candidate list, each one a directly re-runnable exact signature, and says which side is ambiguous, rather than reporting "no path found."
+- **A repository with its index deleted could not be told apart from one never indexed (#854, closes #454).** The registry recorded only a path, so both cases read as the same boolean. It now stamps a completion time on a successful index, and `travsr repos`, `repos_list` over MCP, and the VS Code repos panel all report `indexed`, `index deleted` or `never indexed` instead of a single `exists` flag. A row written by an older binary with no stamp reports `unknown` rather than guessing, and self-heals on the next `init`.
+- **A bundled tool lost its execute bit when `travsr lang install` unpacked it from a zip (#852).** The kotlin-language-server launcher extracted at `0644`, so running it failed with `EACCES` and Kotlin reported "produced no symbols" with no hint about permissions. Zip extraction now restores each entry's mode, masked to `0o755` so no archive can plant a setuid, setgid, sticky, group-write or world-write bit, matching what the tar path already preserved.
+- **A plugin built on the SDK kept serving requests after a protocol version mismatch (#856, closes #415).** The host already refused a skewed sidecar, but `travsr-plugin-sdk`, the surface third-party plugin authors build against, only logged the mismatch and kept going; because frame fields are serde-lenient, a skewed frame does not fail to parse, it silently decodes into wrong values. The SDK's own runner now compares versions on the handshake and refuses with a named error before serving any work frame.
+- **The warm `ask` answer cache could return a stale result after the embedding sidecar respawned (#855, closes #510).** The cache key was built entirely from on-disk state (`graph.db`/`embed.db` versions and commit markers), but the semantic half of an answer comes from the sidecar's in-memory HNSW index, which can swap in place without touching any of those. The key now also carries the sidecar's serving generation.
+- **The docs retrieval lane did not enforce the caller's RBAC scope (#858, item 2 of #525).** Code results already dropped anything an `EdgeFilter` denies; the docs lane entered through the doc-space KNN index instead of an edge traversal, so it was never wired to the same check and could return a denied document's path and heading. Both docs call sites now drop a denied candidate immediately after the KNN lookup, before rerank or budgeting, so a denied node's text is never read.
+- **Stale install hints, command names and counts across the CLI, MCP and VS Code extension (#938),** found while auditing the docs site against v1.2.1. npm error messages said `npm install -g travsr` instead of `@travsr.com/travsr`. A Windows `needs_consent` language's suggested remedy named the wrong command. The extension's hover, code lens, rename warning and blast-before-edit over-counted results whenever the index was behind, because the envelope-stripping parser kept the legend row and any trailing server note as results. Show Blast Radius and Show Callers from the command palette could open a panel for `undefined`. Show Execution Path drew the corridor text and envelope tags as graph nodes instead of only the route, and its edges were never drawn because they carried a kind the graph view's filter drops. Objective-C `.m`/`.mm` files now get code lens and hover.
+- **Five small Phase B and diagnostics follow-ups (#945):** a CI script locating a target-map literal's closing brace could latch onto an unrelated line and point at the wrong file (#690); `has_embed_db` treated a zero-byte `embed.db` left by an interrupted `embed init` as configured (#908); `rerank_status` reported `ready` with an open circuit breaker, so queries silently fell back to the lexical gate with no visible sign (#868); the Phase B warning classes were hand-restated in three places that could drift apart (#760); and a daemon falling behind during a flood of watch events shed them with no visible count, making "graph stale minutes later" undiagnosable (#809).
+
+### Security
+
+- **`embed gc` could be made to delete a file outside `.travsr/` (#861, item 3 of #525).** A `model_id` read from `embed.db` was formatted directly into a deletion path with no check that it stayed a plain filename, so an id containing `..` escaped the index directory. It is now rejected unless it names a file in that directory.
+- **A symlink at `.travsr/embed.lock.info` could redirect a daemon's lock-status write to an arbitrary target (#861, item 4 of #525).** The lock file is repo-local and a clone can ship anything in it; the write now unlinks the path and reopens it exclusively, so a reappearing symlink loses the race instead of being written through.
+- **The share tarball installer downloaded and extracted with no integrity check (#857, closes #410).** It predated this repo's consolidated, hash-verified fetch path and built its own unverified HTTP client. It now goes through the same sha256-sidecar verification every other downloaded artifact uses, before a single entry is extracted.
+- **`brace-expansion` bumped to 2.1.7** in the VS Code extension's dev dependency tree (GHSA-q2hr-2g5m-vwhr), pulled in transitively through mocha. Build-time only; it does not ship in the published extension.
+
+**Full changelog:** https://github.com/Travsr-com/travsr/compare/v1.2.1...v1.3.0
+
+---
+
+## v1.2.1 - 2026-09-27
+
+> Install with `npm i -g @travsr.com/travsr` or
+> `curl -fsSL https://travsr.com/install.sh | sh`.
+>
+> A fresh build from `master`, carrying everything merged since `v1.2.0`.
+> Ships alongside VS Code extension 0.12.1, which offers this release when no
+> `travsr` binary resolves.
+
+### Added
+
+- **The live lane now covers C, Objective-C, PHP, and Kotlin.** An edit in one of these languages resolves through the live editor server (clangd, Intelephense, kotlin-language-server) between commits instead of waiting for the next one, the same live resolution TypeScript, JavaScript, Python, Rust, Go, Java, C#, Swift, Dart and C++ already had. Ruby and Scala stay off on purpose: ruby-lsp has nothing to resolve an untyped receiver against, and Scala's oracle needs `sbt compile`. Measured against each language's oracle on the live-lane fixture: C and Objective-C score every claim `agree` with clangd live, PHP scores precision 1.0 over 6 verified claims with Intelephense, and Kotlin scores precision 1.0 over 11 verified claims with kotlin-language-server.
+
+### Fixed
+
+- **Several languages purged a file's committed edges on every save, because a real definition had no Phase A node to unify onto.** A Dart abstract getter, a Scala abstract `def` or constructor parameter, an Objective-C pointer-typed property or ivar, a Go interface method spec, a TypeScript interface or abstract method signature, a Swift protocol requirement, and a Swift script's top-level variables all stayed orphans, so the file's node set never matched a fresh parse and the whole file's edges were dropped and never rebuilt until the next commit. Each now gets the node its analyzer's definition unifies onto.
+- **C, C++, Go, and Scala had the same failure from the other direction: a definition the analyzer emits with no Phase A twin at all.** scip-clang's per-file namespace definition and scip-go's per-file package definition are now dropped the same way Kotlin's locals already were, an anonymous C `typedef struct` unifies its members onto the same-file field, a C++ destructor is now `method:Animal.~Animal`, and a Scala object's members (owned by a term, not a type) now split correctly so the object and its members both resolve.
+- **A C/C++ project below the repository root, or one whose only build marker is `compile_commands.json`, was skipped entirely**, the same class of bug that go.mod and composer.json already had fixes for. A header-only directory (`.h` files are language `c` by extension) no longer counts as a C build root, so scip-clang stopped running against an Objective-C compilation database until timeout. On macOS, `SDKROOT` is now passed into the sandbox, so scip-clang finds libc++ headers and no longer drops every expression touching a standard type.
+- **A PHP or Go project below the repository root was skipped**, or ran against the wrong `composer.json`, the same way a nested TypeScript project's `tsconfig.json` was read against the repo root instead of its own directory, and `--root` now only moves emitted paths rather than the file used to resolve the config.
+- **A save on a file with no live lane, or no editor attached, lost more edges than the edit itself removed** (Kotlin, Ruby, Scala and C# all went 8 of 8 to 0 of 8 on a one-line comment change), because the store kept only what the live lane re-derived instead of keeping a committed edge whose callee name still appears in the edited body.
+- **A top-level reference in a script-style file (`main.swift`, `main.php`) was resolved by the live editor and then silently dropped**, because the live lane attributed it to an enclosing definition the way Phase B does, but a top-level reference has none. It now hangs from the file node instead, the same fallback Phase B already uses.
+- **An ambiguous bare call (two same-language definitions sharing a name) was neither resolved nor sent to the editor**, so it was lost in both lanes instead of at least being asked about.
+- **A rename could mark an unrelated file's pending reference as resolved**, because the dependent-matching rule crossed language-tagged file extensions (a saved TypeScript `.ts` file could satisfy a plain JavaScript `.js` file's pending reference by name alone). A candidate whose own imports resolve now has to actually import the saved file.
+- **Retrieval tie-breaking depended on which directory the repository was checked out into.** Equal-rank name-search matches broke ties on `NodeId`, which hashes the corpus, and the corpus is the checkout's own directory name; ties now break on path and signature instead, so the same query returns the same answer in every checkout.
+- TypeScript: a `new` expression is now a call reference in its own right rather than only being reachable through an import specifier; a CommonJS member reached through `module.exports` or a destructured `require` now resolves by retrying the lookup at its declaration's name.
+- Python: a method inherited from a base class (`class Dog(Animal)`, `dog.describe()` resolving to `Animal.describe`) is now found by walking the recorded base classes breadth first.
+- Java: a constructor call (`new Zoo()`) is now captured as a live target, the same way PHP's already was. Objective-C: a keyword message (`initWithName:volume:`) is now captured and named by its whole selector instead of one target per keyword, none of which matched the method node.
+- Rust: a type-qualified call whose leaf is a generic noise name (`Dog::new()`) is no longer dropped by the same filter that correctly drops a bare `new` or `Box::new()`, which has no repo-local target to name.
+
+**Full changelog:** https://github.com/Travsr-com/travsr/compare/v1.2.0...v1.2.1
+
+---
+
+## v1.2.0 - 2026-09-26
+
+> Install with `npm i -g @travsr.com/travsr` or
+> `curl -fsSL https://travsr.com/install.sh | sh`.
+>
+> A fresh build from `master`, carrying everything merged since `v1.1.1`.
+> Ships alongside VS Code extension 0.12.1, which offers this release when no
+> `travsr` binary resolves.
+
+### Added
+
+- **`travsr guard`, a PreToolUse handler that redirects a search to the graph (#916).** Wired into `.claude/settings.json` by `init --guard[=strict]` or `connect --guard[=strict]`, it runs at the moment an agent reaches for text search and either names the Travsr call that answers the same question (advisory) or refuses and names it (strict). It ships inside the binary rather than as a hand-written script, is fail-open by construction (no index, an unreadable payload, a missed deadline, or anything it does not recognise all let the call through), and strict mode is bounded so an agent that queries the graph and still needs to grep can never be blocked twice for the same symbol in a session. A follow-up closed a real gap where advisory mode could still emit the host's auto-approve decision for a whole-file read it had no standing to vouch for (out-of-repo paths, `.env`, lockfiles); advisory now only ever adds context, never a decision.
+- **`travsr invariants`, a command that checks declared architecture rules on every commit.** It reads `architecture-invariants.json` from the repository root and evaluates dependency and cycle rules against the graph, exiting non-zero on a violation so it works as a CI gate. A rule naming a component the graph no longer has is reported as VIOLATED rather than skipped, and an unrecognised `--provenance` filter is now rejected instead of silently matching zero edges and reporting a green gate.
+- **`get_architecture_brief` and `get_subsystem_brief`, two new MCP tools.** The first returns components, weighted dependency edges, layering and cycles for the whole repository; the second walks the call graph from one entry point and returns who calls in, the spine by depth, and every call that crosses the component boundary. Both share one definition of "component" and one type-detection rule, so they and `get_repo_map` cannot disagree with each other the way three separate implementations used to. Both take a `token_budget` and disclose how many items a capped list dropped rather than truncating mid-line.
+- **The Android SDK is granted to Java and Kotlin analyzers, but only for repositories that build with the Android Gradle Plugin (#904).** Previously an AGP build failed with "SDK location not found" and the analyzer produced no symbols with no explanation; now the SDK is read from `ANDROID_HOME`, `ANDROID_SDK_ROOT`, or the IDE's default install location (never from repository content such as `local.properties`, to avoid a repo naming an arbitrary path), and the grant is skipped entirely for a plain Gradle or Maven build so it costs nothing on machines that never touch it. Sidecar diagnostics that used to be logged and dropped now persist and print in `travsr init` and `travsr status`, so a degraded analyzer run says why.
+
+### Fixed
+
+- **`find_references` returned nothing for a duplicated bare name (#810).** A TypeScript or Python function whose name is defined more than once, including a module-private helper called only in its own file, was dropped entirely by the uniqueness gate. A bare call now narrows its candidates to the definition in the caller's own file, then to one in a file the caller imports, before that gate applies.
+- **Several Phase B cross-file resolution bugs that produced wrong edges.** A trait or impl that only encloses a required method's definition is no longer treated as its callee (`self.name()` stopped resolving to `trait:Animal`). Scala `var` accessors and Kotlin properties now unify onto the same field Phase A already recorded, instead of being counted as orphan methods. JVM and Kotlin constructors are recognized and unified with their class instead of being silently dropped. A reference to a parameter type, supertype, or generic argument is no longer flagged `is_call: true` in languages whose emitters mark every occurrence that way. Cross-file unification is now scoped to the definition's own language family, so a Scala definition with no Scala counterpart can no longer alias onto an unrelated Ruby method. The Scala analyzer now runs at its `build.sbt` root instead of the repository root, so paths in a `scala/` subdirectory resolve correctly.
+- **Two index rebuild bugs that could leave a corrupted or permanently unrecoverable graph (#918).** Rebuilding an older-format index used to fail outright with a UNIQUE constraint violation, because the purge could only see paths the `files` table still tracked; a full purge now clears the graph outright over every table the live schema declares. A rebuild that failed after the purge used to leave the database readable as "up to date, 0 nodes" forever, with no way to recover; the format-skew check now also looks at whether any file hash survived, so the next `travsr init` heals it with no user action required.
+- **`get_execution_path` conflated the call chain with its surrounding neighborhood.** The route and the corridor around it are now rendered and labeled separately, and the header counts hops instead of nodes spanned.
+- **`get_repo_map` and `get_graph_json`'s overview ranked components by transitive reverse reachability**, which saturates on a funnel-shaped graph (a component with one consumer could outrank one with fifteen). Both now rank by distinct regions with a direct edge in.
+- **The graph overview ignored its own `--provenance` filter**, so a caller asking for ratified ground truth was handed the unratified live overlay anyway.
+
+### Release and CI
+
+- Several test flakes and CI-only failures fixed: a guard timeout test that raced its own deadline instead of forcing it, a plugin-host version-probe test that inherited a real subprocess's timing instead of testing the decision logic directly, and a clippy warning from a discarded loop binding.
+
+**Full changelog:** https://github.com/Travsr-com/travsr/compare/v1.1.1...v1.2.0
+
+---
+
+## v1.1.1 - 2026-09-20
+
+> Install with `npm i -g @travsr.com/travsr` or
+> `curl -fsSL https://travsr.com/install.sh | sh`.
+>
+> A patch release from `master`, carrying everything merged since `v1.1.0`.
+> Ships alongside VS Code extension 0.12.1, which offers this release when no
+> `travsr` binary resolves.
+
+### Upgrading from 1.1.0
+
+The index format is unchanged, so an existing index keeps working as is. In a
+TypeScript, JavaScript or Python repository, run
+`travsr init --semantic --force` once after upgrading to pick up the
+cross-file edges the newly bundled analyzers produce (see the first fix below).
+
+### Fixed
+
+- **TypeScript, JavaScript and Python cross-file analysis works in an installed binary (#905).** Their LSIF emitters had never been in a published artifact: every release from `v0.9.0` through `v1.1.0` shipped the `travsr` binary alone, so outside a source checkout those three languages got tree-sitter heuristics only while `travsr lang list` reported them active. The release tarball now carries a `travsr-lib/` directory beside the binary with both emitters bundled, and `install.sh`, the npm postinstall and the VS Code installer all extract it (tolerantly, so `--version` still installs older tarballs). Measured on a clean install outside the monorepo: TypeScript goes from 9 heuristic `ref/call` edges plus a "could not be started" warning to 13 `scip` and 4 `lsif` edges, and Python from 6 heuristic edges with no warning at all to 6 `scip` edges. The tarball grows from 14.8 MB to 16.7 MB.
+- **A failed analyzer is reported instead of reading as complete (#905).** With `rust-analyzer lsif` exiting non-zero, `travsr status` still printed `semantic: complete` and nothing anywhere said the language had lost its cross-file edges. An analyzer that ran and failed now downgrades `semantic:` to `partial (incomplete: <lang>)` and names the analyzer, on `init` and `status`. The Rust record is gated on a root `Cargo.toml`, so a directory that merely contains `.rs` files is not flagged.
+- **`travsr lang install` no longer claims what it has not checked (#905).** It printed "full cross-file analysis is on" for TypeScript while `travsr status` in the same repository said the analyzer could not be started. The success line is now derived from actually resolving the bundled analyzer; when it is missing, install says so and gives the reinstall remedy. The exit code is unchanged. `lang list` and `lang detect` report `partial` for a bundled analyzer that is not there.
+- **`travsr lang status <language>` works (#905).** It exited 2 with `unexpected argument`. `status` is an alias of `list`, which now takes an optional language filter and refuses an unknown language by name.
+- **An editor save gets its live resolution targets (#906).** The VS Code extension asks the daemon for live-resolution targets the moment a file is saved, but the daemon's watcher parses that save about a second later, so the request was answered from pre-save state and the save's edges stayed missing until the next commit. The daemon now folds the saved file in before answering, and whichever of the two passes reaches the file second is a genuine no-op. The fix is daemon side, so it holds for any editor.
+- **The live lexical floor no longer invents edges across languages or onto the standard library (#909, #815).** Between commits, a bare call was resolved by repo-wide name uniqueness alone, so a Python method calling the builtin `set` got a `ref/call` edge to a Rust `fn:set`, and Rust calls to `std::fs::write` or `std::thread::spawn` resolved to repo-local `fn:write` and `fn:spawn`. The floor now requires the same language on both ends and honours a call's qualifier, and uniqueness is judged on the full candidate set rather than a truncated lookup window. On the #813 recovery harness this removes every wrong edge the lexical and oracle lanes measured, at identical recall.
+
+### Removed
+
+- **The Phase A pyright pass (#909).** It never produced a single edge: `pyright --outputjson` emits diagnostics, not symbols, so the pass spent a subprocess per Python file on an empty result. Python's cross-file analysis is unaffected; it runs through the native Phase B pass and the bundled `travsr-lsif-py` emitter. The Python fuzz target now fuzzes the tree-sitter grammar itself instead of the removed JSON adapter.
+
+### Security
+
+- **esbuild 0.28.2 in both LSIF emitter packages (GHSA-67mh-4wv8-2f99; #910, #917)** and **js-yaml 4.3.2 in the VS Code extension's dev tree (#917).** All three are build-time dependencies; neither ships in the published binary or extension at runtime.
+
+### Release and CI
+
+- **The emitter bundle is built and smoke-tested on Linux, macOS and Windows on every pull request (#905, #907)**, including an old-glibc and a musl image on Linux, since `release.yml` only runs on a tag push. `tree-sitter-python` is now a dev dependency, so the emitter's production tree carries no native addon, and CI asserts that.
+- **The Linux test job refreshes its package index before installing bubblewrap (#917).** The runner image's cached index pointed at a bubblewrap build Ubuntu had pulled from the mirrors, which failed every Linux test run with a 404.
+
+**Full changelog:** https://github.com/Travsr-com/travsr/compare/v1.1.0...v1.1.1
+
+---
+
+## v1.1.0 - 2026-09-15
+
+> Install with `npm i -g @travsr.com/travsr` or
+> `curl -fsSL https://travsr.com/install.sh | sh`.
+>
+> A fresh build from `master`, carrying everything merged since `v1.0.0`.
+> Ships alongside VS Code extension 0.12.0, which offers this release when no
+> `travsr` binary resolves.
+
+### Upgrading from 1.0.0: run `travsr init` once in each repository
+
+The index format changes in this release (`SIGNATURE_FORMAT_VERSION` 2 to 3,
+#877), because Objective-C methods are now keyed by their whole selector and a
+node's identity hashes the format version. An index built by 1.0.0 is not
+updated in place: the watcher and the commit hook skip reindexing it, queries
+keep answering from the old graph, and `travsr status` prints
+
+```
+warning: this index was built with an older version of travsr (format v2, current v3); run `travsr init` to rebuild it
+```
+
+Run `travsr init` in each repository once after upgrading. It detects the old
+format and rebuilds the graph from scratch. Until then the graph does not
+follow new commits or saves.
+
+### Added
+
+- **The daemon's log level is a setting (#897, #896, RFC-029).** `log.level` is a registered config key (`error`, `warn`, `info`, `debug`, `trace`; default `info`; env `TRAVSR_LOG_LEVEL`), so `travsr config get/set/unset/list` manage it. `RUST_LOG` still wins when set. The log now describes itself at every level: the session start line records the level in force, and a daemon exit is logged as `daemon.session.exit`.
+- **Live semantic resolution between commits (RFC-027, #795, #814).** A save used to drop the file's committed semantic edges and rebuild from the fresh parse, recovering only the lexically unambiguous subset. Definitions an edit leaves byte-identical now keep their committed edges, only the changed region is re-resolved, and the live overlay reuses SCIP occurrences instead of guessing.
+- **JavaScript cross-file analysis without a tsconfig (#844, #833).** A CommonJS or plain JavaScript repository produced zero semantic edges, because the only path that resolves `require()` and ESM imports needed a `tsconfig.json` with `allowJs`. travsr now synthesizes one when the repository has none.
+- **Jest and Vitest test callbacks are indexed as tests (#887, #674).** `describe`, `it` and `test` callbacks in JavaScript and TypeScript become `test` and `suite` nodes carrying a test role, so `get_context` and `ask` file them under tests instead of letting them take the top slot.
+- **Language analyzers can report degraded runs (#877).** A sidecar's response carries run-scoped diagnostics, and the host logs every one, so an analyzer that produced partial output while knowing it was degraded is heard.
+- **`travsr status` names the semantic definitions that did not unify (#840, #825)**, instead of a count with a re-run suggestion that could never change it. Swift extension definitions now unify.
+- **`travsr explain` shows the gate inputs** behind an exact-anchor decision (#885).
+
+### Changed
+
+- **`travsr --version` and MCP `serverInfo.version` report the bare version (#782).** The `+<shortsha>` build suffix is gone, so both read `1.1.0`.
+- **`travsr ask`'s human table is borderless and drops the redundant Kind column (#839).** The frame roughly tripled the output size on broad queries. `--format json` is unchanged.
+- **The scaffolded `.travsrignore` covers more ecosystems (#837, #827):** `Pods/`, `Carthage/` and `.build/` join `vendor/` and `build/`. An `ask` abstention in a repository with no embeddings now suggests `travsr embed init` (#826).
+- **The reranker's circuit breaker keeps scores it already computed (#865).** A slow rerank used to discard its finished work and fall back to the lexical gate.
+- **The exact knapsack runs at the default token budget (#883, #824).** The cell limit was sized for a 2,000-token budget, so at the shipped 4,096 the exact selection was skipped for most queries.
+- **`travsr connect` names Claude Code's one-time approval step (#838, #829)** instead of reporting `ok` for a project-scoped server that is not usable until approved.
+- **A read command in a linked worktree says which checkout answered (#863)**, instead of blaming staleness.
+- **`get_context` discloses what the documentation lane sends (#884):** file paths and heading text leave the machine by default.
+- **A database whose version is current but whose shape is old is reported (#895).** The CLI heals it automatically; MCP cross-repo results exclude it and say so, rather than silently including it.
+
+### Fixed
+
+- **`travsr mcp` run directly in a terminal explains itself instead of hanging (#803, #777).**
+- **Exact short-symbol queries are grounded (#791, #778)**, and an exact anchor is grounded when no reranker scored it (#885, #822).
+- **`find_references` and `get_callers` agree (#877).** Both read the recorded occurrences; name-matched call edges are marked; `get_callers` no longer truncates at 4 KiB; two definitions sharing a name are disambiguated instead of collapsed.
+- **Global mode answers for real repositories (#877).** Twelve structural MCP tools returned nothing when a repository was named, because every registry key is an absolute path.
+- **`travsr init --force` keeps every `resolves-to` edge (#877).** An incremental delete removed inbound edges to symbols that survived the re-parse, losing a varying share on each run.
+- **Objective-C methods sharing a leading selector keyword no longer collapse into one node (#877)**, and TypeScript barrel re-exports produce a dependency edge.
+- **Rust inline format captures count as uses (#864)**, so a constant used only inside `format!("{NAME}")` no longer reports a confident zero.
+- **A skipped TypeScript LSIF pass is disclosed (#890, #878)** instead of reporting semantic analysis as complete.
+- **Build-driven analyzers run at their build root (#886, #724)**, so a project below the repository root is analysed.
+- **Embedding freshness follows file identity (#771, #509).** A deleted and recreated `embed.db` is picked up.
+- **`travsr mcp` uses the repository's own embedding backend (#876, #874)**, and the documentation lane measurements and header are corrected (#869, #870).
+- **Resolved references are reconciled after every semantic pass (#866, #811)**, and embedding progress counts only embeddable nodes (#867, #862).
+- **scip-ruby accessor, operator and DSL symbols reconcile with the parse (#793, #780).**
+- **Windows path containment in the TypeScript and Python LSIF emitters (#807, #806).**
+- **Seven defects from the dogfooding sweep (#895, #893)**, including a Cargo workspace root whose own dependencies were missing from the graph.
+
+### Security
+
+- **rustls 0.23.45 (RUSTSEC-2026-0285).** TLS 1.3 handshake messages were accepted across encryption level boundaries. The transcript stays authenticated, so an attacker cannot alter or complete a handshake.
+
+### Release and CI
+
+- **Promotion gates run on the tag-push path, and a skipped gate is never accepted (#892, #871).**
+- **VS Code extension drift is caught on the release side (#888, #882).** A daily job fails when a CLI release moves past the published extension, and extension publishing checks its version and download pin.
+
+**Full changelog:** https://github.com/Travsr-com/travsr/compare/v1.0.0...v1.1.0
+
+---
+
 ## v1.0.0 - 2026-08-23
 
 > First stable 1.0. Install with `npm i -g @travsr.com/travsr` or
@@ -207,7 +539,7 @@ Full detail in [packages/travsr-vscode/CHANGELOG.md](packages/travsr-vscode/CHAN
 
 ### Changed
 
-- **Documentation-prose retrieval (#376) is on by default (#519).** `get_context`, `ask`, and `find_references`/`find_pattern`'s doc lane now search Markdown documentation (ADRs, RFCs, plans) alongside code by default, surfacing rationale and design docs relevant to a query. All five docs-lane accuracy/regression gates are green on both bench repos (travsr and kubernetes) against merged code. Turn it off with `travsr config set docs.enabled false`.
+- **Documentation-prose retrieval (#376) is on by default (#519).** `get_context`, `ask`, and `find_references`/`find_pattern`'s doc lane now search Markdown documentation (ADRs, RFCs, plans) alongside code by default, surfacing rationale and design docs relevant to a query. All five docs-lane accuracy/regression gates are green on both bench repos (travsr and kubernetes) against merged code. This is an egress change as well as a retrieval-quality one: doc results put Markdown file paths and humanized heading trails (`path § Heading Trail:line-range`, never prose bodies) into an agent's context with no opt-in, and the Markdown exclusion list is quality-driven (`changelog`, `license`, `generated/`), not sensitivity-driven, so `SECURITY.md`, `docs/runbooks/*.md` and internal architecture docs are all in scope. That text is author-controlled, so a vendored dependency's README or an untrusted PR branch can now reach the model by default where it previously needed an explicit opt-in. Turn it off with `travsr config set docs.enabled false`.
 
 ### Security
 

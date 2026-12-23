@@ -100,6 +100,21 @@ pub struct EdgeEntry {
     /// store access (noise endpoints are not in `nodes` but still render).
     pub src_sig: String,
     pub dst_sig: String,
+    /// Same flag as [`TreeStep::heuristic`], on the edge list.
+    ///
+    /// The tree view marked these edges and the `edges` array did not, so
+    /// `--format dot` and `get_graph_json` presented a name-matched call as
+    /// resolved. `serde(default)` keeps older daemon payloads deserializable.
+    #[serde(default)]
+    pub heuristic: bool,
+}
+
+/// Whether an edge was matched by bare callee name rather than resolved by
+/// type: a `ref/call` that `resolve_unresolved_calls` wrote, not a compiler.
+/// One predicate for both the tree and the edge list so the two views of a
+/// single traversal cannot disagree.
+pub(crate) fn is_heuristic_edge(kind: &str, provenance: &str) -> bool {
+    kind == travsr_core::EdgeKind::RefCall.as_str() && provenance == "tree-sitter"
 }
 
 /// One BFS spanning-tree expansion step, in discovery order — drives the
@@ -115,6 +130,14 @@ pub struct TreeStep {
     /// payloads from daemons predating this field deserializable.
     #[serde(default)]
     pub incoming: bool,
+    /// `true` for a `ref/call` edge whose provenance is `tree-sitter`: one
+    /// `resolve_unresolved_calls` matched by bare callee name, not one a
+    /// compiler resolved by type. Mirrors the condition `provenance_marker` in
+    /// `tools.rs` uses for its `get_callers` sigil, so the tree view and
+    /// `find_references` cannot describe the same edge differently.
+    /// `serde(default)` keeps older daemon payloads deserializable.
+    #[serde(default)]
+    pub heuristic: bool,
 }
 
 /// Coverage / completeness metadata (#318 O5) — distinguishes "no callers"
@@ -140,6 +163,9 @@ pub struct GraphPayload {
     /// Ambiguous candidates, if the query resolves to multiple definitions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidates: Option<Vec<NodeEntry>>,
+    /// No definition has the queried name: `seed` is the closest name match.
+    #[serde(default)]
+    pub fuzzy: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -208,6 +234,11 @@ pub struct AskPayload {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct StatusPayload {
+    /// RFC-031: `none` for a plain-mode folder (kept fresh by the watcher, not
+    /// git hooks), `git` otherwise. Absent from indexes made before it and from
+    /// old daemons, which are git repos.
+    #[serde(default)]
+    pub vcs: Option<String>,
     pub nodes: u64,
     /// L11: number of FTS rows — should equal `nodes`. A mismatch indicates a
     /// partial write or corrupt FTS index; user should re-run `travsr init`.
@@ -224,6 +255,12 @@ pub struct StatusPayload {
     /// H3: warnings from the last Phase B run (crashed/version_mismatch/needs_approval).
     /// Empty string = no warnings.
     pub phase_b_warnings: Option<String>,
+    /// #904: JSON array of the sidecars' own warning diagnostics from the last
+    /// Phase B run (`[{"lang","code","message"}]`), or empty/None. Lets
+    /// `travsr status` name the actual cause (a missing Android SDK) where the
+    /// warning classes above can only name the shape (`zero_nodes:java`).
+    #[serde(default)]
+    pub phase_b_diagnostics: Option<String>,
     /// M1 / #738: rust-analyzer LSIF degradation for the last semantic pass.
     /// "sandbox_unavailable" = ra was skipped (OS sandbox missing); "all_refs_dropped"
     /// = ra ran but every reference failed resolution (0 edges landed). Empty = healthy.
@@ -242,22 +279,159 @@ pub struct StatusPayload {
     /// (serde default false), which reads as the pre-#583 behaviour.
     #[serde(default)]
     pub phase_b_dirty: bool,
+    /// References the live overlay resolved mid-edit (`ref_resolution_state`
+    /// state='resolved'). With `phase_b_dirty` set, a non-zero count is positive
+    /// evidence the editor/lexical lane recovered the edited region, so the
+    /// semantic surface is not degraded despite the reindex. Old daemons omit the
+    /// field (serde default 0).
+    #[serde(default)]
+    pub live_refs_resolved: u64,
+    /// References the live overlay recorded as still unresolved
+    /// (`ref_resolution_state` state='pending'): the honest count of edges that
+    /// are unknown until the next commit. Zero (with `live_refs_resolved` > 0)
+    /// means the live lane settled everything it detected. Old daemons omit the
+    /// field (serde default 0).
+    #[serde(default)]
+    pub live_refs_pending: u64,
     /// WS-2: comma-separated Dart package directories that were indexed without
     /// resolved dependencies (no `.dart_tool/package_config.json`), so their
     /// cross-package references are incomplete. Empty = resolved or no Dart.
     /// Old daemons omit the field (serde default None).
     #[serde(default)]
     pub dart_deps_unresolved: Option<String>,
+    /// #825: the actual SCIP definitions behind the `scip_unification_misses`
+    /// warning, one per line (`lang\tkind\tsymbol\tpath:line`), capped. Lets
+    /// `travsr status` name the unreconciled symbols instead of only counting
+    /// them. Empty/None = no misses. Old daemons omit it (serde default None).
+    #[serde(default)]
+    pub scip_unification_miss_list: Option<String>,
+    /// #809: watch events the daemon shed because the bounded indexer queue was
+    /// full, cumulative since the daemon started. Deliberately lossy: a shed
+    /// event is a real edit that reaches the graph later via the head reconcile
+    /// or next post-commit hook, so the symptom is "stale minutes later", not an
+    /// error at the time. Non-zero distinguishes "fell behind a flood" from "the
+    /// graph is stale for some other reason" without log-diving. Only the warm
+    /// daemon knows the count; the cold CLI path and old daemons report 0 (serde
+    /// default).
+    #[serde(default)]
+    pub watch_shed: u64,
 }
 
 // ── status ────────────────────────────────────────────────────────────────────
+
+/// The semantic state when a mid-edit reindex set `phase_b_dirty` while HEAD
+/// did not move, from the live overlay's `resolved` and `pending` reference
+/// counts. One wording for `travsr status` and `travsr daemon status`.
+///
+/// A mid-edit reindex dropped the changed region's committed edges. Whether
+/// that is a real degradation depends on the live overlay, in three cases:
+///   - live lane inactive (no ref_resolution rows at all: a headless daemon
+///     with no editor, or a generic-detector language with no lexical floor):
+///     nothing recovered the edit, so it is genuinely stale until a refresh.
+///   - active with references still pending: name how many are unknown until
+///     commit.
+///   - active with nothing pending: the overlay resolved every reference it
+///     detected, so "stale, re-run init" would be wrong advice.
+///
+/// The counts are repo-wide and phase_b_dirty is a single flag, so this last
+/// case cannot prove every dropped edge came back: an editor-resolved file and
+/// a headless generic-language edit (which leaves no rows at all) both feed
+/// one flag, and the resolved rows may belong only to the first. So it reports
+/// the recovery it can see without claiming a full refresh, which the
+/// commit-gated path is what actually delivers.
+/// Unresolved references per file, only in files that differ from HEAD and
+/// only while an edit awaits (`phase_b_dirty`). A pending row in an untouched
+/// file is a call no commit resolves (`Vec::new`, `join`), not an edit waiting
+/// to be traced, so counting it would say "changed since the last commit" of a
+/// file nobody changed.
+pub fn pending_refs_in_edited_files(store: &SqliteStore) -> Vec<(String, u64)> {
+    let dirty = store.get_meta("phase_b_dirty").ok().flatten().as_deref() == Some("1");
+    let Some(root) = store.resolve_repo_root().filter(|_| dirty) else {
+        return Vec::new();
+    };
+    let git_paths = |args: &[&str]| -> Vec<String> {
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let edited: HashSet<String> = git_paths(&["diff", "--name-only", "HEAD"])
+        .into_iter()
+        .chain(git_paths(&["ls-files", "--others", "--exclude-standard"]))
+        .collect();
+    store
+        .pending_ref_counts_by_file(usize::MAX)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(path, _)| edited.contains(path))
+        .collect()
+}
+
+pub fn dirty_semantic_state(resolved: u64, pending: u64) -> String {
+    if resolved == 0 && pending == 0 {
+        "stale (run travsr init to refresh)".to_string()
+    } else if pending > 0 {
+        format!("{pending} reference(s) in edits not yet committed are not traced yet")
+    } else {
+        "edits not yet committed were traced where found; commit for a full refresh".to_string()
+    }
+}
+
+/// Arguments of the `tool` query: one [`crate::BROWSE_TOOLS`] MCP tool call.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ToolQueryArgs {
+    pub tool: String,
+    #[serde(default)]
+    pub args: serde_json::Value,
+}
+
+/// The `tool` query's answer: the MCP tool's text, or the argument error an MCP
+/// client would get. A bad argument is an answer, not a failed query, so the
+/// daemon route does not fall back to a direct open just to fail again.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolPayload {
+    pub text: String,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Run one read-only MCP tool for `travsr ui` (#1036), through the same
+/// dispatch `tools/call` uses.
+pub fn tool_query(store: &SqliteStore, args: &ToolQueryArgs) -> ToolPayload {
+    match crate::browse_tool_call(store, &args.tool, &args.args) {
+        Ok(text) => ToolPayload { text, error: None },
+        Err(e) => ToolPayload {
+            text: String::new(),
+            error: Some(e),
+        },
+    }
+}
 
 pub fn status_query(store: &SqliteStore) -> anyhow::Result<StatusPayload> {
     let nodes = store.node_count()?;
     // L11: detect FTS/nodes skew — indicates a partial write or a bad migration.
     // fts_count is the number of rows in nodes_fts (virtual FTS table).
     let fts_count = store.fts_node_count().unwrap_or(nodes);
+    // Live-overlay tallies, so a phase_b_dirty edit the editor lane already
+    // recovered reads as live-fresh rather than a blanket "stale". A read error
+    // degrades to zero, which keeps the conservative signal.
+    let resolved_refs = store.resolved_ref_count().unwrap_or(0);
+    let pending_refs = pending_refs_in_edited_files(store)
+        .iter()
+        .map(|(_, n)| n)
+        .sum();
     Ok(StatusPayload {
+        vcs: store.get_meta("vcs")?,
         nodes,
         fts_nodes: fts_count,
         edges: store.edge_count()?,
@@ -267,10 +441,17 @@ pub fn status_query(store: &SqliteStore) -> anyhow::Result<StatusPayload> {
         signature_format_version: store.get_signature_format_version()?,
         phase_b_commit: store.get_meta("phase_b_commit")?,
         phase_b_warnings: store.get_meta("phase_b_warnings")?,
+        phase_b_diagnostics: store.get_meta("phase_b_diagnostics")?,
         rust_lsif_degraded: store.get_meta("rust_lsif_degraded")?,
         rerank: crate::rerank::rerank_status().to_string(),
         phase_b_dirty: store.get_meta("phase_b_dirty")?.as_deref() == Some("1"),
+        live_refs_resolved: resolved_refs,
+        live_refs_pending: pending_refs,
         dart_deps_unresolved: store.get_meta("dart_deps_unresolved")?,
+        scip_unification_miss_list: store.get_meta("scip_unification_miss_list")?,
+        // Lives in the daemon process, not the store; the daemon fills it in on
+        // the status path (#809). The cold CLI path has no shed count to report.
+        watch_shed: 0,
     })
 }
 
@@ -314,8 +495,14 @@ const DOC_LINE_MAX_BYTES: usize = 512;
 /// envelope unforgeable. Slugification is what prevents an anchor from carrying
 /// such a run; a crafted *path* still could, which is a pre-existing property of
 /// every row `ask` already prints in its Path column, not something docs add.
-fn docs_section(store: &SqliteStore, query: &str, token_budget: usize) -> (Vec<String>, usize) {
-    let (entries, doc_tokens) = crate::tools::build_docs_section(store, query, token_budget);
+fn docs_section(
+    store: &SqliteStore,
+    query: &str,
+    token_budget: usize,
+    filter: &dyn EdgeFilter,
+) -> (Vec<String>, usize) {
+    let (entries, doc_tokens) =
+        crate::tools::build_docs_section(store, query, token_budget, filter);
     let lines = entries
         .into_iter()
         .map(|(_, _, line)| {
@@ -432,7 +619,7 @@ pub fn ask_query_with_filter(
     //
     // Docs are computed independently of `Confidence` and never feed it: they
     // cannot convert an abstention into a confident answer (§4.3).
-    let (docs, doc_tokens) = docs_section(store, query, DEFAULT_TOKEN_BUDGET);
+    let (docs, doc_tokens) = docs_section(store, query, DEFAULT_TOKEN_BUDGET, filter);
 
     // UX-022: a docs section can only appear when docs are enabled AND the
     // doc-space KNN hook is armed. The cold path arms the code embed hook but
@@ -550,9 +737,8 @@ pub fn ask_query_with_filter(
     let total_tokens: usize = selected.iter().map(token_cost).sum::<usize>() + doc_tokens;
     // F9: expanded neighbours cap at the best seed's rerank so none outranks its seed.
     let expanded_cap = seed_rerank.values().copied().reduce(f32::max);
-    // RFC-022 §14: emit the match-source tag only under the flag. `rows` order is
-    // never changed here — grouping is a text-surface concern (CLI table), so the
-    // JSON `rows` array stays in knapsack order and hit@k is unaffected.
+    // RFC-022 §14: emit the match-source tag only under the flag. Under the flag
+    // `rows` is also re-sorted below (#991); with it off they stay in knapsack order.
     let emit_match_source = crate::seed::match_source_grouping_enabled();
     // Nodes whose strongest seed source is an exact literal-name / FTS match →
     // the "exact" match-source bucket (RFC-022 §14). Everything else that is a
@@ -577,28 +763,50 @@ pub fn ask_query_with_filter(
     } else {
         std::collections::HashSet::new()
     };
-    let rows = selected
+    let mut rows: Vec<((u8, f32), AskRow)> = selected
         .into_iter()
         .map(|n| {
             let is_primary = primary_seed_ids.contains(&n.id);
+            let is_exact = matches!(
+                strongest_source.get(&n.id),
+                Some(crate::seed::SeedSource::Exact)
+            ) && crate::seed::names_a_query_term(&n, &seed_set.terms);
+            let score = crate::seed::display_score(
+                n.id,
+                score_map.get(&n.id).copied().unwrap_or(0.0),
+                &seed_rerank,
+                is_primary,
+                expanded_cap,
+                seed_set.confidence,
+            );
+            // #991: sort key, see the sort below.
+            let named = crate::seed::is_named_by(&n, query);
+            // #1114: a member of the named type leads the related section.
+            let member =
+                !named && !is_exact && crate::seed::is_member_of_named_type(&n, &seed_set.terms);
+            let order = if named {
+                (0, 0.0)
+            } else if member {
+                (2, score)
+            } else if is_primary {
+                (if is_exact { 1 } else { 3 }, score)
+            } else {
+                (4, 0.0)
+            };
             let signature = display_label(&n).into_owned();
-            AskRow {
-                score: crate::seed::display_score(
-                    n.id,
-                    score_map.get(&n.id).copied().unwrap_or(0.0),
-                    &seed_rerank,
-                    is_primary,
-                    expanded_cap,
-                    seed_set.confidence,
-                ),
+            let row = AskRow {
+                score,
                 match_source: emit_match_source.then(|| {
+                    // As `get_context` does: the named node leads the exact section.
+                    if named {
+                        return crate::seed::MatchSource::Exact.label().to_string();
+                    }
                     if test_node_ids.contains(&n.id) {
                         return crate::seed::MatchSource::Tests.label().to_string();
                     }
-                    let is_exact = matches!(
-                        strongest_source.get(&n.id),
-                        Some(crate::seed::SeedSource::Exact)
-                    );
+                    if member {
+                        return crate::seed::MatchSource::Semantic.label().to_string();
+                    }
                     crate::seed::match_source(is_primary, is_exact)
                         .label()
                         .to_string()
@@ -607,9 +815,25 @@ pub fn ask_query_with_filter(
                 signature,
                 path: n.vname.path,
                 line: n.line,
-            }
+            };
+            (order, row)
         })
         .collect();
+    // #991: knapsack order is damped-PPR order. It ignores the cross-encoder, so
+    // a graph hub or a weakly matched seed outranks the seed the query is about.
+    // Order instead: a node whose own name is the whole query (a bare-identifier
+    // lookup, where the cross-encoder scores a type and its own impl/methods/
+    // imports alike), then exact seeds, then members of a type the query names
+    // (#1114), then semantic seeds, each seed group by
+    // displayed score (the rerank score when the seed was reranked), then
+    // non-seeds. Other test nodes order by their seed provenance; only their label
+    // is "tests". The sort is stable, so ties and non-seeds keep knapsack order.
+    // Measured on SWE-bench Lite agent queries (#998): django Acc@1 57.9% ->
+    // 73.7%, sphinx 68.8% -> 75.0%.
+    if emit_match_source {
+        rows.sort_by(|((ta, sa), _), ((tb, sb), _)| ta.cmp(tb).then(sb.total_cmp(sa)));
+    }
+    let rows = rows.into_iter().map(|(_, row)| row).collect();
 
     Ok(AskPayload {
         matched: true,
@@ -762,14 +986,10 @@ pub fn next_edges(
         if is_seed {
             if let Some(node) = store.get_node(node_id)? {
                 if node.kind == "file" {
-                    // Cap the splice at 200 definitions: pathological generated
-                    // files can hold thousands, each costing an iter_edges_to
-                    // round-trip. Full fidelity remains available via per-symbol
-                    // queries.
-                    for def_id in store
-                        .definition_node_ids_in_file(&node.vname.corpus, &node.vname.path)?
-                        .into_iter()
-                        .take(200)
+                    // Every definition, uncapped: a cap at 200 silently dropped
+                    // the callers of the rest of a large file.
+                    for def_id in
+                        store.definition_node_ids_in_file(&node.vname.corpus, &node.vname.path)?
                     {
                         incoming.extend(
                             store
@@ -832,10 +1052,16 @@ fn coverage_for(store: &SqliteStore, language: &str) -> Coverage {
 /// discovery order; `tree` holds the spanning-tree expansion steps.
 pub fn graph_query(store: &SqliteStore, args: &GraphQueryArgs) -> anyhow::Result<GraphPayload> {
     let mut candidates: Option<Vec<NodeEntry>> = None;
+    let mut fuzzy = false;
     let seed =
         match crate::tools::resolve_reference_targets(store, &args.query, args.path.as_deref()) {
             crate::tools::RefTarget::Unique(n) => Some(n),
-            crate::tools::RefTarget::Ambiguous(list) => {
+            // A selector family is listed like an ambiguity here rather than
+            // merged: a graph has one root, and the arities of a selector are
+            // distinct nodes with distinct neighbourhoods. Naming the full
+            // selector picks one. (`find_references` unions them instead, since
+            // a reference list has no root to conflict over.)
+            crate::tools::RefTarget::Ambiguous(list) | crate::tools::RefTarget::Family(list) => {
                 let candidates_entries: Vec<NodeEntry> =
                     list.iter().map(|n| node_entry(n, 0)).collect();
                 candidates = Some(candidates_entries);
@@ -877,6 +1103,7 @@ pub fn graph_query(store: &SqliteStore, args: &GraphQueryArgs) -> anyhow::Result
                     // is a precise miss, not an invitation to guess a first hit.
                     _ => {
                         if args.path.is_none() {
+                            fuzzy = !matches.is_empty();
                             matches
                                 .iter()
                                 .find(|n| n.kind == "file")
@@ -899,6 +1126,7 @@ pub fn graph_query(store: &SqliteStore, args: &GraphQueryArgs) -> anyhow::Result
             coverage: None,
             last_commit: store.get_meta("last_commit").ok().flatten(),
             candidates,
+            fuzzy: false,
         });
     };
 
@@ -906,13 +1134,20 @@ pub fn graph_query(store: &SqliteStore, args: &GraphQueryArgs) -> anyhow::Result
     let mut node_index: HashSet<NodeId> = HashSet::new();
     let mut edges_raw: Vec<(NodeId, NodeId, String, String)> = Vec::new();
     let mut tree: Vec<TreeStep> = Vec::new();
-    let mut visited: HashSet<NodeId> = HashSet::new();
-    let mut queue: VecDeque<(NodeId, u8, bool)> = VecDeque::new();
+    // Keyed by node and side (`true` = reached as a caller), so a node that is
+    // both a caller and a callee of the seed, as in a call cycle, is walked on
+    // each side instead of only on the side that reached it first.
+    let mut visited: HashSet<(NodeId, bool)> = HashSet::new();
+    // Each node carries the direction it was reached in. `Both` applies to the
+    // seed only; past it a caller keeps walking up and a dependency down, so the
+    // tree never shows a callee's other callers or a caller's other callees.
+    let mut queue: VecDeque<(NodeId, u8, bool, QueryDirection)> = VecDeque::new();
 
-    visited.insert(seed.id);
-    queue.push_back((seed.id, 0, true));
+    visited.insert((seed.id, true));
+    visited.insert((seed.id, false));
+    queue.push_back((seed.id, 0, true, args.direction));
 
-    while let Some((current_id, depth, expand)) = queue.pop_front() {
+    while let Some((current_id, depth, expand, direction)) = queue.pop_front() {
         if let Some(node) = store.get_node(current_id)? {
             if node_index.insert(current_id) {
                 nodes.push(node_entry(&node, depth));
@@ -927,13 +1162,9 @@ pub fn graph_query(store: &SqliteStore, args: &GraphQueryArgs) -> anyhow::Result
             continue;
         }
 
-        for (edge_kind, next_id, child_expand, edge_incoming, edge_provenance) in next_edges(
-            store,
-            current_id,
-            args.direction,
-            args.edge_mode,
-            depth == 0,
-        )? {
+        for (edge_kind, next_id, child_expand, edge_incoming, edge_provenance) in
+            next_edges(store, current_id, direction, args.edge_mode, depth == 0)?
+        {
             // #564: orient from the edge itself, not the direction flag — in
             // `Both` mode a single expansion mixes incoming and outgoing edges.
             let (src, dst) = if edge_incoming {
@@ -941,23 +1172,28 @@ pub fn graph_query(store: &SqliteStore, args: &GraphQueryArgs) -> anyhow::Result
             } else {
                 (current_id, next_id)
             };
+            let heuristic = is_heuristic_edge(edge_kind.as_str(), &edge_provenance);
             edges_raw.push((src, dst, edge_kind.as_str().to_string(), edge_provenance));
 
-            if !visited.contains(&next_id) {
+            if visited.insert((next_id, edge_incoming)) {
                 if let Some(next_node) = store.get_node(next_id)? {
                     if !args.include_noise && is_noise_node(&next_node) {
-                        visited.insert(next_id);
                         continue;
                     }
                 }
-                visited.insert(next_id);
                 tree.push(TreeStep {
                     parent: current_id.0,
                     edge_kind: edge_kind.as_str().to_string(),
                     child: next_id.0,
                     incoming: edge_incoming,
+                    heuristic,
                 });
-                queue.push_back((next_id, depth + 1, child_expand));
+                let onward = if edge_incoming {
+                    QueryDirection::Callers
+                } else {
+                    QueryDirection::Deps
+                };
+                queue.push_back((next_id, depth + 1, child_expand, onward));
             }
         }
     }
@@ -974,6 +1210,7 @@ pub fn graph_query(store: &SqliteStore, args: &GraphQueryArgs) -> anyhow::Result
         coverage: Some(coverage),
         last_commit: store.get_meta("last_commit")?,
         candidates,
+        fuzzy,
     })
 }
 
@@ -1005,6 +1242,7 @@ pub fn graph_all_payload(store: &SqliteStore) -> anyhow::Result<GraphPayload> {
         coverage: None,
         last_commit: store.get_meta("last_commit")?,
         candidates: None,
+        fuzzy: false,
     })
 }
 
@@ -1027,6 +1265,7 @@ fn resolve_edge_sigs(
         edges.push(EdgeEntry {
             src: src.0,
             dst: dst.0,
+            heuristic: is_heuristic_edge(&kind, &provenance),
             kind,
             provenance,
             src_sig: sig_lookup.get(&src.0).cloned().unwrap_or_default(),
@@ -1216,6 +1455,28 @@ mod tests {
         assert_eq!(payload.nodes.len(), before);
     }
 
+    /// `travsr graph run_phase_b` rooted itself on a test named
+    /// `..._does_not_run_phase_b` without saying the name did not match. The
+    /// payload flags a guess so the caller can say so.
+    #[test]
+    fn a_graph_rooted_on_a_guess_says_so() {
+        let (store, _, _, _) = seeded_store();
+        let args = |query: &str| GraphQueryArgs {
+            query: query.to_string(),
+            path: None,
+            depth: 1,
+            direction: QueryDirection::Both,
+            edge_mode: QueryEdgeMode::All,
+            include_noise: true,
+        };
+        assert!(!graph_query(&store, &args("PaymentService")).unwrap().fuzzy);
+        let guess = graph_query(&store, &args("PaymentServ")).unwrap();
+        assert!(
+            guess.seed.is_some() && guess.fuzzy,
+            "a partial name is a guess"
+        );
+    }
+
     // ── #564: every direction mode must preserve true edge orientation ───────
 
     #[test]
@@ -1285,6 +1546,99 @@ mod tests {
         assert!(
             !call_step.incoming,
             "Deps: outgoing call step wrongly tagged incoming"
+        );
+    }
+
+    /// `both` is callers upward plus deps downward from the seed. A callee's
+    /// other callers and a caller's other callees answer neither question and
+    /// turned a 10-line view into 200+ lines.
+    #[test]
+    fn both_direction_keeps_each_branch_going_one_way() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let seed = node("fn:seed", "function", "src/a.ts");
+        let caller = node("fn:caller", "function", "src/b.ts");
+        let callee = node("fn:callee", "function", "src/c.ts");
+        let callee_other_caller = node("fn:elsewhere", "function", "src/d.ts");
+        let caller_other_callee = node("fn:unrelated", "function", "src/e.ts");
+        for n in [
+            &seed,
+            &caller,
+            &callee,
+            &callee_other_caller,
+            &caller_other_callee,
+        ] {
+            store.put_node(n).unwrap();
+        }
+        for (src, dst) in [
+            (&caller, &seed),
+            (&seed, &callee),
+            (&callee_other_caller, &callee),
+            (&caller, &caller_other_callee),
+        ] {
+            store
+                .put_edge(&Edge::new(src.id, dst.id, EdgeKind::RefCall))
+                .unwrap();
+        }
+        let payload = graph_query(
+            &store,
+            &GraphQueryArgs {
+                query: "seed".to_string(),
+                path: None,
+                depth: 3,
+                direction: QueryDirection::Both,
+                edge_mode: QueryEdgeMode::Semantic,
+                include_noise: false,
+            },
+        )
+        .unwrap();
+        let shown: HashSet<u64> = payload.nodes.iter().map(|n| n.id).collect();
+        assert!(shown.contains(&caller.id.0) && shown.contains(&callee.id.0));
+        assert!(
+            !shown.contains(&callee_other_caller.id.0),
+            "a callee's other caller was shown"
+        );
+        assert!(
+            !shown.contains(&caller_other_callee.id.0),
+            "a caller's other callee was shown"
+        );
+    }
+
+    /// A node that is both a callee and a caller of the seed (a call cycle)
+    /// still gets its callers walked, even though the callee side reaches it
+    /// first.
+    #[test]
+    fn both_direction_walks_a_cycle_node_on_the_caller_side() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let seed = node("fn:seed", "function", "src/a.ts");
+        let cycle = node("fn:cycle", "function", "src/b.ts");
+        let upstream = node("fn:upstream", "function", "src/c.ts");
+        for n in [&seed, &cycle, &upstream] {
+            store.put_node(n).unwrap();
+        }
+        for (src, dst) in [(&seed, &cycle), (&cycle, &seed), (&upstream, &cycle)] {
+            store
+                .put_edge(&Edge::new(src.id, dst.id, EdgeKind::RefCall))
+                .unwrap();
+        }
+        let payload = graph_query(
+            &store,
+            &GraphQueryArgs {
+                query: "seed".to_string(),
+                path: None,
+                depth: 2,
+                direction: QueryDirection::Both,
+                edge_mode: QueryEdgeMode::Semantic,
+                include_noise: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            payload
+                .tree
+                .iter()
+                .any(|s| s.incoming && s.parent == cycle.id.0 && s.child == upstream.id.0),
+            "the cycle node's caller was dropped: {:?}",
+            payload.tree
         );
     }
 
@@ -1426,6 +1780,38 @@ mod tests {
         assert!(payload.nodes.iter().any(|n| n.id == caller2.id.0));
     }
 
+    /// The splice covers every definition in the file: a caller of the 250th
+    /// function must surface (a cap at 200 used to drop it silently).
+    #[test]
+    fn file_seed_splices_callers_of_every_definition() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        store.put_node(&node("file", "file", "src/big.ts")).unwrap();
+        let defs: Vec<Node> = (1..=250)
+            .map(|i| node(&format!("fn:f{i}"), "function", "src/big.ts").with_line(i))
+            .collect();
+        for d in &defs {
+            store.put_node(d).unwrap();
+        }
+        let caller = node("fn:caller", "function", "src/caller.ts");
+        store.put_node(&caller).unwrap();
+        store
+            .put_edge(&Edge::new(caller.id, defs[249].id, EdgeKind::RefCall))
+            .unwrap();
+        let payload = graph_query(
+            &store,
+            &GraphQueryArgs {
+                query: "src/big.ts".to_string(),
+                path: None,
+                depth: 1,
+                direction: QueryDirection::Callers,
+                edge_mode: QueryEdgeMode::Semantic,
+                include_noise: false,
+            },
+        )
+        .unwrap();
+        assert!(payload.nodes.iter().any(|n| n.id == caller.id.0));
+    }
+
     #[test]
     fn deps_direction_still_expands_the_file() {
         let (store, _file, class, sibling, ..) = seeded_store_with_sibling();
@@ -1515,6 +1901,229 @@ mod tests {
                 assert_eq!(ask.confidence, label, "confidence label diverged for {q:?}");
             }
         }
+    }
+
+    /// #991: the django `CommandError.__init__` shape. A seed raises a class whose
+    /// only out-edge is `defines` to its `__init__`, so the `__init__` collects
+    /// the PPR mass undamped. A non-seed row must never sit above a seed row.
+    #[test]
+    fn ask_orders_seeds_above_ppr_only_neighbours() {
+        // Hermetic: no installed reranker, and none cached for rerank.rs's tests.
+        let _guard = crate::rerank::RERANK_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::env::set_var("TRAVSR_NO_RERANK", "1");
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let seed = node("fn:dispatch_handler", "function", "src/manage.py");
+        let class = node("class:CommandError", "class", "src/base.py");
+        let init = node("method:CommandError.__init__", "method", "src/base.py");
+        for n in [&seed, &class, &init] {
+            store.put_node(n).unwrap();
+        }
+        // Callers damp the seed by in-degree; the `__init__` has in-degree 1.
+        for i in 0..4 {
+            let c = node(&format!("fn:caller_{i}"), "function", "src/cli.py");
+            store.put_node(&c).unwrap();
+            store
+                .put_edge(&Edge::new(c.id, seed.id, EdgeKind::RefCall))
+                .unwrap();
+        }
+        store
+            .put_edge(&Edge::new(seed.id, class.id, EdgeKind::RefCall))
+            .unwrap();
+        store
+            .put_edge(&Edge::new(class.id, init.id, EdgeKind::DefinesBinding))
+            .unwrap();
+        let payload = ask_query(&store, "dispatch handler", None).unwrap();
+        std::env::remove_var("TRAVSR_NO_RERANK");
+        let sources: Vec<_> = payload
+            .rows
+            .iter()
+            .map(|r| (r.signature.as_str(), r.match_source.as_deref()))
+            .collect();
+        assert_eq!(
+            payload.rows[0].signature, "fn:dispatch_handler",
+            "{sources:?}"
+        );
+        let first_relevant = sources
+            .iter()
+            .position(|(_, s)| *s == Some("relevant"))
+            .expect("the sink is returned as a neighbour");
+        assert!(
+            sources[first_relevant..]
+                .iter()
+                .all(|(_, s)| *s == Some("relevant")),
+            "a seed row follows a non-seed row: {sources:?}"
+        );
+    }
+
+    /// #991: for a bare identifier the cross-encoder scores a type and its own
+    /// members alike, so the node literally named by the query leads.
+    #[test]
+    fn ask_bare_identifier_puts_the_named_node_first() {
+        // Hermetic: no installed reranker, and none cached for rerank.rs's tests.
+        let _guard = crate::rerank::RERANK_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::env::set_var("TRAVSR_NO_RERANK", "1");
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let ty = node("struct:Breaker", "struct", "src/breaker.rs");
+        // The `impl` shares the type's name and, owning the methods, precedes it
+        // in knapsack order.
+        let imp = node("impl:Breaker", "impl", "src/breaker.rs");
+        store.put_node(&imp).unwrap();
+        // #463 makes the type's methods its exact anchors, ahead of the type.
+        for m in ["should_skip", "record"] {
+            let method = node(&format!("method:Breaker.{m}"), "method", "src/breaker.rs");
+            store.put_node(&method).unwrap();
+            store
+                .put_edge(&Edge::new(imp.id, method.id, EdgeKind::DefinesBinding))
+                .unwrap();
+        }
+        store.put_node(&ty).unwrap();
+        let payload = ask_query(&store, "Breaker", None).unwrap();
+        std::env::remove_var("TRAVSR_NO_RERANK");
+        let sigs: Vec<_> = payload.rows.iter().map(|r| r.signature.as_str()).collect();
+        assert_eq!(sigs.first(), Some(&"struct:Breaker"), "{sigs:?}");
+    }
+
+    /// The type its own methods crowd out of the anchor set still seeds through
+    /// the lexical leg; being named by a query token, it is labelled exact. Two
+    /// tokens, so #991 rule 1 (the whole query is the name) cannot label it.
+    #[test]
+    fn ask_labels_a_crowded_out_named_type_exact() {
+        let _guard = crate::rerank::RERANK_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::env::set_var("TRAVSR_NO_RERANK", "1");
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let ty = node("struct:Breaker", "struct", "src/breaker.rs");
+        for m in ["should_skip", "record"] {
+            let method = node(&format!("method:Breaker.{m}"), "method", "src/breaker.rs");
+            store.put_node(&method).unwrap();
+            store
+                .put_edge(&Edge::new(ty.id, method.id, EdgeKind::DefinesBinding))
+                .unwrap();
+        }
+        store.put_node(&ty).unwrap();
+        let payload = ask_query(&store, "Breaker record", None).unwrap();
+        std::env::remove_var("TRAVSR_NO_RERANK");
+        let ty_row = payload
+            .rows
+            .iter()
+            .find(|r| r.signature == "struct:Breaker")
+            .expect("the type is returned");
+        assert_eq!(ty_row.match_source.as_deref(), Some("exact"));
+    }
+
+    /// #1114: "what fields does T have" lists T's fields together, right after
+    /// above an unrelated seed that shares a query word, none left as context.
+    #[test]
+    fn ask_ranks_the_named_types_members_together() {
+        let _guard = crate::rerank::RERANK_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::env::set_var("TRAVSR_NO_RERANK", "1");
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let ty = node("struct:ModelCallRecord", "struct", "src/event.rs");
+        for f in ["provider", "tokens_in", "cost"] {
+            let field = node(
+                &format!("field:ModelCallRecord.{f}"),
+                "field",
+                "src/event.rs",
+            );
+            store.put_node(&field).unwrap();
+            store
+                .put_edge(&Edge::new(ty.id, field.id, EdgeKind::DefinesBinding))
+                .unwrap();
+        }
+        store.put_node(&ty).unwrap();
+        store
+            .put_node(&node("fn:merge_fields", "function", "src/merge.rs"))
+            .unwrap();
+        let payload = ask_query(&store, "what fields does ModelCallRecord have", None).unwrap();
+        std::env::remove_var("TRAVSR_NO_RERANK");
+        let rows: Vec<_> = payload
+            .rows
+            .iter()
+            .map(|r| (r.signature.as_str(), r.match_source.as_deref()))
+            .collect();
+        let unrelated = rows
+            .iter()
+            .position(|(s, _)| *s == "fn:merge_fields")
+            .expect("the unrelated seed is returned");
+        let fields: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, (s, _))| s.starts_with("field:ModelCallRecord."))
+            .collect();
+        assert_eq!(fields.len(), 3, "{rows:?}");
+        assert!(
+            fields
+                .iter()
+                .all(|(i, (_, l))| *i < unrelated && *l != Some("relevant")),
+            "{rows:?}"
+        );
+    }
+
+    /// Only the definition the query names is promoted: not a constant that
+    /// differs in case only (`ask Seed` labelled `var:SEED` exact).
+    #[test]
+    fn ask_does_not_label_a_case_variant_of_the_named_type_exact() {
+        let _guard = crate::rerank::RERANK_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::env::set_var("TRAVSR_NO_RERANK", "1");
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let ty = node("struct:Breaker", "struct", "src/breaker.rs");
+        for m in ["should_skip", "record", "trip"] {
+            let method = node(&format!("method:Breaker.{m}"), "method", "src/breaker.rs");
+            store.put_node(&method).unwrap();
+            store
+                .put_edge(&Edge::new(ty.id, method.id, EdgeKind::DefinesBinding))
+                .unwrap();
+        }
+        store.put_node(&ty).unwrap();
+        store
+            .put_node(&node("static:BREAKER", "static", "src/breaker.rs"))
+            .unwrap();
+        let payload = ask_query(&store, "Breaker", None).unwrap();
+        std::env::remove_var("TRAVSR_NO_RERANK");
+        let labels: Vec<_> = payload
+            .rows
+            .iter()
+            .map(|r| (r.signature.as_str(), r.match_source.as_deref()))
+            .collect();
+        assert!(
+            labels
+                .iter()
+                .all(|(s, l)| *s != "static:BREAKER" || *l != Some("exact")),
+            "{labels:?}"
+        );
+    }
+
+    /// #991 rule 1 labels the named node exact on `ask` as on `get_context`, a
+    /// test fn included, so the human table does not file it under tests.
+    #[test]
+    fn ask_labels_a_named_test_fn_exact() {
+        let _guard = crate::rerank::RERANK_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::env::set_var("TRAVSR_NO_RERANK", "1");
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let mut test_fn = node("fn:frob_handles_empty", "function", "src/frob.rs");
+        test_fn.test_role = travsr_core::TestRole::EntryPoint;
+        let frob = node("fn:frob", "function", "src/frob.rs");
+        store.put_node(&test_fn).unwrap();
+        store.put_node(&frob).unwrap();
+        store
+            .put_edge(&Edge::new(test_fn.id, frob.id, EdgeKind::RefCall))
+            .unwrap();
+        let payload = ask_query(&store, "frob_handles_empty", None).unwrap();
+        std::env::remove_var("TRAVSR_NO_RERANK");
+        let first = payload.rows.first().expect("a row");
+        assert_eq!(first.signature, "fn:frob_handles_empty");
+        assert_eq!(first.match_source.as_deref(), Some("exact"));
     }
 
     // ── #376: docs lane on the `ask` surface ─────────────────────────────────
@@ -1708,6 +2317,45 @@ mod tests {
             payload.total_tokens <= DEFAULT_TOKEN_BUDGET,
             "total {} exceeded budget {DEFAULT_TOKEN_BUDGET}",
             payload.total_tokens
+        );
+    }
+
+    /// #870: the two surfaces must agree on doc *presence*. `ask` returns
+    /// `docs` as its own field on every return path, so a doc entry is always
+    /// findable; `get_context` renders the same entries into its body, where
+    /// the section header is the only thing that marks them as prose. That
+    /// header used to be dropped whenever the code lane selected four nodes or
+    /// fewer (`group_output`), which is the normal shape of a result on a
+    /// sparse graph: a repo indexed without Phase B, where PPR has almost no
+    /// edges to expand along. The doc lines then reached the model as bare
+    /// lines among the code rows, and every consumer that finds the section by
+    /// its header (the docs-lane gate, the VS Code Context Explorer) read the
+    /// response as carrying no docs at all.
+    #[test]
+    fn ask_and_context_agree_on_doc_presence_when_few_nodes_are_selected() {
+        let _guard = crate::seed::DOCS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        docs_env_on();
+        let (mut store, ..) = seeded_store();
+        with_doc_chunk(
+            &mut store,
+            "docs/adrs/ADR-001-coding-standards.md",
+            "doc:coding-standards/consequences",
+        );
+
+        let ask = ask_query(&store, "PaymentService", None).unwrap();
+        let ctx = crate::tools::get_context_raw(&store, "PaymentService", 4000, false, None);
+        docs_env_off();
+
+        assert_eq!(ask.docs.len(), 1, "docs: {:?}", ask.docs);
+        assert!(
+            ctx.contains("docs/adrs/ADR-001-coding-standards.md"),
+            "get_context must render the same doc entry: {ctx}"
+        );
+        assert!(
+            ctx.contains("## docs"),
+            "the doc entry must carry its section header on both surfaces: {ctx}"
         );
     }
 

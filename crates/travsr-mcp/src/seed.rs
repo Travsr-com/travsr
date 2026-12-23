@@ -113,6 +113,114 @@ fn fuzzy_correct_jaccard() -> f64 {
         .unwrap_or(0.7)
 }
 
+/// Strip ONE regular English inflectional suffix, or `None` when the token
+/// carries none.
+///
+/// This is not a stemmer in the Porter sense and must not become one. It exists
+/// for a single measured failure: an English query says "grouped", "parsed",
+/// "queries", and the symbol is `groupBy`, `parseAll`, `query`. The inflected
+/// form is not a segment of any signature, so whole-word resolution finds
+/// nothing and the query abstains against a symbol that is plainly there.
+///
+/// Why not widen the #709 typo corrector instead: it compares whole leaf names
+/// by byte-trigram Jaccard, and `grouped` vs `groupby` scores 0.429 against a
+/// 0.7 floor. Reaching it would mean lowering the floor to where unrelated
+/// salad words ground, which is exactly what that floor is defending.
+///
+/// This is the cheaper and safer lever because it stays EXACT. The stem is fed
+/// back through the same whole-segment boundary predicate as any other token,
+/// so `grouped` -> `group` resolves only because `group` is a real segment of
+/// `groupBy`. A stem that matches nothing changes nothing.
+///
+/// Rules, applied in order, first hit wins:
+///   `-ies`/`-ied` -> `y`   (queries -> query, specified -> specify)
+///   `-ing`        -> strip (grouping -> group)
+///   `-ed`         -> strip (grouped -> group, parsed -> pars… see below)
+///   `-es`         -> strip, only after a sibilant (matches -> match)
+///   `-s`          -> strip, never `-ss` (callers -> caller)
+///
+/// The stem must be at least 4 characters, so short words cannot collapse into
+/// generic fragments. An arm that strips its suffix whole also eats a stem-final
+/// `e` (`parsed` -> `pars`); [`inflectional_stem_restoring_e`] makes the second
+/// exact attempt for those, and a stem that resolves to nothing is discarded.
+fn inflectional_stem(token: &str) -> Option<String> {
+    const MIN_STEM: usize = 4;
+    let t = token;
+    if t.len() < 5 || !t.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let lower = t.to_ascii_lowercase();
+    let stem = if let Some(base) = lower
+        .strip_suffix("ies")
+        .or_else(|| lower.strip_suffix("ied"))
+    {
+        format!("{base}y")
+    } else if let Some(base) = lower.strip_suffix("ing") {
+        base.to_string()
+    } else if let Some(base) = lower.strip_suffix("ed") {
+        base.to_string()
+    } else if let Some(base) = lower.strip_suffix("es").filter(|b| {
+        // Only a sibilant stem takes `-es`. Otherwise the `e` belongs to the
+        // word, so this arm must DECLINE rather than answer: `names` is `name`
+        // plus `s`, and taking `-es` here would yield `nam`. Declining lets the
+        // plain `-s` arm below handle it.
+        b.ends_with(['s', 'x', 'z']) || b.ends_with("ch") || b.ends_with("sh")
+    }) {
+        base.to_string()
+    } else if lower.ends_with('s') && !lower.ends_with("ss") {
+        lower[..lower.len() - 1].to_string()
+    } else {
+        return None;
+    };
+    if stem.len() < MIN_STEM || stem == lower {
+        return None;
+    }
+    Some(stem)
+}
+
+/// The second exact attempt for a stem one of the whole-suffix arms produced:
+/// `stem` + `e`.
+///
+/// The sibilant test in [`inflectional_stem`] is applied to the base AFTER
+/// `-es` is stripped, so a word whose real stem ends in `e` preceded by a
+/// sibilant takes that arm and the correct `-s` arm below it is unreachable
+/// (the arms are an `else if` chain, and the MIN_STEM check at the end returns
+/// `None` rather than falling through). `responses` yielded `respons`, and the
+/// query abstained against `ok_response` and `error_response`, which the
+/// singular `response` finds. Same class: `caches` -> `cach`, `phases` ->
+/// `phas`, `databases` -> `databas`, `parses` -> `pars`, `releases` ->
+/// `releas`.
+///
+/// The `-ed` and `-ing` arms lose the same `e` for the same reason, and this
+/// repo is full of the result: `cached` -> `cach` misses `cache`,
+/// `parsed`/`parsing` -> `pars` misses `parse`, `stored` -> `stor`, `merged`
+/// -> `merg`, `encoded` -> `encod`, `routing` -> `rout`. One `e` separates each
+/// of those from the symbol the query named.
+///
+/// `None` unless one of those three arms produced `stem`, so nothing else
+/// changes. Used only when `stem` itself resolved to nothing, and fed through
+/// the same whole-segment boundary predicate: still one more EXACT attempt, not
+/// fuzzy matching.
+///
+/// Residual risk, accepted: a stem is served through that exact predicate, so
+/// one that happens to be a real segment of unrelated code becomes a confident
+/// wrong anchor. `signed` -> `sign` lands on release signing, `missing` ->
+/// `miss` on cache misses. There is deliberately no stoplist for this: a
+/// hand-kept word list rots faster than it earns its keep. The 4-character
+/// floor and the ASCII-alphabetic gate in [`inflectional_stem`] already remove
+/// the worst of the class (`fixed` -> `fix`, `based` -> `bas`).
+fn inflectional_stem_restoring_e(token: &str, stem: &str) -> Option<String> {
+    let lower = token.to_ascii_lowercase();
+    // Only the arms that strip their suffix whole can eat a stem-final `e`.
+    // `-ies`/`-ied` rewrite to `y` and `-s` leaves the `e` in place, so a stem
+    // either of those produced never equals one of these bases.
+    ["es", "ed", "ing"]
+        .iter()
+        .filter_map(|suffix| lower.strip_suffix(suffix))
+        .any(|base| base == stem)
+        .then(|| format!("{stem}e"))
+}
+
 /// RRF k constant — controls how sharply the top ranks dominate.
 fn rrf_k() -> f32 {
     std::env::var("TRAVSR_RRF_K")
@@ -464,10 +572,24 @@ pub(crate) struct SeedSet {
     pub seeds: Vec<Seed>,
     pub terms: Vec<ResolvedTerm>,
     /// Fraction of content tokens that resolved to at least one anchor: [0.0, 1.0].
-    /// Reserved for future response annotation.
-    #[allow(dead_code)]
     pub coverage: f32,
+    /// Numerator of [`SeedSet::coverage`]: the number of content tokens that both
+    /// resolved AND cleared the IDF-specificity bar (`idf_w >= idf_coverage_min`).
+    /// This is the count the abstention gate actually reads, which is why the
+    /// response envelope reports it: a bare `t.resolved` count can be several
+    /// times larger (every token that matched anything at all, however generic),
+    /// so an agent shown that number cannot predict whether it will get an answer.
+    pub n_resolved_gated: usize,
     pub confidence: Confidence,
+    /// #822 WS4-rescue gate inputs, recorded so `travsr explain` / `seed_trace`
+    /// can show WHY a query grounded or abstained. Reading them off the tokens
+    /// is not possible: `coverage_ok` has a second, no-reranker branch and
+    /// `exact_anchor_present` is the post-reordering anchor set, not a term's
+    /// raw `top_node`. Diagnostics only; nothing in retrieval reads them back.
+    pub exact_anchor_present: bool,
+    pub coverage_ok: bool,
+    pub max_rerank_score: Option<f32>,
+    pub anchor_rescued: bool,
     /// Top raw BM25 score (positive) from the lexical FTS path; 0.0 if no FTS results.
     /// Reserved for future response annotation.
     #[allow(dead_code)]
@@ -606,6 +728,51 @@ pub(crate) fn match_source(is_primary_seed: bool, is_exact_source: bool) -> Matc
     } else {
         MatchSource::Semantic
     }
+}
+
+/// #991: whether `n` is the definition literally named `name` (case-sensitive).
+/// An `impl` or an import carries the same leaf as the type but is not it.
+pub(crate) fn is_named_by(n: &CoreNode, name: &str) -> bool {
+    n.kind != "impl"
+        && n.kind != "import"
+        && travsr_core::ident::leaf_of(&n.vname.signature) == name
+}
+
+/// #1114: whether an exact-anchored node is shown as an exact match. When the
+/// query names a symbol by a compound identifier (`ModelCallRecord`), a node
+/// anchored only by a plain query word that is one segment of its name
+/// (`fields` in `ModelCallFields.cost`) is not one: it must contain a compound
+/// query token, or have a whole identifier equal to a query token. A query
+/// with no compound token keeps every anchor exact, since a segment match is
+/// then all the lexical evidence a conceptual query has.
+pub(crate) fn names_a_query_term(n: &CoreNode, terms: &[ResolvedTerm]) -> bool {
+    let compound = |t: &ResolvedTerm| travsr_core::ident::segments(&t.token).len() >= 2;
+    if !terms.iter().any(compound) {
+        return true;
+    }
+    let sig = &n.vname.signature;
+    terms.iter().any(|t| {
+        (compound(t) && travsr_core::ident::contains_token(&t.token, sig))
+            || sig
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .any(|ident| t.token.eq_ignore_ascii_case(ident))
+    })
+}
+
+/// #1114: whether `n` is a member (`field:T.x`, `variant:T.X`, `method:T.m`) of
+/// a type the query names by a compound identifier as typed (`ModelCallRecord`).
+/// Such members lead the related section, so "what fields does T have" lists
+/// T's fields together instead of scattering them below unrelated symbols.
+pub(crate) fn is_member_of_named_type(n: &CoreNode, terms: &[ResolvedTerm]) -> bool {
+    let sig = &n.vname.signature;
+    let body = sig.split_once(':').map_or(sig.as_str(), |(_, r)| r);
+    let Some((owner, _)) = body.rsplit_once('.') else {
+        return false;
+    };
+    let owner = owner.rsplit('.').next().unwrap_or(owner);
+    terms
+        .iter()
+        .any(|t| t.token == owner && travsr_core::ident::segments(&t.token).len() >= 2)
 }
 
 /// Precedence of a [`SeedSource`] when a node is reached by several seeds. Exact
@@ -792,7 +959,7 @@ pub(crate) type DocKnnFn<'a> = &'a dyn Fn(&str, u32) -> Vec<(NodeId, f32)>;
 //
 // `doc_lane_candidates` fetches a larger, unfiltered pool; the caller
 // (`tools::build_docs_section`) reranks it and falls back to `doc_floor`-style
-// cosine filtering when the reranker is unavailable/disabled/over-budget —
+// cosine filtering when the reranker is unavailable/disabled/breaker-open —
 // same fail-open contract as the code lane's `crate::rerank::rerank`.
 
 /// Candidate pool size for doc-lane reranking — the doc-corpus analogue of
@@ -884,9 +1051,15 @@ pub(crate) const DOC_RERANK_FLOOR: f32 = 0.05;
 ///
 /// The query is normalized through [`doc_lane_query`] first — see that
 /// function for why that is load-bearing rather than cosmetic.
+///
+/// "No filter" means no *relevance* filter: `filter` is still applied, by
+/// [`retain_scope_allowed`], because the doc-space KNN is a retrieval entry
+/// point that no edge traversal covers, so this is where the docs lane's
+/// access scope is enforced (#525).
 pub(crate) fn doc_lane_candidates(
     store: &SqliteStore,
     query: &str,
+    filter: &dyn EdgeFilter,
     doc_knn: Option<DocKnnFn<'_>>,
 ) -> Vec<(NodeId, f32)> {
     if !docs_enabled(store) {
@@ -898,6 +1071,35 @@ pub(crate) fn doc_lane_candidates(
     let k = doc_rerank_overfetch() as u32;
     let mut hits = knn(&doc_lane_query(query), k);
     hits.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    retain_scope_allowed(store, filter, hits)
+}
+
+/// Drop the candidates `filter` denies, at admission rather than after
+/// rendering: a denied node must not reach the reranker, the results cap or
+/// the budget carve, since surviving any of those makes its existence
+/// observable in what a permitted caller gets back (`travsr_retrieval::rbac`).
+///
+/// The corpus of each candidate is resolved in one batched lookup, and only
+/// for a filter whose verdict can depend on it (#413), so the local
+/// `OpenFilter` path costs exactly what it did before. A candidate missing
+/// from the store resolves to `None`, which every filter denies.
+fn retain_scope_allowed(
+    store: &SqliteStore,
+    filter: &dyn EdgeFilter,
+    mut hits: Vec<(NodeId, f32)>,
+) -> Vec<(NodeId, f32)> {
+    let corpora: HashMap<NodeId, String> = if filter.needs_corpus() {
+        let ids: Vec<NodeId> = hits.iter().map(|&(id, _)| id).collect();
+        store
+            .get_nodes(&ids)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|n| (n.id, n.vname.corpus))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    hits.retain(|&(id, _)| filter.allow(id, id, corpora.get(&id).map(String::as_str)));
     hits
 }
 
@@ -1380,14 +1582,71 @@ fn rerank_recall_floor() -> f32 {
     floor_env("TRAVSR_RERANK_RECALL_FLOOR").unwrap_or(0.15)
 }
 
+/// #822 follow-up: abstain on a query that has no content tokens at all.
+///
+/// `coverage` deliberately falls back to a neutral 0.5 when `n_content == 0` so a
+/// very short query can still be judged on BM25 and seed count. For a query that is
+/// nothing BUT stop-words that backfires: there is no lexical evidence to judge, yet
+/// the neutral 0.5 reads to the lexical lattice as half-covered and returns Weak.
+/// Measured on this repo with `TRAVSR_NO_RERANK=1`, every one of these grounded:
+/// `the of and is` (bench D2), `the`, `what is it`, `how do I do this`, `does it`.
+///
+/// Narrow by measurement, not by taste: a query with zero content tokens has nothing
+/// to retrieve ON, which is a different thing from a query whose tokens simply do not
+/// resolve here (`asdfqwerzxcv qqzzxxjjkk plughxyzzy` already abstains via
+/// `n_resolved == 0`). Every legitimate short query measured (`PPR`, `ask`, `io`,
+/// `fn`, `knapsack`) keeps at least one content token and is untouched, so this
+/// cannot refuse a real conceptual query.
+///
+/// Applies only when no rerank score exists. With a reranker the cross-encoder has
+/// its own opinion of the raw query string and already abstains on these, so leaving
+/// that branch alone keeps the reranked path byte-for-byte identical.
+fn contentless_query_confidence(
+    base: Confidence,
+    max_rerank: Option<f32>,
+    has_content_tokens: bool,
+) -> Confidence {
+    if max_rerank.is_none() && !has_content_tokens {
+        Confidence::None
+    } else {
+        base
+    }
+}
+
+/// Whether signature `member` is a member of the symbol `owner` names
+/// (`variant:StoreError.Sqlite` of `enum:StoreError`), kind prefixes ignored.
+/// The owner is the segment before the member's last `.`, so a qualified
+/// member (`method:a.ModelCallRecord.new`) counts too.
+fn is_member_of(member: &str, owner: &str) -> bool {
+    fn body(s: &str) -> &str {
+        s.split_once(':').map_or(s, |(_, rest)| rest)
+    }
+    fn last(s: &str) -> &str {
+        s.rsplit('.').next().unwrap_or(s)
+    }
+    body(member)
+        .rsplit_once('.')
+        .is_some_and(|(o, _)| last(o) == last(body(owner)))
+}
+
 /// #462 WS4: apply the anchor-gated rerank recall-floor rescue to a base verdict.
 ///
 /// Rescues `None → Weak` iff **all** hold: the base verdict abstained; the query is
 /// not a `g1_bypass` deterministic-path query; the query has non-zero grounded
 /// coverage (`coverage_ok` — at least one resolved token clears the IDF-coverage
-/// bar); a genuine exact lexical anchor grounds the query (`exact_anchor_present`);
-/// and the best rerank score clears `recall_floor`. Never promotes to Strong, and
+/// bar, checked only when a rerank score exists — see #822 below); a genuine exact
+/// lexical anchor grounds the query (`exact_anchor_present`); and the best rerank
+/// score, if there is one, clears `recall_floor`. Never promotes to Strong, and
 /// never touches a non-`None` verdict. Pure, so it is unit-testable without a store.
+///
+/// #822: `max_rerank: None` means the cross-encoder had no opinion at all (backend
+/// absent or disabled), not that it judged the query irrelevant. Gating the rescue on
+/// a score that was never produced made `ask "MatchSource"` abstain with no reranker
+/// installed, on a symbol `travsr references` resolves three definitions for. A
+/// missing score therefore gates nothing; the caller widens `coverage_ok` for a
+/// single-content-token query, where naming a real symbol IS the whole of the
+/// lexical evidence. Multi-token queries keep the IDF-coverage bar on both paths,
+/// so the D5 guarantee below is unchanged.
 ///
 /// RFC-022 D5 (RC-5): `coverage_ok` closes the WS4 over-rescue. Generic tokens
 /// (`get`/`map`/`handle`) still emit an exact anchor (`idf_w >= 0.15`) yet count
@@ -1407,7 +1666,10 @@ fn anchor_rescued_confidence(
         && !g1_bypass
         && coverage_ok
         && exact_anchor_present
-        && max_rerank.is_some_and(|r| r >= recall_floor)
+        // Not `is_none_or`: workspace MSRV is 1.88, so it would compile, but
+        // `clippy.toml`'s msrv deliberately lags at 1.75 (ADR-001) and
+        // `clippy::incompatible_msrv` fails `-D warnings` on a 1.82 API.
+        && max_rerank.map_or(true, |r| r >= recall_floor)
     {
         Confidence::Weak
     } else {
@@ -1633,8 +1895,10 @@ fn sort_seeds_post_rerank(seeds: &mut [Seed], weak_floor: f32) {
 ///   `g1_bypass`, also using it to skip rerank inference entirely on bypassed
 ///   queries (RFC-021 F2), since the model's opinion is unused either way.
 /// - **Reranker unavailable (`rerank_score: None`):** model absent, disabled
-///   (`TRAVSR_NO_RERANK`), load failed, panicked, or ran over budget — fall
-///   back to the identical pre-RFC-021 gate. No regression, no partial state.
+///   (`TRAVSR_NO_RERANK`), load failed, panicked, or skipped because the circuit
+///   breaker is open — fall back to the identical pre-RFC-021 gate. No
+///   regression, no partial state. An over-budget call is no longer in this list:
+///   it keeps its scores and only feeds the breaker (see `rerank::rerank`).
 ///
 /// Otherwise the four-arm absolute-floor gate is embeddings-independent by
 /// construction (embeddings remain a candidate *source* into RRF fusion, never
@@ -2154,6 +2418,14 @@ pub(crate) fn build_seed_set(
     // uniqueness-gated correction and the g1 subject-share test, not the reranker.
     let mut corrected_anchor_ids: std::collections::HashSet<NodeId> =
         std::collections::HashSet::new();
+    // Nodes whose own name is an emitting token but which the #463 reorder kept out
+    // of the anchor cap (a type behind its own impl/methods). A node here that
+    // still seeds through another leg is classified Exact, not Lexical.
+    let mut named_ids: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
+    // #1115: the subset of `named_ids` named by a compound identifier as typed
+    // (`RunId`, `run_id`: two or more segments). Plain words never qualify.
+    let mut compound_named_ids: std::collections::HashSet<NodeId> =
+        std::collections::HashSet::new();
 
     // Boundary predicate reused for both the direct token and a #709 correction:
     // a token counts as resolved only when it appears as a whole word segment (or
@@ -2168,12 +2440,42 @@ pub(crate) fn build_seed_set(
     // call. `fuzzy_correct_symbols` costs one distinct-signature scan whatever
     // the token count, so batching keeps a query carrying several unresolved
     // tokens at a single scan rather than one scan per token on this hot path.
+    //
+    // A token that resolves to nothing gets one more exact attempt before the
+    // fuzzy corrector sees it: its inflectional stem. An English question says
+    // "grouped" where the symbol is `groupBy`, and the inflected form is not a
+    // segment of any signature, so the direct pass finds nothing at all. The
+    // stem goes through this same `boundary` predicate, so it is still a
+    // whole-segment match against a real symbol, not a loosening of the gate.
+    // Ordered ahead of the #709 correction deliberately: an exact match on a
+    // known-regular suffix is stronger evidence than a trigram near-miss, and it
+    // keeps the corrector's strict 0.7 floor intact.
     let by_token: Vec<(String, Vec<CoreNode>, bool)> = content_tokens
         .iter()
         .map(|token| {
             let nodes = store.search_nodes_by_name(token).unwrap_or_default();
-            let has_direct = nodes.iter().any(|n| boundary(token, n));
-            (token.clone(), nodes, has_direct)
+            if nodes.iter().any(|n| boundary(token, n)) {
+                return (token.clone(), nodes, true);
+            }
+            if let Some(stem) = inflectional_stem(token) {
+                let stem_nodes = store.search_nodes_by_name(&stem).unwrap_or_default();
+                if stem_nodes.iter().any(|n| boundary(&stem, n)) {
+                    // Carry the stem forward as the token: frequency, IDF and the
+                    // anchor's own label must all measure the form that actually
+                    // exists in the index, exactly as the #709 correction does.
+                    return (stem, stem_nodes, true);
+                }
+                // The `-es`, `-ed` and `-ing` arms strip their suffix whole, so
+                // a stem one of them produced that resolves to nothing gets the
+                // `e` restored before we give up.
+                if let Some(alt) = inflectional_stem_restoring_e(token, &stem) {
+                    let alt_nodes = store.search_nodes_by_name(&alt).unwrap_or_default();
+                    if alt_nodes.iter().any(|n| boundary(&alt, n)) {
+                        return (alt, alt_nodes, true);
+                    }
+                }
+            }
+            (token.clone(), nodes, false)
         })
         .collect();
     let missed: Vec<&str> = by_token
@@ -2199,28 +2501,92 @@ pub(crate) fn build_seed_set(
         // measured, not the unindexed typo) and, being deliberate and unique, is
         // always emitted as an anchor below, the cross-encoder reranker is the
         // precision backstop. Only fires on the exact-miss cold branch.
-        let (exact_nodes, resolve_token, corrected): (Vec<CoreNode>, String, bool) = if has_direct {
+        let mut alias_freq: Option<usize> = None;
+        // #1156: a name match that only contains the alias
+        // (`stdio_tools_list_contains_synonym_tools` for `stdio_tools_list`)
+        // is not a symbol of that name, so the alias is still tried.
+        let names_a_symbol = direct_nodes
+            .iter()
+            .any(|n| travsr_core::ident::leaf_of(&n.vname.signature).eq_ignore_ascii_case(token));
+        // The lookup is a repo-wide git grep, so with name matches in hand it
+        // runs only for a compound identifier (`stdio_tools_list`), the shape
+        // an alias takes. A plain word (`sanitize`) keeps its name matches.
+        let compound = travsr_core::ident::segments(token).len() >= 2;
+        let (exact_nodes, resolve_token, corrected): (Vec<CoreNode>, String, bool) = if has_direct
+            && (names_a_symbol || n_content != 1 || !compound)
+        {
             (direct_nodes, token.clone(), false)
-        } else if let Some(fix) = corrections.get(token) {
-            let fixed_nodes = store.search_nodes_by_name(fix).unwrap_or_default();
-            if fixed_nodes.iter().any(|n| boundary(fix, n)) {
-                (fixed_nodes, fix.clone(), true)
-            } else {
-                (direct_nodes, token.clone(), false)
-            }
         } else {
-            (direct_nodes, token.clone(), false)
+            // A bare name that exists only as an `as` alias (`Node as CoreNode`)
+            // anchors its original, as `find_references` resolves it. Parsers
+            // index the original name, so nothing else can ground it. Only for a
+            // single-token query: the lookup is a git grep. The impl/import of
+            // the original share its name but are not it (#991). The alias names
+            // only these definitions, so that count is its frequency: measured by
+            // the original (`Node`, ~700 symbols) it read as generic and abstained,
+            // and the cross-encoder cannot rate a name the definition never spells.
+            //
+            // Tried before the typo correction (#1154): an alias one edit from
+            // its original (`skeleton_for_node_inner`) is not a typo, and the
+            // correction would measure it by the original's frequency. Such an
+            // alias renames the correction itself, so its `as` line sits in a
+            // file importing it: only those files are searched. The full search
+            // took about 0.75 s on kubernetes, which every typo would pay.
+            let fixed_nodes = corrections
+                .get(token)
+                .filter(|_| !has_direct)
+                .map(|fix| store.search_nodes_by_name(fix).unwrap_or_default());
+            let files: Option<Vec<String>> = fixed_nodes.as_ref().map(|nodes| {
+                let mut f: Vec<String> = nodes
+                    .iter()
+                    .filter(|n| n.kind == "import")
+                    .map(|n| n.vname.path.clone())
+                    .collect();
+                f.sort();
+                f.dedup();
+                f
+            });
+            let aliased: Vec<CoreNode> = match &files {
+                Some(f) if f.is_empty() => Vec::new(),
+                _ if n_content != 1 => Vec::new(),
+                f => {
+                    crate::tools::resolve_alias_in(store, token, None, f.as_deref().unwrap_or(&[]))
+                        .into_iter()
+                        .filter(|n| n.kind != "impl" && n.kind != "import")
+                        .collect()
+                }
+            };
+            match aliased.first() {
+                Some(orig) => {
+                    let name = travsr_core::ident::leaf_of(&orig.vname.signature).to_string();
+                    alias_freq = Some(aliased.len());
+                    (aliased, name, false)
+                }
+                None if has_direct => (direct_nodes, token.clone(), false),
+                None => match corrections.get(token).zip(fixed_nodes) {
+                    Some((fix, fixed_nodes)) => {
+                        if fixed_nodes.iter().any(|n| boundary(fix, n)) {
+                            (fixed_nodes, fix.clone(), true)
+                        } else {
+                            (direct_nodes, token.clone(), false)
+                        }
+                    }
+                    None => (direct_nodes, token.clone(), false),
+                },
+            }
         };
 
         // #478: absent from the vocabulary (unknown token, or < 3 bytes so
         // never indexed) is treated as maximally generic, matching the
         // previous `unwrap_or(n_total)` failure behaviour. A token we cannot
         // measure must never be *promoted* to a rare anchor.
-        let freq = store
-            .symbol_frequency(&resolve_token)
-            .ok()
-            .flatten()
-            .unwrap_or(n_total);
+        let freq = alias_freq.unwrap_or_else(|| {
+            store
+                .symbol_frequency(&resolve_token)
+                .ok()
+                .flatten()
+                .unwrap_or(n_total)
+        });
         let boundary_matched: Vec<&CoreNode> = exact_nodes
             .iter()
             .filter(|n| boundary(&resolve_token, n))
@@ -2246,9 +2612,16 @@ pub(crate) fn build_seed_set(
         // signature-only predicate to match that gate exactly (a path-only match
         // is not an anchor — #478). Borrows from `exact_nodes` (no clone): the
         // pool lives only within this loop iteration.
+        //
+        // Anchor noise is dropped here for the same reason: in-src test helpers
+        // named `node` (functions, so reordered first) filled every slot and
+        // were then all rejected, starving `struct:Node`.
         let anchor_pool: Vec<&CoreNode> = exact_nodes
             .iter()
-            .filter(|n| travsr_core::ident::contains_token(&resolve_token, &n.vname.signature))
+            .filter(|n| {
+                travsr_core::ident::contains_token(&resolve_token, &n.vname.signature)
+                    && !is_anchor_noise(n)
+            })
             .collect();
 
         // #709: the corrected anchor deliberately bypasses the *budget* gates
@@ -2393,6 +2766,19 @@ pub(crate) fn build_seed_set(
                 specific_token_anchor_ids.insert(node.id);
             }
         }
+        let named: Vec<NodeId> = anchor_pool
+            .iter()
+            .filter(|n| {
+                is_named_by(n, &resolve_token)
+                    && !is_anchor_noise(n)
+                    && filter.allow(n.id, n.id, Some(n.vname.corpus.as_str()))
+            })
+            .map(|n| n.id)
+            .collect();
+        if travsr_core::ident::segments(&resolve_token).len() >= 2 {
+            compound_named_ids.extend(named.iter().copied());
+        }
+        named_ids.extend(named);
 
         // #540: the measured count, after every drop the loop applies.
         terms[term_idx].anchors_emitted = added_for_this_token;
@@ -2617,7 +3003,7 @@ pub(crate) fn build_seed_set(
                 .max(knn_w.unwrap_or(0.0))
                 .max(rrf_score * 0.5); // fallback: 50% of RRF score when weight unknown
 
-            let source = if anchor_w.is_some() {
+            let source = if anchor_w.is_some() || named_ids.contains(&node_id) {
                 SeedSource::Exact
             } else if knn_w.is_some() {
                 SeedSource::Knn
@@ -2965,6 +3351,7 @@ pub(crate) fn build_seed_set(
         g1_bypass, // G1: rare exact-symbol queries stay deterministic
         max_rerank_score,
     );
+    let confidence = contentless_query_confidence(confidence, max_rerank_score, !terms.is_empty());
 
     // #462 WS4: anchor-gated rerank recall-floor rescue. `early_exact_ids` is the
     // exact-anchor set that fed RRF — every id in it came from a token that cleared the
@@ -2976,24 +3363,91 @@ pub(crate) fn build_seed_set(
     // when the query is clearly anchored.) Rescues an otherwise-`None` prose query so
     // grounded when the cross-encoder still sees moderate relevance. See
     // [`anchor_rescued_confidence`].
+    let exact_anchor_present = !early_exact_ids.is_empty();
+    // RFC-022 D5: gate the rescue on non-zero grounded coverage. `n_resolved`
+    // counts only tokens clearing the IDF-coverage bar, so `coverage_ok` is
+    // false for an all-generic query (`get map handle`) that emits anchors but
+    // resolves no specific token — those must stay abstained.
+    // #822: with no cross-encoder score the IDF-coverage bar is the wrong
+    // instrument. `MatchSource` (idf 0.533), `LangResult` (0.522), `SeedSet`
+    // (0.502) and `TestRole` (0.438) all sit just UNDER `idf_coverage_min`
+    // (0.550), so `n_resolved` is 0 and `ask "MatchSource"` abstained on a
+    // symbol `references` resolves three definitions for. Every one of those is
+    // a query of ONE content token that names a real symbol here, which is the
+    // whole of the lexical evidence the query offers, so scope the widening to
+    // exactly that shape.
+    //
+    // It must NOT be `terms.iter().all(|t| t.resolved)`: `resolved` is
+    // `!boundary_matched.is_empty()` (computed above, before the IDF cut), so
+    // any token naming any symbol anywhere sets it. For an all-generic query
+    // every content token qualifies, and `coverage_ok` would go true with
+    // `n_resolved == 0` - reopening exactly the D5 over-rescue this gate exists
+    // to close. Measured on this repo with `TRAVSR_NO_RERANK=1`, the `all`
+    // form flipped `name path kind`, `line kind path name` and `file path line`
+    // from ABSTAIN to GROUNDED; single-token scoping keeps all three abstained
+    // and still recovers 4 of the 4 reported symbols.
+    //
+    // Only widened when no score exists, so the reranked path keeps D5 exactly.
+    let coverage_ok =
+        n_resolved >= 1 || (max_rerank_score.is_none() && terms.len() == 1 && terms[0].resolved);
+    let base_confidence = confidence;
+    // #1115: the cross-encoder does not get a veto over a query that names a
+    // symbol by its exact compound identifier. `how is a RunId created` anchors
+    // `struct:RunId` at seed rank 1, yet scored 0.073 against the 0.15 floor
+    // and abstained. The floor exists for salad (#462 WS4), whose plain words
+    // (`drop`, `delete`) can name a symbol but are never compound identifiers.
+    // Every other gate (`coverage_ok`, the exact anchor, g1) still applies, and
+    // the cross-encoder's own top pick must be the named symbol or one of its
+    // members (`StoreError.Sqlite`): salad naming a real type (`drop the
+    // EventKind database`) has the model prefer another candidate
+    // (`ClaudeCodeAdapter.user`), and keeps the floor.
+    let top_pick = seeds
+        .iter()
+        .find(|s| s.rerank_score.is_some() && s.rerank_score == max_rerank_score)
+        .map(|s| s.node);
+    let names_anchor_exactly = top_pick.is_some_and(|top| {
+        let named: Vec<NodeId> = compound_named_ids
+            .iter()
+            .copied()
+            .filter(|id| early_exact_ids.contains(id))
+            .collect();
+        if named.contains(&top) {
+            return true;
+        }
+        let mut ids = named;
+        ids.push(top);
+        let nodes = store.get_nodes(&ids).unwrap_or_default();
+        let Some(top_sig) = nodes
+            .iter()
+            .find(|n| n.id == top)
+            .map(|n| &n.vname.signature)
+        else {
+            return false;
+        };
+        nodes
+            .iter()
+            .any(|n| n.id != top && is_member_of(top_sig, &n.vname.signature))
+    });
+    let recall_floor = if names_anchor_exactly {
+        f32::NEG_INFINITY
+    } else {
+        rerank_recall_floor()
+    };
     let confidence = if anchor_rescue_enabled() {
-        let exact_anchor_present = !early_exact_ids.is_empty();
-        // RFC-022 D5: gate the rescue on non-zero grounded coverage. `n_resolved`
-        // counts only tokens clearing the IDF-coverage bar, so `coverage_ok` is
-        // false for an all-generic query (`get map handle`) that emits anchors but
-        // resolves no specific token — those must stay abstained.
-        let coverage_ok = n_resolved >= 1;
         anchor_rescued_confidence(
-            confidence,
+            base_confidence,
             g1_bypass,
             max_rerank_score,
             exact_anchor_present,
             coverage_ok,
-            rerank_recall_floor(),
+            recall_floor,
         )
     } else {
-        confidence
+        base_confidence
     };
+    // #822: `travsr explain` reports this so a reader can tell a rescued verdict
+    // from one the lexical lattice reached on its own.
+    let anchor_rescued = confidence != base_confidence;
 
     // RFC-022 Phase 0: seed-pipeline diagnostic behind `tracing::debug!`
     // (target `travsr::seed`), replacing the temporary `TRAVSR_DEBUG_SEED`
@@ -3036,7 +3490,12 @@ pub(crate) fn build_seed_set(
         seeds,
         terms,
         coverage,
+        n_resolved_gated: n_resolved,
         confidence,
+        exact_anchor_present,
+        coverage_ok,
+        max_rerank_score,
+        anchor_rescued,
         top_bm25,
     }
 }
@@ -3104,6 +3563,16 @@ pub struct ExplainDisposition {
     pub source: Option<&'static str>,
     pub rerank_score: Option<f32>,
     pub confidence: &'static str,
+    /// #822: the gate inputs the confidence verdict is actually computed from.
+    /// Without these `explain` showed a token's `idf` next to `idf_coverage_min`
+    /// and nothing else, so a reader could not tell that a token just under the
+    /// bar contributes 0 to `n_resolved` and turns `coverage_ok` off.
+    pub n_resolved: usize,
+    pub coverage: f32,
+    pub coverage_ok: bool,
+    pub exact_anchor_present: bool,
+    pub max_rerank_score: Option<f32>,
+    pub anchor_rescued: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -3234,6 +3703,12 @@ pub(crate) fn explain_seed_set(
             source: seed.as_ref().map(|(_, s)| s.source.label()),
             rerank_score: seed.as_ref().and_then(|(_, s)| s.rerank_score),
             confidence: set.confidence.label(),
+            n_resolved: set.n_resolved_gated,
+            coverage: set.coverage,
+            coverage_ok: set.coverage_ok,
+            exact_anchor_present: set.exact_anchor_present,
+            max_rerank_score: set.max_rerank_score,
+            anchor_rescued: set.anchor_rescued,
         }
     };
 
@@ -3293,7 +3768,8 @@ pub(crate) fn abstain_message(seed_set: &SeedSet, query: &str) -> String {
 
     if max_guesses > 0 && !seed_set.seeds.is_empty() {
         msg.push_str(&format!(
-            "\n[The core of your query isn't in this repo. \
+            "\n[No symbol name in this repo matched the core of your query. \
+             That is a name-match miss, not proof the behaviour is absent. \
              Showing closest {} guess(es) only, treat these as speculative.]\n",
             seed_set.seeds.len().min(max_guesses)
         ));
@@ -3307,6 +3783,36 @@ pub(crate) fn abstain_message(seed_set: &SeedSet, query: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #974: the pipeline established that no symbol name matched, not that
+    /// the behaviour is absent. The old wording ("isn't in this repo") stated
+    /// the second, and a reader took a vocabulary miss for a missing feature.
+    #[test]
+    fn abstain_message_reports_a_name_miss_not_an_absent_behaviour() {
+        let seed_set = SeedSet {
+            intent: QueryIntent::Conceptual,
+            seeds: vec![Seed {
+                node: NodeId(1),
+                weight: 1.0,
+                source: SeedSource::Lexical,
+                score: 0.1,
+                rerank_score: None,
+            }],
+            terms: Vec::new(),
+            coverage: 0.0,
+            n_resolved_gated: 0,
+            confidence: Confidence::None,
+            exact_anchor_present: false,
+            coverage_ok: false,
+            max_rerank_score: None,
+            anchor_rescued: false,
+            top_bm25: 0.0,
+        };
+        let msg = abstain_message(&seed_set, "how does the daemon refresh the graph");
+        assert!(msg.contains("no grounded match"), "{msg}");
+        assert!(msg.contains("name-match miss"), "{msg}");
+        assert!(!msg.contains("isn't in this repo"), "{msg}");
+    }
 
     // ── #463 logic-bearing exact-anchor ordering ─────────────────────────────
 
@@ -3481,11 +3987,50 @@ mod tests {
     }
 
     #[test]
-    fn ws4_inert_without_a_rerank_score() {
-        // No cross-encoder signal (model absent / g1_bypass skip / over budget) → the
-        // rescue reads no relevance evidence and leaves the verdict untouched.
+    fn contentless_query_abstains_without_a_reranker_822() {
+        // #822 follow-up: "the of and is" tokenizes to zero content tokens, so
+        // `coverage` takes its neutral 0.5 fallback and the lexical lattice returned
+        // Weak on a query with no lexical evidence at all. With no rerank score to
+        // judge on instead, abstain.
+        assert_eq!(
+            contentless_query_confidence(Confidence::Weak, None, false),
+            Confidence::None,
+        );
+        // A query WITH content tokens is untouched, however short: `PPR`, `fn` and
+        // `knapsack` all keep one content token and must keep their verdict.
+        assert_eq!(
+            contentless_query_confidence(Confidence::Strong, None, true),
+            Confidence::Strong,
+        );
+        // The reranked path is left exactly as it was: the cross-encoder judges the
+        // raw query string itself and already abstains on these.
+        assert_eq!(
+            contentless_query_confidence(Confidence::Weak, Some(0.9), false),
+            Confidence::Weak,
+        );
+    }
+
+    #[test]
+    fn ws4_rescues_an_exact_anchor_with_no_reranker_822() {
+        // #822: with no cross-encoder backend the score is `None` because nothing was
+        // ever computed, not because the model judged the query irrelevant. Gating on
+        // it made `ask "MatchSource"` abstain on a symbol `references` resolves three
+        // definitions for. A missing score gates nothing, so a grounded exact anchor
+        // rescues on the lexical evidence alone.
         assert_eq!(
             anchor_rescued_confidence(Confidence::None, false, None, true, true, 0.15),
+            Confidence::Weak,
+        );
+        // ...but a missing score is NOT a licence to ground an unanchored query: the
+        // salad/no-anchor case still abstains with no reranker present.
+        assert_eq!(
+            anchor_rescued_confidence(Confidence::None, false, None, false, true, 0.15),
+            Confidence::None,
+        );
+        // ...nor an all-generic query with no coverage (`get map handle`), scored or
+        // not: RFC-022 D5 still holds on both branches.
+        assert_eq!(
+            anchor_rescued_confidence(Confidence::None, false, None, true, false, 0.15),
             Confidence::None,
         );
     }
@@ -3539,6 +4084,64 @@ mod tests {
             top_node: node,
             anchors_emitted: 0,
         }
+    }
+
+    /// #1114: a member is owned by the type the query names by a compound
+    /// identifier; a type named by a plain word does not pull in members.
+    #[test]
+    fn is_member_of_named_type_matches_the_owner_only() {
+        let terms = [
+            rt("fields", 16, 0.69, None),
+            rt("ModelCallRecord", 101, 0.5, None),
+        ];
+        let n = |sig: &str| anchor_node("field", sig, 1, 1);
+        assert!(is_member_of_named_type(
+            &n("field:ModelCallRecord.model"),
+            &terms
+        ));
+        assert!(is_member_of_named_type(
+            &n("method:a.ModelCallRecord.new"),
+            &terms
+        ));
+        assert!(!is_member_of_named_type(
+            &n("field:ModelCallFields.cost"),
+            &terms
+        ));
+        assert!(!is_member_of_named_type(
+            &n("struct:ModelCallRecord"),
+            &terms
+        ));
+        let plain = [rt("record", 9, 0.7, None)];
+        assert!(!is_member_of_named_type(&n("field:record.model"), &plain));
+    }
+
+    /// #1114: `what fields does ModelCallRecord have` must not show
+    /// `ModelCallFields.cost` as an exact match; with no compound token in the
+    /// query, a segment match stays exact.
+    #[test]
+    fn names_a_query_term_drops_segment_matches_only_beside_a_named_symbol() {
+        let terms = [
+            rt("fields", 16, 0.69, None),
+            rt("ModelCallRecord", 101, 0.5, None),
+        ];
+        let n = |sig: &str| anchor_node("field", sig, 1, 1);
+        assert!(!names_a_query_term(
+            &n("field:ModelCallFields.cost"),
+            &terms
+        ));
+        assert!(names_a_query_term(&n("struct:ModelCallRecord"), &terms));
+        assert!(names_a_query_term(
+            &n("use:kestrel_types::ModelCallRecord"),
+            &terms
+        ));
+        assert!(names_a_query_term(
+            &n("field:ModelCallRecord.model"),
+            &terms
+        ));
+        assert!(names_a_query_term(&n("struct:Fields"), &terms));
+        let plain = [rt("fields", 16, 0.69, None), rt("cost", 9, 0.7, None)];
+        assert!(names_a_query_term(&n("field:ModelCallFields.cost"), &plain));
+        assert!(names_a_query_term(&n("interface:ModelCallFields"), &plain));
     }
 
     #[test]
@@ -3826,6 +4429,74 @@ mod tests {
         for norm in [0.05f32, 0.5, 1.0] {
             assert!(scope_gate_drops(true, false, norm, 2.0));
         }
+    }
+
+    /// The stemmer must reach the measured misses and nothing looser. Each
+    /// accepted case is a real query form whose symbol exists under another
+    /// inflection; each rejection is a shape that would have widened the gate.
+    #[test]
+    fn inflectional_stem_covers_regular_suffixes_only() {
+        // The measured misses.
+        assert_eq!(inflectional_stem("grouped").as_deref(), Some("group"));
+        assert_eq!(inflectional_stem("grouping").as_deref(), Some("group"));
+        assert_eq!(inflectional_stem("queries").as_deref(), Some("query"));
+        assert_eq!(inflectional_stem("specified").as_deref(), Some("specify"));
+        assert_eq!(inflectional_stem("callers").as_deref(), Some("caller"));
+        assert_eq!(inflectional_stem("matches").as_deref(), Some("match"));
+
+        // No recognised suffix: unchanged tokens must never be rewritten.
+        assert_eq!(inflectional_stem("group"), None);
+        assert_eq!(inflectional_stem("parser"), None);
+
+        // `-es` only after a sibilant. `names` is `name` + `s`, and taking the
+        // `-es` arm would yield `nam`.
+        assert_eq!(inflectional_stem("names").as_deref(), Some("name"));
+
+        // `-ss` is not a plural.
+        assert_eq!(inflectional_stem("address"), None);
+        assert_eq!(inflectional_stem("process"), None);
+
+        // Short input, and a stem that would fall under the length floor.
+        // `tries` -> `try` is a correct stem but only 3 characters, and a
+        // fragment that short is exactly what the floor is there to reject.
+        assert_eq!(inflectional_stem("used"), None);
+        assert_eq!(inflectional_stem("tries"), None);
+        assert_eq!(inflectional_stem("cars"), None);
+
+        // Non-alphabetic tokens are identifiers, not English words.
+        assert_eq!(inflectional_stem("get_callers"), None);
+        assert_eq!(inflectional_stem("node_ids"), None);
+    }
+
+    /// The `-es`, `-ed` and `-ing` arms all strip their suffix whole, so a word
+    /// whose real stem ends in `e` loses it and the chain cannot fall through.
+    #[test]
+    fn restoring_e_recovers_the_stem_a_whole_suffix_arm_ate() {
+        for (word, shadowed, real) in [
+            ("responses", "respons", "response"),
+            ("caches", "cach", "cache"),
+            ("databases", "databas", "database"),
+            ("releases", "releas", "release"),
+            ("cached", "cach", "cache"),
+            ("parsed", "pars", "parse"),
+            ("stored", "stor", "store"),
+            ("merged", "merg", "merge"),
+            ("encoded", "encod", "encode"),
+            ("parsing", "pars", "parse"),
+            ("routing", "rout", "route"),
+        ] {
+            assert_eq!(inflectional_stem(word).as_deref(), Some(shadowed));
+            assert_eq!(
+                inflectional_stem_restoring_e(word, shadowed).as_deref(),
+                Some(real)
+            );
+        }
+
+        // `queries` takes the `-ies` arm, which rewrites to `y` rather than
+        // stripping, so its stem is not one of the three bases.
+        assert_eq!(inflectional_stem_restoring_e("queries", "query"), None);
+        // `names` takes the `-s` arm, which leaves the `e` in place.
+        assert_eq!(inflectional_stem_restoring_e("names", "name"), None);
     }
 
     #[test]
@@ -5665,6 +6336,340 @@ mod tests {
         );
     }
 
+    /// #1115: the reranker's top pick may be a member of the named type
+    /// (`when is a StoreError returned` scored `StoreError.Sqlite` highest),
+    /// never a different type that only shares a word.
+    #[test]
+    fn a_member_of_the_named_type_counts_as_naming_it() {
+        assert!(is_member_of("variant:StoreError.Sqlite", "enum:StoreError"));
+        assert!(is_member_of("field:AgentSpec.role", "struct:AgentSpec"));
+        // #1160 review: the owner is the segment before the last `.`.
+        assert!(is_member_of(
+            "method:a.ModelCallRecord.new",
+            "struct:ModelCallRecord"
+        ));
+        assert!(is_member_of("field:Outer.Inner.x", "struct:Inner"));
+        assert!(!is_member_of("field:Outer.Inner.x", "struct:Outer"));
+        assert!(!is_member_of(
+            "method:ClaudeCodeAdapter.user",
+            "enum:EventKind"
+        ));
+        assert!(!is_member_of("struct:StoreError", "enum:StoreError"));
+        assert!(!is_member_of(
+            "variant:StoreErrorKind.Io",
+            "enum:StoreError"
+        ));
+    }
+
+    /// `ask CoreNode` abstained: `CoreNode` exists only as `Node as CoreNode`,
+    /// and parsers index the original name, so no token resolved. `references`
+    /// already follows the alias; the seed set must too.
+    #[test]
+    fn build_seed_set_anchors_the_original_of_an_import_alias() {
+        use travsr_core::{Node, VName};
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(args)
+                .status()
+                .unwrap()
+        };
+        git(&["init", "-q"]);
+        std::fs::create_dir_all(repo.path().join("travsr-mcp/src")).unwrap();
+        std::fs::write(
+            repo.path().join("travsr-mcp/src/seed.rs"),
+            "use travsr_core::{Node as CoreNode, NodeId};\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        store
+            .set_meta("repo_root", &repo.path().to_string_lossy())
+            .unwrap();
+
+        let path = "travsr-core/src/lib.rs";
+        let ty = Node::new(
+            VName::new("corpus", "", path, "rust", "struct:Node"),
+            "struct",
+        );
+        let imp = Node::new(VName::new("corpus", "", path, "rust", "impl:Node"), "impl");
+        store.put_node(&ty).unwrap();
+        store.put_node(&imp).unwrap();
+        // The original name is common, as `Node` is in travsr (~700 symbols), so
+        // measured by it the alias read as generic and abstained.
+        for i in 0..400 {
+            let sig = format!("fn:node_helper_{i}");
+            store
+                .put_node(&Node::new(
+                    VName::new("corpus", "", "other/src/lib.rs", "rust", &sig),
+                    "function",
+                ))
+                .unwrap();
+        }
+
+        let seed_set = build_seed_set(
+            &store,
+            "CoreNode",
+            &travsr_retrieval::OpenFilter,
+            vec![],
+            &HashMap::new(),
+            None,
+        );
+
+        assert_eq!(
+            seed_set.terms[0].top_node,
+            Some(ty.id),
+            "{:?}",
+            seed_set.terms
+        );
+        assert!(seed_set.seeds.iter().any(|s| s.node == ty.id));
+        assert_ne!(
+            seed_set.confidence,
+            Confidence::None,
+            "{:?}",
+            seed_set.terms
+        );
+    }
+
+    /// #1154: `ask skeleton_for_node_inner` abstained. The alias is one edit
+    /// from its original, so the typo correction claimed it first and measured
+    /// it by the original's frequency (generic), and the alias lookup never ran.
+    #[test]
+    fn build_seed_set_prefers_an_import_alias_over_a_typo_correction() {
+        use travsr_core::{Node, VName};
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(args)
+                .status()
+                .unwrap()
+        };
+        git(&["init", "-q"]);
+        std::fs::create_dir_all(repo.path().join("travsr-mcp/src")).unwrap();
+        std::fs::write(
+            repo.path().join("travsr-mcp/src/tools.rs"),
+            "use travsr_analysis::skeleton::skeleton_for_node as skeleton_for_node_inner;\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        store
+            .set_meta("repo_root", &repo.path().to_string_lossy())
+            .unwrap();
+
+        let path = "travsr-analysis/src/skeleton.rs";
+        let def = Node::new(
+            VName::new("corpus", "", path, "rust", "fn:skeleton_for_node"),
+            "function",
+        );
+        store.put_node(&def).unwrap();
+        // The aliasing file's import, as the Rust parser records it: under the
+        // original name, which is what scopes the alias search.
+        store
+            .put_node(&Node::new(
+                VName::new(
+                    "corpus",
+                    "",
+                    "travsr-mcp/src/tools.rs",
+                    "rust",
+                    "use:travsr_analysis::skeleton::skeleton_for_node",
+                ),
+                "import",
+            ))
+            .unwrap();
+        // Each segment of the original is common, as in travsr (freq 180), so
+        // measured by it the alias read as generic. No helper is a closer typo
+        // match than the original, so the correction is unique and fires.
+        for i in 0..400 {
+            for seg in ["skeleton", "for", "node"] {
+                let sig = format!("fn:{seg}_part_{i}");
+                store
+                    .put_node(&Node::new(
+                        VName::new("corpus", "", "other/src/lib.rs", "rust", &sig),
+                        "function",
+                    ))
+                    .unwrap();
+            }
+        }
+
+        let seed_set = build_seed_set(
+            &store,
+            "skeleton_for_node_inner",
+            &travsr_retrieval::OpenFilter,
+            vec![],
+            &HashMap::new(),
+            None,
+        );
+
+        assert_eq!(
+            seed_set.terms[0].top_node,
+            Some(def.id),
+            "{:?}",
+            seed_set.terms
+        );
+        assert_ne!(
+            seed_set.confidence,
+            Confidence::None,
+            "{:?}",
+            seed_set.terms
+        );
+    }
+
+    /// #1156: `ask stdio_tools_list` never tried the alias: a test named
+    /// `stdio_tools_list_contains_synonym_tools` contains the token, which
+    /// counted as a name match although no symbol is named `stdio_tools_list`.
+    #[test]
+    fn build_seed_set_tries_an_alias_when_only_a_longer_name_contains_it() {
+        use travsr_core::{Node, VName};
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        for args in [&["init", "-q"][..], &["add", "."][..]] {
+            std::fs::create_dir_all(repo.path().join("travsr-mcp/src")).unwrap();
+            std::fs::write(
+                repo.path().join("travsr-mcp/src/lib.rs"),
+                "pub use server::{tools_list as stdio_tools_list, tools_list_global};\n",
+            )
+            .unwrap();
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(args)
+                .status()
+                .unwrap();
+        }
+        store
+            .set_meta("repo_root", &repo.path().to_string_lossy())
+            .unwrap();
+        let def = Node::new(
+            VName::new(
+                "corpus",
+                "",
+                "travsr-mcp/src/server.rs",
+                "rust",
+                "fn:tools_list",
+            ),
+            "function",
+        );
+        let longer = Node::new(
+            VName::new(
+                "corpus",
+                "",
+                "travsr-mcp/tests/conformance.rs",
+                "rust",
+                "fn:stdio_tools_list_contains_synonym_tools",
+            ),
+            "function",
+        );
+        store.put_node(&def).unwrap();
+        store.put_node(&longer).unwrap();
+
+        let seed_set = build_seed_set(
+            &store,
+            "stdio_tools_list",
+            &travsr_retrieval::OpenFilter,
+            vec![],
+            &HashMap::new(),
+            None,
+        );
+
+        assert_eq!(
+            seed_set.terms[0].top_node,
+            Some(def.id),
+            "{:?}",
+            seed_set.terms
+        );
+    }
+
+    /// #1156 review: a plain word with name matches does not pay for the alias
+    /// git grep, so `use x::flush as sanitize` does not displace
+    /// `fn:sanitize_row` for `ask sanitize`.
+    #[test]
+    fn build_seed_set_keeps_name_matches_for_a_plain_word() {
+        use travsr_core::{Node, VName};
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("lib.rs"), "use x::flush as sanitize;\n").unwrap();
+        for args in [&["init", "-q"][..], &["add", "."][..]] {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo.path())
+                .args(args)
+                .status()
+                .unwrap();
+        }
+        store
+            .set_meta("repo_root", &repo.path().to_string_lossy())
+            .unwrap();
+        let node = |path: &str, sig: &str| {
+            Node::new(VName::new("corpus", "", path, "rust", sig), "function")
+        };
+        let flush = node("x/src/lib.rs", "fn:flush");
+        let longer = node("row/src/lib.rs", "fn:sanitize_row");
+        store.put_node(&flush).unwrap();
+        store.put_node(&longer).unwrap();
+
+        let seed_set = build_seed_set(
+            &store,
+            "sanitize",
+            &travsr_retrieval::OpenFilter,
+            vec![],
+            &HashMap::new(),
+            None,
+        );
+
+        assert_ne!(
+            seed_set.terms[0].top_node,
+            Some(flush.id),
+            "{:?}",
+            seed_set.terms
+        );
+    }
+
+    /// `ask Node` never seeded `struct:Node`: in-src test helpers named `node`
+    /// (functions, so reordered ahead of the struct) filled the anchor slots
+    /// and were then all dropped as anchor noise.
+    #[test]
+    fn build_seed_set_type_not_starved_by_test_helper_noise() {
+        use travsr_core::{Node, TestRole, VName};
+        let mut store = SqliteStore::open_in_memory().unwrap();
+
+        let target = Node::new(
+            VName::new("corpus", "", "core/src/lib.rs", "rust", "struct:Node"),
+            "struct",
+        );
+        store.put_node(&target).unwrap();
+        for path in ["a/src/lib.rs", "b/src/lib.rs", "c/src/lib.rs"] {
+            let mut helper = Node::new(
+                VName::new("corpus", "", path, "rust", "fn:node"),
+                "function",
+            );
+            helper.test_role = TestRole::Support;
+            store.put_node(&helper).unwrap();
+        }
+
+        let seed_set = build_seed_set(
+            &store,
+            "Node",
+            &travsr_retrieval::OpenFilter,
+            vec![],
+            &HashMap::new(),
+            None,
+        );
+
+        // The struct is the only non-noise candidate, so one emitted anchor is it.
+        // Asserted on the anchor stage: in this tiny store the lexical leg seeds
+        // the struct anyway, which it does not on the real repo.
+        assert_eq!(
+            seed_set.terms[0].anchors_emitted, 1,
+            "`struct:Node` must anchor and not be starved by test-helper \
+             `fn:node` noise"
+        );
+    }
+
     /// Regression test for a second, related repro found live: "give me data
     /// about daemon" abstained even though "daemon" alone resolves cleanly
     /// to real, well-connected content. Root cause: `anchor_raw` fed
@@ -6073,6 +7078,107 @@ mod tests {
         );
     }
 
+    /// #822 review: RFC-022 D5 must stay closed on the no-reranker branch.
+    ///
+    /// The first cut of the #822 widening was
+    /// `terms.iter().all(|t| t.resolved)`. `resolved` is `!boundary_matched
+    /// .is_empty()`, computed before the IDF cut, so every content token of an
+    /// all-generic query sets it: `coverage_ok` went true with `n_resolved ==
+    /// 0` and the WS4 rescue grounded a query with zero grounded coverage.
+    /// Measured on this repo with `TRAVSR_NO_RERANK=1`, that flipped `name path
+    /// kind`, `line kind path name` and `file path line` from ABSTAIN to
+    /// GROUNDED.
+    ///
+    /// This asserts the COMPUTED `coverage_ok` that `build_seed_set` puts on
+    /// the `SeedSet`, not a literal handed to `anchor_rescued_confidence`, so
+    /// it guards the call site the regression lived at. The three tokens are
+    /// made genuinely generic the way a real corpus makes them: ~60 bearers
+    /// each against the `n_total` floor of 1 000 puts `idf_w` near 0.40, inside
+    /// `[anchor_emit_cut 0.15, idf_coverage_min 0.55)` - specific enough to emit
+    /// an anchor, too generic to count toward coverage. `TRAVSR_NO_RERANK` is
+    /// the documented escape hatch for the no-reranker case (`score_fn` is the
+    /// KNN leg, not the cross-encoder), and it is set under
+    /// [`crate::rerank::RERANK_ENV_LOCK`]: `rerank.rs`'s own tests
+    /// `remove_var` that same variable, both modules compile into one test
+    /// binary, and `reranker()` reads it live on every call, so an unlocked
+    /// `set_var` here races them on any machine with a model installed.
+    #[test]
+    fn all_generic_multi_token_query_keeps_coverage_ok_false_822() {
+        use travsr_core::{Node, VName};
+        let _guard = crate::rerank::RERANK_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::env::set_var("TRAVSR_NO_RERANK", "1");
+        let mut store = SqliteStore::open_in_memory().unwrap();
+
+        for tok in ["get", "map", "handle"] {
+            for i in 0..60 {
+                let node = Node::new(
+                    VName::new(
+                        "corpus",
+                        "",
+                        format!("crates/travsr-demo/src/{tok}_{i}.rs"),
+                        "rust",
+                        format!("fn:{tok}_payload_{i}"),
+                    ),
+                    "function",
+                );
+                store.put_node(&node).unwrap();
+            }
+        }
+
+        let seed_set = build_seed_set(
+            &store,
+            "get map handle",
+            &travsr_retrieval::OpenFilter,
+            vec![],
+            &HashMap::new(),
+            None,
+        );
+
+        // Preconditions: this is the over-rescue shape, not a query that simply
+        // failed to anchor. Every token resolved, an anchor was emitted, and no
+        // token cleared the coverage bar.
+        assert!(
+            seed_set.terms.len() > 1 && seed_set.terms.iter().all(|t| t.resolved),
+            "setup: every content token must resolve, terms: {:?}",
+            seed_set
+                .terms
+                .iter()
+                .map(|t| (&t.token, t.idf_w, t.resolved))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            seed_set.exact_anchor_present,
+            "setup: an exact anchor must be emitted, or the rescue is gated \
+             by `exact_anchor_present` instead and this proves nothing"
+        );
+        assert_eq!(
+            seed_set.n_resolved_gated,
+            0,
+            "setup: no token may clear idf_coverage_min, terms: {:?}",
+            seed_set
+                .terms
+                .iter()
+                .map(|t| (&t.token, t.idf_w))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            seed_set.max_rerank_score.is_none(),
+            "setup: this is the no-reranker branch"
+        );
+
+        assert!(
+            !seed_set.coverage_ok,
+            "all-generic multi-token query must keep coverage_ok false (RFC-022 D5)"
+        );
+        assert!(
+            !seed_set.anchor_rescued,
+            "and therefore must not be anchor-rescued"
+        );
+        std::env::remove_var("TRAVSR_NO_RERANK");
+    }
+
     /// Found via CI (not local dev, where an installed embed backend masked
     /// it): an exact camelCase symbol name typed verbatim as a query — e.g.
     /// `travsr ask "isPrime"` against a fresh repo with no embed model
@@ -6457,7 +7563,13 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let env = DocsConfigEnv::new();
         let hook: DocKnnFn<'_> = &|_q, _k| vec![(NodeId(1), 0.9)];
-        assert!(!doc_lane_candidates(&env.store, "query", Some(hook)).is_empty());
+        assert!(!doc_lane_candidates(
+            &env.store,
+            "query",
+            &travsr_retrieval::OpenFilter,
+            Some(hook)
+        )
+        .is_empty());
     }
 
     /// docs.enabled=false must return no doc results regardless of what the
@@ -6471,7 +7583,13 @@ mod tests {
         let env = DocsConfigEnv::new();
         env.set_repo("docs.enabled", "false");
         let hook: DocKnnFn<'_> = &|_q, _k| vec![(NodeId(1), 0.9)];
-        assert!(doc_lane_candidates(&env.store, "query", Some(hook)).is_empty());
+        assert!(doc_lane_candidates(
+            &env.store,
+            "query",
+            &travsr_retrieval::OpenFilter,
+            Some(hook)
+        )
+        .is_empty());
     }
 
     #[test]
@@ -6481,7 +7599,10 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let env = DocsConfigEnv::new();
         std::env::set_var("TRAVSR_DOCS_ENABLED", "1");
-        assert!(doc_lane_candidates(&env.store, "query", None).is_empty());
+        assert!(
+            doc_lane_candidates(&env.store, "query", &travsr_retrieval::OpenFilter, None)
+                .is_empty()
+        );
         std::env::remove_var("TRAVSR_DOCS_ENABLED");
     }
 
@@ -6505,7 +7626,12 @@ mod tests {
                 (NodeId(4), 0.70),
             ]
         };
-        let hits = doc_lane_candidates(&env.store, "query", Some(hook));
+        let hits = doc_lane_candidates(
+            &env.store,
+            "query",
+            &travsr_retrieval::OpenFilter,
+            Some(hook),
+        );
         assert_eq!(
             hits,
             vec![
@@ -6620,6 +7746,65 @@ mod tests {
     /// The content-token normalization is actually applied at the KNN
     /// boundary, not merely available as a helper — captures the text the
     /// hook receives.
+    fn doc_chunk_in_corpus(corpus: &str, path: &str, sig: &str) -> CoreNode {
+        CoreNode::new(
+            travsr_core::VName::new(corpus, "", path, "markdown", sig),
+            "doc-chunk",
+        )
+        .with_line(1)
+        .with_end_line(9)
+    }
+
+    /// #525 item 2: a candidate the caller's scope denies must not survive the
+    /// pool, so no later stage (rerank, render, budget carve) can observe it.
+    #[test]
+    fn doc_lane_candidates_drops_candidates_the_filter_denies() {
+        let _guard = DOCS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut env = DocsConfigEnv::new();
+        std::env::set_var("TRAVSR_DOCS_ENABLED", "1");
+
+        let allowed = doc_chunk_in_corpus("public", "docs/public.md", "doc:setup");
+        let denied = doc_chunk_in_corpus("internal", "docs/internal.md", "doc:oncall");
+        env.store.put_node(&allowed).expect("put allowed");
+        env.store.put_node(&denied).expect("put denied");
+        let (allowed_id, denied_id) = (allowed.id, denied.id);
+
+        let hook: DocKnnFn<'_> = &|_q, _k| vec![(denied_id, 0.99), (allowed_id, 0.42)];
+        let hits = doc_lane_candidates(
+            &env.store,
+            "query",
+            &travsr_retrieval::RbacFilter::new(["public"]),
+            Some(hook),
+        );
+
+        std::env::remove_var("TRAVSR_DOCS_ENABLED");
+        assert_eq!(hits, vec![(allowed_id, 0.42)]);
+    }
+
+    /// A candidate the store cannot resolve has an unknown corpus, which every
+    /// filter must treat as a denial (`EdgeFilter::allow`'s fail-closed rule).
+    #[test]
+    fn doc_lane_candidates_denies_a_candidate_missing_from_the_store() {
+        let _guard = DOCS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let env = DocsConfigEnv::new();
+        std::env::set_var("TRAVSR_DOCS_ENABLED", "1");
+
+        let hook: DocKnnFn<'_> = &|_q, _k| vec![(NodeId(7), 0.9)];
+        let hits = doc_lane_candidates(
+            &env.store,
+            "query",
+            &travsr_retrieval::RbacFilter::new(["public"]),
+            Some(hook),
+        );
+
+        std::env::remove_var("TRAVSR_DOCS_ENABLED");
+        assert!(hits.is_empty());
+    }
+
     #[test]
     fn doc_lane_candidates_sends_the_content_token_query_to_knn() {
         let _guard = DOCS_ENV_LOCK
@@ -6634,7 +7819,7 @@ mod tests {
             vec![]
         };
         let raw = "how does the knapsack enforce the token budget?";
-        let _ = doc_lane_candidates(&env.store, raw, Some(hook));
+        let _ = doc_lane_candidates(&env.store, raw, &travsr_retrieval::OpenFilter, Some(hook));
 
         let sent = seen.lock().unwrap().clone();
         assert_eq!(

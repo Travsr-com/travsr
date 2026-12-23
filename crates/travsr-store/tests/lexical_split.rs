@@ -87,6 +87,7 @@ fn reindex_replace_retracts_and_repopulates_fts_words() {
             std::slice::from_ref(&new),
             &[],
             "newhash",
+            None,
         )
         .unwrap();
 
@@ -182,6 +183,7 @@ fn bulk_init_path_populates_fts_words_and_is_noise() {
         new_hash: "h1".to_string(),
         nodes: vec![n.clone()],
         edges: vec![],
+        source: None,
     }];
     store.write_file_graphs_batch(&batch, true).unwrap();
     store.flush_staging_to_production().unwrap();
@@ -337,6 +339,29 @@ fn symbol_frequency_short_token_counts_qualified_members_as_generic() {
     // 40 members + the class, all named exactly `id` at their leaf: measured, not
     // fabricated as 1. Far above any rare-anchor bar, so it grounds nothing.
     assert_eq!(store.symbol_frequency("id").unwrap(), Some(41));
+}
+
+#[test]
+fn symbol_frequency_short_token_counts_scip_member_leaf() {
+    // #1052: the rank CASE scores a scip `Type#member` signature as a real name
+    // match on its trailing `#member`, so exact_leaf_name_count (the short-token
+    // frequency fallback that grounds name specificity for seed selection) must
+    // count the `#`-qualified leaf too. Without the `'%#' || tok` clause a
+    // common scip member read as rare (Some(1)) and wrongly anchored seed
+    // selection -- the exact inversion the fallback exists to prevent.
+    let mut store = open();
+    for i in 0..40 {
+        store
+            .put_node(&node(
+                &format!("pkg/widget_{i}.ts"),
+                &format!("scip:Widget{i}#id"),
+                "method",
+            ))
+            .unwrap();
+    }
+    // 40 scip members, all named exactly `id` at their `#`-leaf: counted, so the
+    // short token reads as generic rather than a fabricated rare anchor.
+    assert_eq!(store.symbol_frequency("id").unwrap(), Some(40));
 }
 
 #[test]

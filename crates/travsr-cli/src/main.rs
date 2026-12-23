@@ -14,9 +14,12 @@ mod faq;
 mod fsck;
 mod git_bounded;
 mod graph;
+mod guard;
 mod index;
 mod init;
 mod install;
+mod invariants;
+mod jsonc;
 mod lang;
 mod logo;
 mod pattern;
@@ -29,6 +32,8 @@ mod serve;
 mod sidecar_health;
 mod status;
 mod synonym;
+mod ui;
+mod workspace;
 
 use anyhow::{Context as _, Result};
 use clap::{CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
@@ -58,15 +63,12 @@ enum Command {
         /// Number of parallel parse workers (default: available CPU cores).
         #[arg(long, value_name = "N")]
         jobs: Option<usize>,
-        /// Build full cross-file analysis (call edges) synchronously before returning.
-        /// By default it runs in the background via the daemon.
-        /// Use this in CI or scripts that query call edges immediately after init.
-        #[arg(long)]
+        /// No effect: init always traces calls before returning. Kept so
+        /// existing scripts and the VS Code extension keep working.
+        #[arg(long, hide = true)]
         semantic: bool,
         /// Force a full rebuild, bypassing the incremental "up to date" skip.
-        /// Re-parses every file even when nothing changed on disk — use it after
-        /// changing a flag that affects semantic output (e.g. --allow-unsandboxed-lsif)
-        /// which the per-file change detection does not otherwise pick up.
+        /// Re-parses every file even when nothing changed on disk.
         #[arg(long, visible_alias = "rebuild")]
         force: bool,
         /// Allow rust-analyzer to run without OS sandboxing (bubblewrap on Linux,
@@ -76,12 +78,55 @@ enum Command {
         ///
         /// Only set this when you fully trust the repository being indexed.
         /// This flag cannot be set by repository contents (.env, Cargo.toml,
-        /// tsconfig, etc.) — it must be an explicit, per-invocation decision.
-        #[arg(long, visible_alias = "allow-unsandboxed")]
+        /// tsconfig, etc.). It is remembered in ~/.travsr/lang.toml, so later
+        /// runs and background updates keep Rust's full analysis.
+        #[arg(long, alias = "allow-unsandboxed", hide = true)]
         allow_unsandboxed_lsif: bool,
         /// Skip auto-detecting AI coding tools and wiring them to Travsr.
         #[arg(long)]
         no_connect: bool,
+        /// Install the Claude Code PreToolUse guard, which intercepts Grep,
+        /// Glob, Read and shell grep/rg/find/ag/ack/`ls -R` and points the
+        /// agent at the Travsr call that answers the same question.
+        ///
+        /// `--guard` is advisory: it never blocks, it attaches the replacement
+        /// call. `--guard=strict` denies a read the graph can answer, naming
+        /// the call that replaces it, and allows everything else.
+        ///
+        /// Off unless asked for. The level is stored in .travsr/config.toml;
+        /// TRAVSR_GUARD=off turns it off for one command, and
+        /// `travsr connect --remove` takes the hook back out.
+        ///
+        /// Claude Code only: no other host has a pre-tool contract to hook.
+        #[arg(
+            long,
+            value_name = "MODE",
+            // The guard is installed by the connect pass, so `--no-connect`
+            // would silently discard it. An error beats a flag that does
+            // nothing.
+            conflicts_with = "no_connect",
+            num_args = 0..=1,
+            // `--guard=strict`, or a bare `--guard`. Requiring the `=` is what
+            // keeps `travsr connect --guard --print` from reading `--print`
+            // as the level.
+            require_equals = true,
+            default_missing_value = "advisory",
+            value_enum
+        )]
+        guard: Option<guard::GuardMode>,
+        /// Index this directory instead of the current one, as if run from
+        /// there. With --json, the summary's `repo` is the key to pass as
+        /// `repo` to MCP tools later.
+        #[arg(long, value_name = "DIR")]
+        path: Option<PathBuf>,
+        /// In a folder of git repos (a workspace), initialize them without
+        /// asking first.
+        #[arg(long)]
+        yes: bool,
+        /// In a folder of git repos (a workspace), list the repos that would be
+        /// initialized and stop.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Detect AI coding tools and wire them to the Travsr MCP server + rules.
     Connect {
@@ -91,6 +136,11 @@ enum Command {
         /// Show what would change without writing anything.
         #[arg(long)]
         print: bool,
+        /// With --print: list the AI tools found as JSON, each with whether it
+        /// connects by itself (`automatic`) or needs a step of your own
+        /// (`one_step`).
+        #[arg(long, requires = "print")]
+        json: bool,
         /// Remove previously generated Travsr config.
         #[arg(long)]
         remove: bool,
@@ -107,6 +157,48 @@ enum Command {
         /// nudged toward the graph rather than left to choose.
         #[arg(long)]
         rules: bool,
+        /// Install the Claude Code PreToolUse guard at this level: `--guard`
+        /// for advisory (never blocks, names the Travsr call the agent should
+        /// have made) or `--guard=strict` to deny reads the graph can answer.
+        ///
+        /// The level is stored in .travsr/config.toml, so `travsr guard` and
+        /// the installed hook always agree on it. `--remove` takes both back
+        /// out; TRAVSR_GUARD=off is the per-command escape hatch.
+        #[arg(
+            long,
+            value_name = "MODE",
+            num_args = 0..=1,
+            // `--guard=strict`, or a bare `--guard`. Requiring the `=` is what
+            // keeps `travsr connect --guard --print` from reading `--print`
+            // as the level.
+            require_equals = true,
+            default_missing_value = "advisory",
+            value_enum
+        )]
+        guard: Option<guard::GuardMode>,
+    },
+    /// Claude Code PreToolUse hook handler: reads a hook payload on stdin and
+    /// writes a permission decision on stdout.
+    ///
+    /// Not meant to be run by hand. `travsr init --guard` registers it in
+    /// .claude/settings.json; it then runs on every Grep, Glob, Read and Bash
+    /// call and, depending on `guard.mode`, either attaches the Travsr call
+    /// that answers the same question (advisory) or denies the read and names
+    /// it (strict). It never blocks a call it cannot replace: a missing, stale
+    /// or unreadable index, an unrecognised command, its own failure or a
+    /// missed deadline all let the call through.
+    ///
+    /// TRAVSR_GUARD=off disables it for one command.
+    Guard {
+        /// Print, on stderr, the one-line reason behind the decision.
+        ///
+        /// "The guard is installed and nothing is blocked" has a dozen
+        /// causes that look identical from outside: the mode is off, the
+        /// index is stale, the symbol is unknown, the command was not
+        /// recognised. This says which. stdout is unchanged, so it is safe
+        /// to leave on in a hook.
+        #[arg(long)]
+        explain: bool,
     },
     /// Start the Travsr daemon (git hook + file watcher + MCP server).
     Daemon {
@@ -121,6 +213,10 @@ enum Command {
         /// Serve all globally registered repos from ~/.travsr/registry.json.
         #[arg(long)]
         global: bool,
+        /// Serve the repos of the workspace `travsr init` made in this folder,
+        /// like --global but limited to them.
+        #[arg(long, value_name = "DIR", conflicts_with_all = ["global", "db"])]
+        workspace: Option<std::path::PathBuf>,
         /// Path to a specific graph.db file. Overrides automatic discovery from cwd.
         #[arg(long)]
         db: Option<std::path::PathBuf>,
@@ -137,8 +233,17 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Manage a collection of repositories across local directories.
+    Workspace {
+        #[command(subcommand)]
+        action: workspace::WorkspaceAction,
+    },
     /// Print index and graph status.
-    Status,
+    Status {
+        /// Also print each language's diagnostics, measurements and tool versions.
+        #[arg(long)]
+        verbose: bool,
+    },
     /// Ask a natural-language question about the codebase (graph-grounded
     /// retrieval). Also accepts a bare symbol name.
     Ask {
@@ -202,6 +307,9 @@ enum Command {
         /// Treat pattern as a literal string instead of a regular expression.
         #[arg(long)]
         fixed: bool,
+        /// Show this many source lines after each match (git grep -A), capped at 10.
+        #[arg(long, short = 'A', default_value_t = 0)]
+        context: u32,
         /// Output format: text (default) or json.
         #[arg(long, value_enum, default_value = "text")]
         format: pattern::OutputFormat,
@@ -224,8 +332,23 @@ enum Command {
         alias = "get-graph-json"
     )]
     Graph {
+        /// Query all registered repositories as one graph.
+        #[arg(long, conflicts_with = "workspace")]
+        global: bool,
+        /// Query repositories in this workspace.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
         /// Symbol or file name to start from. Mutually exclusive with --all.
         query: Option<String>,
+        /// Inspect evidence for a directed repository connection (source and target selectors).
+        #[arg(long, num_args = 2, conflicts_with_all = ["query", "all", "path"])]
+        connection: Option<Vec<String>>,
+        /// Offset into repository connection occurrences.
+        #[arg(long, requires = "connection", default_value = "0")]
+        offset: usize,
+        /// Maximum repository connection occurrences returned per page.
+        #[arg(long, requires = "connection", default_value = "100")]
+        limit: usize,
         /// Path hint to resolve ambiguity: a filename, relative path, directory,
         /// or path fragment (e.g. ppr.rs, crates/travsr-retrieval, retrieval).
         #[arg(long)]
@@ -294,6 +417,34 @@ enum Command {
         #[arg(long)]
         tenants_dir: std::path::PathBuf,
     },
+    /// Browse the code graph in a web browser: repo status, the repo map and
+    /// symbol graph, callers, dependencies, blast radius, the context agents
+    /// get, and the read-only CLI commands. Its action buttons (daemon,
+    /// reindex, fsck, connect) run after a confirm. Serves on this machine
+    /// only unless --allow-remote is given, which also turns the buttons off.
+    Ui {
+        /// Browse all registered repositories even when started in a workspace.
+        #[arg(long, conflicts_with = "workspace")]
+        global: bool,
+        /// Restrict this UI to a workspace's repository collection.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        /// Address to bind on: an IP address, or localhost. Must be a
+        /// loopback address unless --allow-remote is also given.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        /// TCP port to serve on (0 picks a free one).
+        #[arg(long, default_value = "7330")]
+        port: u16,
+        /// Allow binding a non-loopback address. The page has no
+        /// authentication, so anyone who can reach the port can read the graph
+        /// and the source of every file in the index.
+        #[arg(long)]
+        allow_remote: bool,
+        /// Open the page in the default browser once the server is up.
+        #[arg(long)]
+        open: bool,
+    },
     /// Set up and manage full cross-file analysis per language.
     Lang {
         #[command(subcommand)]
@@ -318,6 +469,14 @@ enum Command {
     Config {
         #[command(subcommand)]
         action: config::ConfigCommand,
+    },
+    /// Check declared architectural rules (architecture-invariants.json) against
+    /// the graph. Exits non-zero on a violation, so it works as a CI gate.
+    Invariants {
+        /// Which edges to trust: 'ratified' (default) excludes the un-ratified
+        /// live overlay so a bare-name guess cannot invent a dependency.
+        #[arg(long, default_value = "ratified")]
+        provenance: String,
     },
     /// Check graph integrity; optionally repair ghost nodes and orphan edges.
     Fsck {
@@ -541,8 +700,19 @@ async fn async_main() {
     // UX-019: publish the product version so the daemon's session-start log
     // reports the same string as `travsr --version` instead of its own workspace
     // crate version (0.7.0). The background daemon is a re-exec of this same
-    // binary, so it runs this too.
-    travsr_daemon::set_build_version(env!("CARGO_PKG_VERSION"));
+    // binary, so it runs this too. #974: the string also carries a digest of
+    // the sources this binary was built from as build metadata
+    // (`1.2.1+<digest>`), which is what lets the skew check tell two builds of
+    // one version apart.
+    //
+    // `TRAVSR_BUILD_VERSION_OVERRIDE` lets a test spawn a daemon that reports a
+    // different version than this binary, so the version-skew auto-restart can be
+    // exercised without two separately versioned builds. Nothing sets it in
+    // production (the daemon is a re-exec that does not carry it forward).
+    match std::env::var("TRAVSR_BUILD_VERSION_OVERRIDE") {
+        Ok(v) if !v.is_empty() => travsr_daemon::set_build_version(&v),
+        _ => travsr_daemon::set_build_version(daemon_client::our_build_version()),
+    }
 
     // Parse CLI args BEFORE initialising any subsystems.
     // Clap exits immediately for --version and --help via process::exit, so
@@ -561,13 +731,14 @@ async fn async_main() {
     // daemon, in the global home next to registry.json, so `travsr daemon logs`
     // can read it with the same reader.
     let global_log_dir = match &cli.command {
-        Command::Mcp { global: true, .. } => {
-            dirs::home_dir().map(|h| travsr_daemon::logfile::log_dir(&h))
-        }
+        Command::Mcp { global: true, .. }
+        | Command::Mcp {
+            workspace: Some(_), ..
+        } => dirs::home_dir().map(|h| travsr_daemon::logfile::log_dir(&h)),
         _ => None,
     };
     // Held for the process lifetime: dropping the guard closes the log.
-    let _log_guard = if is_daemon {
+    let log_guard = if is_daemon {
         None
     } else {
         init_tracing(global_log_dir.as_deref())
@@ -580,6 +751,14 @@ async fn async_main() {
     use std::io::Write as _;
     let _ = std::io::stdout().flush();
 
+    // And flush the log the same way, for the same reason the daemon's fatal
+    // exits do: every arm below is `std::process::exit`, which runs no
+    // destructors, so a guard left to drop at end of scope never drops and the
+    // tail of the file is lost with the unjoined writer thread. That was
+    // always true here; it starts mattering now that this file follows a level
+    // the user set and is therefore worth reading to the end.
+    drop(log_guard);
+
     match result {
         Ok(()) => std::process::exit(0),
         Err(e) => {
@@ -589,6 +768,35 @@ async fn async_main() {
             std::process::exit(1);
         }
     }
+}
+
+/// Filter for the rolling `daemon.log.*` file written by `travsr mcp --global`.
+///
+/// Separate from the stderr filter on purpose: stderr belongs to whoever ran the
+/// command and defaults to `error`, while the file is the durable artifact
+/// `travsr daemon logs` reads afterwards and follows the `log.level` setting the
+/// Health panel writes. Resolved at global scope (no repo), since this process
+/// serves every registered repo at once.
+///
+/// Deliberately does NOT consult `RUST_LOG`, and that asymmetry with the daemon
+/// is the point. This process is spawned by an MCP client, so its environment is
+/// the editor's, not something a person chose for it: honouring `RUST_LOG` here
+/// let an inherited `RUST_LOG=error` empty the durable log, and the exact form
+/// the CLI's own troubleshooting text prints,
+/// `RUST_LOG=travsr_plugin_host=debug travsr init ...`, carries no bare level
+/// and so disabled every other target in the file. That is the same class of
+/// accident this whole change exists to remove, and the layer was an
+/// unconditional `info` before precisely so the file stayed worth reading.
+/// `RUST_LOG` still governs stderr, which is the caller's own channel.
+fn file_log_filter() -> (tracing_subscriber::EnvFilter, String, &'static str) {
+    let (level, source) = travsr_config::resolve_log_level_setting(None);
+    let directive = travsr_daemon::filter_directive_for(&level);
+    let filter = tracing_subscriber::EnvFilter::try_new(&directive).unwrap_or_else(|_| {
+        tracing_subscriber::EnvFilter::new(travsr_daemon::filter_directive_for(
+            travsr_config::DEFAULT_LOG_LEVEL,
+        ))
+    });
+    (filter, level, source.label())
 }
 
 /// Initialise the global tracing subscriber.
@@ -644,7 +852,14 @@ fn init_tracing(
                 travsr_daemon::logfile::LOG_PREFIX,
             ));
 
-        // The file gets INFO so the log is worth reading, matching the daemon.
+        // The file gets `log.level` (default info) so the log is worth reading,
+        // matching the daemon — this writer produces the same `daemon.log.*`
+        // files, in the global home, and `travsr daemon logs --global` reads
+        // them with the same reader, so one setting has to govern both or the
+        // control in the Health panel would be true of one file and not the
+        // other. Global scope: this process serves every registered repo, so no
+        // single repo's `config.toml` is the right layer to consult.
+        //
         // stderr keeps the caller's filter, which defaults to error: a stdio
         // MCP client should not have its terminal filled with our internals.
         //
@@ -654,6 +869,7 @@ fn init_tracing(
         // directly, and `travsr daemon logs` renders it back for people rather
         // than making them read JSON. `with_current_span` is on because the
         // repo tag that `--repo` filters by lives in a span, not in the event.
+        let (file_filter, file_level, file_level_from) = file_log_filter();
         tracing_subscriber::registry()
             .with(
                 tracing_subscriber::fmt::layer()
@@ -662,7 +878,7 @@ fn init_tracing(
                     .with_span_list(false)
                     .with_writer(writer)
                     .with_ansi(false)
-                    .with_filter(tracing_subscriber::EnvFilter::new("info")),
+                    .with_filter(file_filter),
             )
             .with(
                 tracing_subscriber::fmt::layer()
@@ -670,6 +886,20 @@ fn init_tracing(
                     .with_filter(env_filter),
             )
             .init();
+        // The same self-describing first line the daemon writes, for the same
+        // reason and on the same exempt target: this file is now governed by a
+        // setting, so it has to say which one, and it has to say it at any
+        // level. Without this the durable log the panel points people at was
+        // the one file that could not answer "why is this empty".
+        tracing::info!(
+            target: travsr_daemon::SESSION_LOG_TARGET,
+            event = "mcp.session.start",
+            version = env!("CARGO_PKG_VERSION"),
+            pid = std::process::id(),
+            log_level = %file_level,
+            log_level_from = file_level_from,
+            "global stdio MCP server starting"
+        );
         Some(guard)
     }
 
@@ -738,25 +968,42 @@ async fn run(cli: Cli) -> Result<()> {
             quiet,
             json,
             jobs,
-            semantic,
+            semantic: _,
             force,
             allow_unsandboxed_lsif,
             no_connect,
-        } => init::run(
-            quiet,
-            json,
-            jobs,
-            semantic,
-            force,
-            allow_unsandboxed_lsif,
-            no_connect,
-        )?,
+            guard,
+            path,
+            yes,
+            dry_run,
+        } => {
+            if let Some(dir) = path {
+                std::env::set_current_dir(&dir)
+                    .with_context(|| format!("cannot index --path {}", dir.display()))?;
+            }
+            init::run(
+                quiet,
+                json,
+                jobs,
+                force,
+                allow_unsandboxed_lsif,
+                no_connect,
+                guard,
+                yes,
+                dry_run,
+            )?
+        }
+        // Before anything that prints: stdout is the hook's decision channel,
+        // the same way `travsr mcp --stdio`'s is the protocol channel.
+        Command::Guard { explain } => guard::run(explain)?,
         Command::Connect {
             tool,
             print,
             remove,
             commit,
             rules,
+            guard,
+            json,
         } => {
             let cwd = std::env::current_dir()?;
             // Write command: `connect` creates files in the resolved root, so it
@@ -764,7 +1011,14 @@ async fn run(cli: Cli) -> Result<()> {
             // redirects a linked worktree to the main worktree (issue #302),
             // which would drop this checkout's AI config into a different one.
             // `travsr init` already wires connect through the write resolver.
-            let repo_root = repo::find_git_root_for_write(&cwd)?;
+            // A workspace root (RFC-031 D4) is wired too: its one server
+            // covers every member.
+            let repo_root = repo::find_git_root_for_write(&cwd)
+                .or_else(|e| travsr_store::workspace::find_workspace_root(&cwd).ok_or(e))?;
+            if json {
+                println!("{}", connect::found_tools_json(&repo_root));
+                return Ok(());
+            }
             connect::run(
                 &repo_root,
                 &connect::ConnectOpts {
@@ -773,6 +1027,7 @@ async fn run(cli: Cli) -> Result<()> {
                     remove,
                     commit,
                     rules,
+                    guard,
                     report: connect::Report::Stdout,
                 },
             )?;
@@ -854,7 +1109,7 @@ async fn run(cli: Cli) -> Result<()> {
 
                     // M2/L1: if the daemon is not running, tell the user clearly
                     // and exit 0 — it's not an error to stop something already stopped.
-                    match send_shutdown_waiting_for_startup(&repo_root) {
+                    match send_shutdown_waiting_for_startup(&repo_root, "daemon stop") {
                         Ok(_) => match pid_before {
                             Some(pid) if !wait_for_exit(pid, STOP_EXIT_TIMEOUT) => {
                                 anyhow::bail!(
@@ -1004,50 +1259,7 @@ async fn run(cli: Cli) -> Result<()> {
                         }
                     }
                 }
-                DaemonAction::Status => {
-                    match send_daemon_command(&repo_root, &travsr_ipc::ControlMessage::Status) {
-                        Ok(resp) => {
-                            let transport = if cfg!(windows) { "named_pipe" } else { "unix" };
-                            println!("daemon: running [transport={transport}]");
-                            if let Some(msg) = resp.message {
-                                println!();
-                                println!("{msg}");
-                            }
-                        }
-                        // #685 review: a busy pipe or a timed-out exchange means
-                        // something IS listening on the control transport, so the
-                        // daemon is up, not starting and not absent. Only
-                        // transport-absent errors fall through to the repo-lock
-                        // starting/not-running classification below.
-                        Err(e) if transport_busy(&e) => {
-                            println!("daemon: running (control pipe busy, retry shortly)");
-                        }
-                        Err(e) if !transport_absent(&e) => {
-                            println!("daemon: running (not responding: {e:#})");
-                        }
-                        Err(_) => {
-                            // Socket not ready yet — the daemon may be alive but
-                            // still starting (store open, embed sidecar model
-                            // load, initial watcher scan; tens of seconds). The
-                            // liveness authority for that window is the repo-lock
-                            // flock, NOT the lock-file PID: on Windows the
-                            // daemon's exclusive flock makes the PID read fail
-                            // with a lock violation for its entire lifetime, so
-                            // the old PID fallback reported "not running" against
-                            // a live, still-starting daemon.
-                            if daemon_client::daemon_lock_held(&repo_root) {
-                                println!("daemon: starting (control socket not ready yet)");
-                            } else {
-                                match daemon_start_error(&repo_root) {
-                                    Some(r) => {
-                                        println!("daemon: not running (last start failed: {r})")
-                                    }
-                                    None => println!("daemon: not running"),
-                                }
-                            }
-                        }
-                    }
-                }
+                DaemonAction::Status => println!("{}", daemon_status_text(&repo_root)),
                 DaemonAction::Restart => {
                     // Deliver the stop through the daemon's startup window,
                     // exactly as `daemon stop` does. The old fire-and-forget
@@ -1057,7 +1269,7 @@ async fn run(cli: Cli) -> Result<()> {
                     // AlreadyRunning, and the generic success arm still
                     // printed "restarted" with exit 0 while the old daemon
                     // kept running and no new daemon existed.
-                    match send_shutdown_waiting_for_startup(&repo_root) {
+                    match send_shutdown_waiting_for_startup(&repo_root, "daemon restart") {
                         Ok(_) => {}
                         // Not running: restart degrades to a plain start.
                         Err(e) if transport_absent(&e) => {}
@@ -1208,6 +1420,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Mcp {
             stdio: _,
             global,
+            workspace,
             db,
         } => {
             // #777: `travsr mcp` speaks JSON-RPC over stdin, so on a terminal it
@@ -1229,7 +1442,16 @@ async fn run(cli: Cli) -> Result<()> {
             {
                 anyhow::bail!(mcp_tty_message());
             }
-            if global {
+            // RFC-031: an editor opened at a workspace root runs plain `mcp --stdio`.
+            let workspace = workspace.or_else(|| {
+                let cwd = std::env::current_dir().ok()?;
+                (!global && db.is_none() && repo::find_git_root(&cwd).is_err())
+                    .then(|| travsr_store::workspace::find_workspace_root(&cwd))
+                    .flatten()
+            });
+            if let Some(root) = workspace {
+                travsr_mcp::serve_stdio_workspace(root)?;
+            } else if global {
                 travsr_mcp::serve_stdio_global()?;
             } else {
                 let db_path = if let Some(p) = db {
@@ -1255,6 +1477,43 @@ async fn run(cli: Cli) -> Result<()> {
                     println!("{err_msg}");
                     anyhow::bail!("not initialized; run `travsr init` first");
                 }
+                // Plan 4.10: an agent connecting is exactly when the index must
+                // be kept fresh, so start the daemon if none is running (after a
+                // reboot, a killed `init`, or a crash). On a thread, so startup
+                // never waits for it; its output goes nowhere near the JSON-RPC
+                // stdout. `CI` opts out, as it does for `travsr init`. Only when
+                // the daemon, which sets up the repo it is started in, would
+                // keep this index fresh: a linked worktree reading the main
+                // repo's index would get an empty index of its own instead.
+                let own_index = |root: &std::path::Path| {
+                    std::env::current_dir()
+                        .ok()
+                        .and_then(|cwd| repo::find_git_root_for_write(&cwd).ok())
+                        .is_some_and(|write_root| write_root == root)
+                };
+                if std::env::var_os("CI").is_none() {
+                    if let Some(root) = db_path
+                        .parent()
+                        .and_then(|p| p.parent())
+                        .filter(|root| own_index(root))
+                    {
+                        let root = root.to_path_buf();
+                        std::thread::spawn(move || {
+                            if let Ok(exe) = std::env::current_exe() {
+                                if daemon_client::lazy_daemon_wanted(&root) {
+                                    daemon_client::spawn_background_daemon(&root, &exe, false);
+                                } else {
+                                    // A daemon is already running (it holds the
+                                    // lock, so lazy start is skipped). If it was
+                                    // built from an older binary than this one,
+                                    // restart it so the index it keeps fresh is
+                                    // maintained by current code.
+                                    daemon_client::restart_if_version_skewed(&root, &exe);
+                                }
+                            }
+                        });
+                    }
+                }
                 travsr_mcp::serve_stdio(&db_path)?;
             }
         }
@@ -1268,7 +1527,8 @@ async fn run(cli: Cli) -> Result<()> {
             remove,
             json,
         } => repos::run(prune, remove.as_deref(), json)?,
-        Command::Status => status::run()?,
+        Command::Workspace { action } => workspace::run(action)?,
+        Command::Status { verbose } => status::run(verbose)?,
         Command::Ask {
             query,
             format,
@@ -1310,8 +1570,67 @@ async fn run(cli: Cli) -> Result<()> {
             pattern,
             scope,
             fixed,
+            context,
             format,
-        } => pattern::run(&pattern, scope, fixed, format)?,
+        } => pattern::run(&pattern, scope, fixed, context, format)?,
+        Command::Graph {
+            global,
+            workspace,
+            connection: Some(endpoints),
+            offset,
+            limit,
+            budget,
+            ..
+        } => {
+            anyhow::ensure!(
+                global || workspace.is_some(),
+                "--connection requires --global or --workspace"
+            );
+            let mut catalog = travsr_store::registry::catalog()?;
+            if let Some(root) = workspace.as_deref() {
+                catalog = travsr_store::workspace::scoped_catalog(root, catalog)?;
+            }
+            let mut args = serde_json::json!({
+                "source_repo": endpoints[0],
+                "target_repo": endpoints[1],
+                "offset": offset,
+                "limit": limit
+            });
+            if budget > 0 {
+                args["token_budget"] = serde_json::json!(budget);
+            }
+            let connection =
+                travsr_mcp::browse_global_tool_call(&catalog, "get_repository_connection", args)
+                    .map_err(anyhow::Error::msg)?;
+            let payload: serde_json::Value = serde_json::from_str(&connection)?;
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        }
+        Command::Graph {
+            global,
+            workspace,
+            query,
+            path,
+            all,
+            depth,
+            direction,
+            format,
+            budget,
+            ..
+        } if global || workspace.is_some() => {
+            anyhow::ensure!(
+                !all || query.is_none(),
+                "--all and a query are mutually exclusive"
+            );
+            anyhow::ensure!(path.is_none(), "--path requires a single repository");
+            graph::run_federated(
+                workspace.as_deref(),
+                query.as_deref(),
+                depth,
+                direction,
+                format,
+                budget,
+            )?;
+        }
         Command::Graph {
             query,
             path,
@@ -1322,6 +1641,7 @@ async fn run(cli: Cli) -> Result<()> {
             edges,
             include_noise,
             budget,
+            ..
         } => match (all, query.as_deref()) {
             (true, Some(_)) => anyhow::bail!("--all and a query are mutually exclusive"),
             (true, None) => graph::run_all(format, budget)?,
@@ -1379,9 +1699,31 @@ async fn run(cli: Cli) -> Result<()> {
             // The daemon does not need this. Its watcher sees the same
             // deletions and reconciles them, which is why the gap only shows up
             // without one. Verified both ways before choosing where to fix it.
-            let whole_tree = matches!(event.as_deref(), Some("post-checkout") | Some("post-merge"));
-            let dirty = if from_hook && whole_tree {
-                let (dirty, files) = travsr_daemon::reconcile_tracked_tree(&repo_root, &mut store)?;
+            //
+            // #893: a `git reset --hard` (also `commit --amend`, `rebase`) fires
+            // no hook at all, so the same divergence is discovered one commit
+            // late — by `post-commit`, whose diff describes only the new commit.
+            // Reindexing that delta leaves the reset-away files as ghosts *and*
+            // stamps `last_commit` to HEAD, which erases the drift note
+            // `travsr status` was printing while the graph was still wrong.
+            // The stored marker not being an ancestor of HEAD is exactly the
+            // "the tree moved without a commit describing it" condition above,
+            // so take the same recovery rather than inventing a second one.
+            let whole_tree = from_hook
+                && (matches!(event.as_deref(), Some("post-checkout") | Some("post-merge"))
+                    || !travsr_daemon::commit_is_ancestor_of_head(
+                        &repo_root,
+                        &store
+                            .get_meta("last_commit")
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default(),
+                    ));
+            let dirty = if whole_tree {
+                let tracked = travsr_daemon::tracked_files_from_git(&repo_root)
+                    .context("enumerating tracked files for a whole-tree reconcile")?;
+                let (dirty, files) =
+                    travsr_daemon::reconcile_tracked_tree(&repo_root, &mut store, tracked)?;
                 tracing::debug!(
                     event = event.as_deref().unwrap_or(""),
                     files,
@@ -1434,11 +1776,20 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             serve::run(host, port, tenants_dir).await?;
         }
+        Command::Ui {
+            global,
+            workspace,
+            host,
+            port,
+            allow_remote,
+            open,
+        } => ui::run(host, port, allow_remote, open, global, workspace).await?,
         Command::Lang { action } => lang::run(action)?,
         Command::Synonym { action } => synonym::run(action)?,
         Command::Rerank { action } => rerank::run(action)?,
         Command::Embed { action } => embed::run(action)?,
         Command::Config { action } => config::run(action)?,
+        Command::Invariants { provenance } => invariants::run(&provenance)?,
         Command::Fsck { fix, json, force } => fsck::run(fix, json, force)?,
     }
     Ok(())
@@ -2067,6 +2418,49 @@ fn daemon_logs(
     }
 }
 
+/// What `travsr daemon status` prints. A function so `travsr ui` can give the
+/// extension's Health page the same words without starting a process.
+pub(crate) fn daemon_status_text(repo_root: &std::path::Path) -> String {
+    match send_daemon_command(repo_root, &travsr_ipc::ControlMessage::Status) {
+        Ok(resp) => {
+            let transport = if cfg!(windows) { "named_pipe" } else { "unix" };
+            let mut out = format!("daemon: running [transport={transport}]");
+            if let Some(msg) = resp.message {
+                out.push_str(&format!("\n\n{msg}"));
+            }
+            out
+        }
+        // #685 review: a busy pipe or a timed-out exchange means
+        // something IS listening on the control transport, so the
+        // daemon is up, not starting and not absent. Only
+        // transport-absent errors fall through to the repo-lock
+        // starting/not-running classification below.
+        Err(e) if transport_busy(&e) => {
+            "daemon: running (control pipe busy, retry shortly)".to_string()
+        }
+        Err(e) if !transport_absent(&e) => format!("daemon: running (not responding: {e:#})"),
+        Err(_) => {
+            // Socket not ready yet — the daemon may be alive but
+            // still starting (store open, embed sidecar model
+            // load, initial watcher scan; tens of seconds). The
+            // liveness authority for that window is the repo-lock
+            // flock, NOT the lock-file PID: on Windows the
+            // daemon's exclusive flock makes the PID read fail
+            // with a lock violation for its entire lifetime, so
+            // the old PID fallback reported "not running" against
+            // a live, still-starting daemon.
+            if daemon_client::daemon_lock_held(repo_root) {
+                "daemon: starting (control socket not ready yet)".to_string()
+            } else {
+                match daemon_start_error(repo_root) {
+                    Some(r) => format!("daemon: not running (last start failed: {r})"),
+                    None => "daemon: not running".to_string(),
+                }
+            }
+        }
+    }
+}
+
 fn daemon_start_error(repo_root: &std::path::Path) -> Option<String> {
     std::fs::read_to_string(repo_root.join(".travsr").join("daemon-start.err"))
         .ok()
@@ -2169,11 +2563,13 @@ fn transport_busy(e: &anyhow::Error) -> bool {
 /// startup window.
 fn send_shutdown_waiting_for_startup(
     repo_root: &std::path::Path,
+    reason: &str,
 ) -> anyhow::Result<travsr_ipc::ControlResponse> {
+    let msg = travsr_ipc::ControlMessage::shutdown(reason, daemon_client::our_build_version());
     let cutoff = std::time::Instant::now() + STOP_DELIVER_TIMEOUT;
     let mut announced = false;
     loop {
-        let err = match send_daemon_command(repo_root, &travsr_ipc::ControlMessage::Shutdown) {
+        let err = match send_daemon_command(repo_root, &msg) {
             Ok(resp) => return Ok(resp),
             Err(e) => e,
         };

@@ -6,29 +6,18 @@ on:
       - master
       - main
   pull_request:
-  # A published release is the only time the release-artifact sanity job has
-  # something to download, so it is a trigger here rather than in a separate
-  # workflow. The other jobs run too, which is a few extra runner minutes once
-  # per release; `preflight` in release.yml already required them green on the
-  # tagged commit, so treat it as confirmation rather than new signal.
-  release:
-    types: [published]
   workflow_dispatch:
-    inputs:
-      sanity_tag:
-        description: 'Release tag to verify with the sanity suite (e.g. v1.0.0-rc.1). Leave blank to skip.'
-        required: false
-      sanity_with_cpp:
-        description: 'Sanity: also exercise c/c++ (needs the scip-clang sidecar on the runner)'
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Newer pushes never cancel an in-progress master run, so preflight can read
+  # each master commit's verdict (same policy as bench.yml). GitHub still drops
+  # a pending run when a newer one queues, so a burst of merges can leave a
+  # middle commit with no result; re-run CI on it if preflight needs one.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   fmt:
@@ -60,6 +49,8 @@ jobs:
 
       - name: Cache cargo registry and target
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -83,10 +74,16 @@ jobs:
 
       - name: Cache cargo registry and target
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Install bubblewrap (Linux sandbox enforcement tests)
         if: runner.os == 'Linux'
         run: |
+          # The runner image's package index goes stale when Ubuntu ships a new
+          # bubblewrap build and pulls the old .deb from the mirrors (404), so
+          # refresh it before installing.
+          sudo apt-get update
           sudo apt-get install -y bubblewrap
           # Ubuntu 24.04+ ships an AppArmor profile that blocks bwrap from creating
           # mount/user namespaces even with sudo. Unload the profile so our sandbox
@@ -119,7 +116,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '20'
           cache: 'npm'
@@ -137,8 +134,117 @@ jobs:
       - name: Test
         run: npm test
 
+  emitter-bundle:
+    name: emitter bundle (build + smoke) (${{ matrix.os }})
+    # release.yml runs the bundle step on all five release targets, so the
+    # script has to work on every runner OS, not just Linux. Matrixed here for
+    # the same reason `test` is: a tag build is the wrong place to discover
+    # that Git Bash on windows-latest cannot run part of the script.
+    #
+    # Do not put an `if:` on this job. A skipped matrix job reports its name
+    # with the expression un-interpolated, and release.yml's preflight matches
+    # the three rendered names with `grep -qxF`, so a skip breaks the release
+    # gate with three check names that do not exist anywhere.
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # shell: bash on every run step that can execute on windows-latest,
+      # where the default is pwsh: pwsh reports only the last command's exit
+      # code in a multi-line run, so an npm failure here would pass as green.
+      # It also brings `-eo pipefail`, so no `set` line is needed. The docker
+      # step below is the exception, being Linux-only and already setting its
+      # own `set -euo pipefail`.
+      - name: travsr-lsif-py build + test
+        working-directory: packages/travsr-lsif-py
+        shell: bash
+        run: |
+          npm ci
+          npm run build
+          npm test
+
+      # Linux only: npm audit reads the lockfile, not the installed tree, so
+      # on every runner it audits all 32 entries including the 24 @esbuild
+      # platform packages, only one of which is ever installed. The result is
+      # identical on all three legs, so the other two would buy no signal while
+      # tripling the exposure to a registry hiccup.
+      - name: Audit npm dependencies
+        if: runner.os == 'Linux'
+        working-directory: packages/travsr-lsif-py
+        shell: bash
+        run: npm audit --audit-level=high
+
+      # release.yml only runs on a tag push, so before this job nothing ever
+      # exercised the bundling step on a PR: a release could ship a travsr-lib
+      # that did not load. The script smoke-runs both bundles from the staged
+      # directory, which is the relocated layout an installed binary sees.
+      - name: Bundle both emitters and smoke them
+        shell: bash
+        run: bash scripts/bundle-emitters.sh dist
+
+      # The bundle runs under the user's own node, so the two ways a payload
+      # can be right on this runner and wrong on a user's machine are an older
+      # glibc/libstdc++ and musl. bullseye is below every libstdc++ floor an
+      # LTS distro ships and alpine is musl; the images are pulled the same way
+      # install-sh-alpine already does rather than through a container: job.
+      # Linux only: both images are Linux, and the hosted macOS and Windows
+      # runners have no usable Docker daemon.
+      - name: Smoke the bundle on an old glibc and on musl
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          for image in node:20-bullseye-slim node:20-alpine; do
+            echo "==> ${image}"
+            docker run --rm -v "$PWD:/w" -w /w "$image" \
+              node dist/travsr-lib/travsr-lsif-py \
+              --root packages/travsr-lsif-py/fixtures/simple > dump.lsif
+            grep -q '"label":"referenceResult"' dump.lsif
+          done
+
+      # Asserts one narrow thing: the --omit=dev tree carries no native addon.
+      # That is what keeps tree-sitter-python a devDependency, since
+      # copy-wasm.mjs only reads a .wasm file out of it at build time and
+      # nothing else here installs this package with --omit=dev. It is not a
+      # check on the manifest: a runtime require() added without moving the
+      # entry back still passes, and a dependency shipping a plain executable
+      # rather than a .node (esbuild) would not be seen either.
+      #
+      # Not Linux-only like the audit above, though today that buys nothing:
+      # the prod tree is the single pure-JS web-tree-sitter and is identical
+      # on all three runners. --omit=dev does resolve per-platform optionals,
+      # so the answer can start differing by runner the moment a prod
+      # dependency ships them (sharp and swc do), and these three are every
+      # platform npm installs on in this repo anyway, since release.yml builds
+      # its five artifacts on the same three. The concrete thing it buys now
+      # is putting `find` under Git Bash on trial. Costs about a second.
+      # Runs last because it leaves node_modules prod-only.
+      - name: Runtime dependencies must stay addon-free
+        working-directory: packages/travsr-lsif-py
+        shell: bash
+        run: |
+          npm ci --omit=dev
+          found=$(find node_modules \( -name '*.node' -o -name binding.gyp \) -print)
+          if [ -n "$found" ]; then
+            echo "ERROR: the --omit=dev tree contains a native addon:" >&2
+            echo "$found" >&2
+            exit 1
+          fi
+
   msrv:
-    name: MSRV (rust 1.88)
+    name: MSRV (rust 1.89)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -163,13 +269,14 @@ jobs:
       # RFC-012 addendum: those record what was true at the time. Rationale
       # that cites the MSRV needs rereading, not just renumbering; the 1.75
       # bump left a Cargo.toml note whose reason had expired at the new value.
-      - name: Install Rust toolchain (1.88.0)
-        uses: dtolnay/rust-toolchain@1.88.0
+      - name: Install Rust toolchain (1.89.0)
+        uses: dtolnay/rust-toolchain@1.89.0
 
       - name: Cache cargo registry and target
         uses: Swatinem/rust-cache@v2
         with:
           key: msrv
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       # RUSTUP_TOOLCHAIN is mandatory here, do not remove it. The repo root has
       # a rust-toolchain.toml pinning `channel = "stable"`, and a directory
@@ -182,7 +289,7 @@ jobs:
       - name: Check workspace compiles on MSRV
         run: cargo check --workspace
         env:
-          RUSTUP_TOOLCHAIN: 1.88.0
+          RUSTUP_TOOLCHAIN: 1.89.0
 
   deny:
     name: cargo-deny
@@ -273,6 +380,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: automation-regression
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       # Debug, not release: this indexes a 7-file fixture, so compile time
       # dominates and a release build would roughly double the job for no signal.
@@ -294,104 +402,13 @@ jobs:
 
       - name: Upload results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: automation-regression-results
           path: |
             sanity.json
             sanity.xml
           if-no-files-found: warn
-
-  automation-sanity:
-    name: automation sanity (${{ matrix.os }})
-    # Only when there is a published artifact to check: a release event, or a
-    # dispatch that named a tag. Skipped on every push and pull request, because
-    # `--tag` has nothing to download there.
-    if: github.event_name == 'release' || github.event.inputs.sanity_tag != ''
-    strategy:
-      fail-fast: false
-      matrix:
-        # Both, deliberately. The functional phases only ever execute the host's
-        # own binary, so a single runner would leave the other platform's artifact
-        # verified by byte inspection alone.
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-
-      # Every `${{ }}` below is bound through `env:` rather than interpolated
-      # into the script body. GitHub substitutes those expressions into the shell
-      # source before bash ever parses it, so a dispatch input or a tag name of
-      # the form `x"; curl ... | sh; #` would execute as script, not data, in a
-      # job that runs `gh` with a repo token. `set -euo pipefail` is no defence:
-      # the injected text IS the script.
-      - name: Resolve the tag under test
-        id: t
-        shell: bash
-        env:
-          INPUT_TAG: ${{ github.event.inputs.sanity_tag }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: |
-          set -euo pipefail
-          TAG="${INPUT_TAG:-$RELEASE_TAG}"
-          [ -n "$TAG" ] || { echo "no tag to verify" >&2; exit 1; }
-          # A tag is a git ref, so anything outside this set is not one, and
-          # rejecting it here keeps the value from reaching `gh` at all.
-          case "$TAG" in
-            *[!A-Za-z0-9._/-]*) echo "refusing tag with unexpected characters: $TAG" >&2; exit 1 ;;
-          esac
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "verifying $TAG"
-
-      # Downloads the release with `gh`, which is preinstalled on hosted runners.
-      #
-      # No --strict-skip: cosign and the c/c++ sidecars are legitimately absent on
-      # a bare runner, and the suite lists every skip in its summary rather than
-      # folding one into a pass, so failing on those would make this red for
-      # reasons that are not about the release.
-      - name: Sanity suite against the published artifact
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SANITY_TAG: ${{ steps.t.outputs.tag }}
-          WITH_CPP: ${{ github.event.inputs.sanity_with_cpp }}
-          OS_LABEL: ${{ matrix.os }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          EXTRA=""
-          if [ "$WITH_CPP" = "true" ]; then
-            EXTRA="--with-cpp"
-          fi
-          python3 travsrAutomation/run.py \
-            --tag "$SANITY_TAG" \
-            $EXTRA \
-            --json "sanity-$OS_LABEL.json" \
-            --junit "sanity-$OS_LABEL.xml"
-
-      - name: Upload results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: automation-sanity-${{ matrix.os }}
-          path: |
-            sanity-${{ matrix.os }}.json
-            sanity-${{ matrix.os }}.xml
-          if-no-files-found: warn
-
-      # A published release that fails this is worth surfacing beyond a red check,
-      # since by then users can already download it.
-      - name: Summarise
-        if: always()
-        shell: bash
-        env:
-          OS_LABEL: ${{ matrix.os }}
-        run: |
-          F="sanity-$OS_LABEL.json"
-          if [ ! -f "$F" ]; then
-            echo "### Release sanity produced no results on $OS_LABEL" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          python3 travsrAutomation/summarise.py "$F" "$OS_LABEL" >> "$GITHUB_STEP_SUMMARY"
 
   target-maps:
     name: release/installer target maps
@@ -400,6 +417,44 @@ jobs:
       - uses: actions/checkout@v4
       - name: verify release matrix and installer target maps agree (#576)
         run: node .github/scripts/check-target-maps.mjs
+
+  fuzz-targets:
+    name: fuzz targets run nightly
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: verify every in-process grammar is fuzzed in CI (ADR-017 Rule 4.3)
+        run: node .github/scripts/check-fuzz-targets.mjs
+
+  release-gates:
+    name: release promotion gate policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: verify the gate verdict policy and its release.yml wiring (#871)
+        run: bash .github/scripts/test-release-gates.sh
+
+  vscode-version-gate:
+    name: vscode version gate (shell tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install shellcheck if missing
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y shellcheck
+          fi
+
+      - name: shellcheck the version gate (#882)
+        run: shellcheck .github/scripts/vscode-version-gate.sh .github/scripts/test-vscode-version-gate.sh
+
+      # The gate decides whether a release can be cut and whether a pull
+      # request goes red, and its interesting cases are all states that are
+      # awkward to reach on purpose (a gallery outage, a WAF page, a release
+      # PR mid-flight). The test stubs gh and curl and drives them.
+      - name: version gate behaviour (#882)
+        run: bash .github/scripts/test-vscode-version-gate.sh
 
   install-sh-lint:
     name: "install.sh (shellcheck)"
@@ -521,9 +576,6 @@ jobs:
 
       - name: Install Rust toolchain (stable)
         uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo registry and target
-        uses: Swatinem/rust-cache@v2
 
       - name: TL1 — assert travsr-mcp pulls zero LLM dependencies (all configs)
         # Fail the build if any LLM provider crate appears in the dep tree.

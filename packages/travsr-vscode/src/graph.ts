@@ -8,7 +8,7 @@
  * Public surface (unchanged from VSCODE-245):
  *   GraphPanel.show()   — create or reveal the singleton panel
  *   panel.query()       — trigger a new graph query
- *   panel.renderPath()  — render a pre-built PCST path
+ *   panel.renderPath()  — render a pre-built execution path
  *   panel.dispose()     — destroy the panel
  *
  * WebviewMessage (webview → extension):
@@ -538,7 +538,7 @@ export class GraphPanel {
   }
 
   /**
-   * Render a pre-built graph (e.g. PCST execution path) directly,
+   * Render a pre-built graph (e.g. an execution path) directly,
    * bypassing get_graph_json. Root-flagged nodes are highlighted.
    */
   renderPath(data: GraphData, query: string): void {
@@ -906,6 +906,11 @@ export function buildHtmlContent(
     <div class="blob b3"></div>
   </div>
   <canvas id="bgfx" aria-hidden="true"></canvas>
+  <aside id="ovSide" aria-label="Folders">
+    <input id="ovFilter" type="text" placeholder="Filter folders" aria-label="Filter folders" autocomplete="off" spellcheck="false">
+    <div id="ovTree" role="tree" tabindex="0" aria-label="Folder tree"></div>
+  </aside>
+  <div id="ovHead"></div>
   <div id="cy" role="application" aria-label="Code dependency graph"></div>
 
   <!-- Node search overlay. Inside #main so it is positioned against the canvas

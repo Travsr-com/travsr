@@ -17,9 +17,11 @@ pub const CONFIG: LanguageConfig = LanguageConfig {
 (mixin_declaration     name: (identifier) @mixin.name)
 (extension_declaration name: (identifier) @extension.name)
 (enum_declaration      name: (identifier) @enum.name)
+(enum_constant name: (identifier) @variant.name)
 (type_alias . (type_identifier) @typedef.name)
 (function_signature    name: (identifier) @fn.name)
 (class_body (class_member (declaration (initialized_identifier_list (initialized_identifier name: (identifier) @field.name)))))
+(class_body (class_member (declaration (getter_signature name: (identifier) @field.name))))
 (import_or_export)     @import
 "#,
     capture_kinds: &[
@@ -29,6 +31,8 @@ pub const CONFIG: LanguageConfig = LanguageConfig {
         ("enum.name", "enum", "enum"),
         ("typedef.name", "typedef", "type"),
         ("fn.name", "function", "fn"),
+        // A named enum member → `variant:Enum.Member`, contained by its enum.
+        ("variant.name", "variant", "variant"),
         // #757: instance fields → `field:Owner.name`. Anchored under `class_body`
         // so local variables in method bodies are not captured.
         ("field.name", "field", "field"),
@@ -50,6 +54,7 @@ pub const CONFIG: LanguageConfig = LanguageConfig {
     decl_kinds: &["function_declaration", "method_declaration"],
     type_refinements: &[],
     post_parse: None,
+    name_hook: None,
     get_grammar: || tree_sitter::Language::new(tree_sitter_dart::LANGUAGE),
 };
 
@@ -113,6 +118,22 @@ mod tests {
     }
 
     #[test]
+    fn an_abstract_getter_is_a_field() {
+        // The Dart analysis server defines `Animal.name` for `String get name;`;
+        // with no Phase A twin it stayed an orphan in the file.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.dart");
+        std::fs::write(&path, "abstract class Animal {\n  String get name;\n}\n").unwrap();
+        let out = parse("corp", &path, "a.dart").unwrap();
+        let name = out
+            .nodes
+            .iter()
+            .find(|n| n.vname.signature == "field:Animal.name")
+            .expect("field:Animal.name");
+        assert_eq!(name.line, Some(2));
+    }
+
+    #[test]
     fn parse_empty_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("empty.dart");
@@ -136,5 +157,18 @@ mod tests {
         assert!(kinds.contains(&"mixin"));
         assert!(kinds.contains(&"enum"));
         assert!(kinds.contains(&"import"));
+    }
+
+    #[test]
+    fn enum_members_are_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("e.dart");
+        std::fs::write(&path, "enum Status { ok, fail }\n").unwrap();
+        let out = parse("", &path, "e.dart").unwrap();
+        crate::generic::assert_variants(
+            &out,
+            "enum:Status",
+            &["variant:Status.fail", "variant:Status.ok"],
+        );
     }
 }

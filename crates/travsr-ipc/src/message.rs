@@ -32,7 +32,21 @@ pub enum ControlMessage {
         paths: Vec<PathBuf>,
     },
     Status,
-    Shutdown,
+    /// Stop the daemon. #1082 B4: the fields say who asked and why, so the
+    /// daemon log names the cause of a shutdown instead of only "control
+    /// pipe". All optional and defaulted, so the old bare `{"op":"shutdown"}`
+    /// still parses here, and an older daemon ignores the extra fields (an
+    /// internally tagged unit variant skips them).
+    Shutdown {
+        /// What asked: `daemon stop`, `daemon restart`, `version skew`, ...
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requester_pid: Option<u32>,
+        /// The requesting binary's version.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requester_version: Option<String>,
+    },
     /// WS3 (#420): pause the daemon's auto-reindex and gracefully cancel any
     /// in-flight embed reindex (writes the cancel sentinel, grace-polls the
     /// sidecar, then force-kills as a fallback). The pause is in-memory for the
@@ -239,8 +253,17 @@ fn default_live_edge_kind() -> String {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LiveResolutionTarget {
     /// 1-based line of the reference in the dirty file. The editor searches this
-    /// line for `name` to recover the column the native extractor does not carry.
+    /// line for `name` to recover the column when `ref_col` is absent.
     pub ref_line: u32,
+    /// 0-based column of the reference, when the daemon could pin it against the
+    /// file text (RFC-027 #813 P1). Present, the editor resolves at exactly this
+    /// position and skips its own `name` search, which removes the miss class
+    /// where the target name is not literally on the line (e.g. a tuple-field
+    /// access like `s.node.0`). Absent (an older daemon, or a name the daemon
+    /// could not pin), the editor falls back to searching `ref_line` for `name`,
+    /// so the field is additive and safe to ignore.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_col: Option<u32>,
     /// The referenced name, so the editor can pin the column and so the daemon
     /// can record an honest `pending` row if the editor's answer maps to nothing.
     pub name: String,
@@ -314,6 +337,18 @@ pub struct ControlResponse {
     /// request was a successful [`ControlMessage::Query`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<serde_json::Value>,
+    /// The daemon's build version (`travsr_daemon::build_version`), set on the
+    /// [`ControlMessage::Status`] reply so a client can detect that the running
+    /// daemon was built from a different binary than itself. `None` on every
+    /// other op, and on a reply from a daemon that predates this field — which
+    /// a client reads as "older than me", the case this exists to catch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_version: Option<String>,
+    /// The executable the daemon was started from, set on the Status reply
+    /// next to `daemon_version`, so a client only replaces a daemon running
+    /// its own binary path. `None` from a daemon that predates this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_exe: Option<String>,
 }
 
 impl ControlResponse {
@@ -323,6 +358,8 @@ impl ControlResponse {
             message: message.into(),
             protocol: None,
             result: None,
+            daemon_version: None,
+            daemon_exe: None,
         }
     }
 
@@ -332,6 +369,8 @@ impl ControlResponse {
             message: Some(message.into()),
             protocol: None,
             result: None,
+            daemon_version: None,
+            daemon_exe: None,
         }
     }
 
@@ -342,13 +381,96 @@ impl ControlResponse {
             message: None,
             protocol: Some(QUERY_PROTOCOL_VERSION),
             result: Some(result),
+            daemon_version: None,
+            daemon_exe: None,
         }
+    }
+}
+
+impl ControlMessage {
+    /// A [`ControlMessage::Shutdown`] from this process: `reason` says what
+    /// asked (`daemon stop`, `version skew`, ...) and `version` is the
+    /// requesting binary's own version.
+    pub fn shutdown(reason: impl Into<String>, version: impl Into<String>) -> Self {
+        ControlMessage::Shutdown {
+            reason: Some(reason.into()),
+            requester_pid: Some(std::process::id()),
+            requester_version: Some(version.into()),
+        }
+    }
+
+    /// One line naming who asked for a shutdown, for the daemon log:
+    /// `daemon stop, from pid 4242 (travsr 1.4.0)`. Missing parts (an older
+    /// client sends none) read as "unknown".
+    pub fn shutdown_requester(&self) -> Option<String> {
+        let ControlMessage::Shutdown {
+            reason,
+            requester_pid,
+            requester_version,
+        } = self
+        else {
+            return None;
+        };
+        let reason = reason.as_deref().unwrap_or("unknown reason (older client)");
+        let pid = requester_pid.map_or_else(|| "unknown pid".to_string(), |p| format!("pid {p}"));
+        let version = requester_version
+            .as_deref()
+            .map_or_else(|| "unknown version".to_string(), |v| format!("travsr {v}"));
+        Some(format!("{reason}, from {pid} ({version})"))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1082 B4: the shutdown fields travel both ways across versions.
+    #[test]
+    fn shutdown_names_its_requester_and_stays_wire_compatible() {
+        // An older client's bare message still parses, with nothing known.
+        let old: ControlMessage = serde_json::from_str(r#"{"op":"shutdown"}"#).unwrap();
+        assert_eq!(
+            old.shutdown_requester().as_deref(),
+            Some("unknown reason (older client), from unknown pid (unknown version)")
+        );
+
+        let new = ControlMessage::Shutdown {
+            reason: Some("version skew (daemon 1.3.0)".into()),
+            requester_pid: Some(4242),
+            requester_version: Some("1.4.0".into()),
+        };
+        let wire = serde_json::to_string(&new).unwrap();
+        assert_eq!(
+            wire,
+            r#"{"op":"shutdown","reason":"version skew (daemon 1.3.0)","requester_pid":4242,"requester_version":"1.4.0"}"#
+        );
+        let back: ControlMessage = serde_json::from_str(&wire).unwrap();
+        assert_eq!(
+            back.shutdown_requester().as_deref(),
+            Some("version skew (daemon 1.3.0), from pid 4242 (travsr 1.4.0)")
+        );
+
+        // An older daemon, whose Shutdown is a unit variant, still accepts
+        // the new message: the extra fields are ignored, not an error.
+        #[derive(serde::Deserialize, Debug)]
+        #[serde(tag = "op", rename_all = "kebab-case")]
+        enum OldDaemonMessage {
+            Status,
+            Shutdown,
+        }
+        assert!(matches!(
+            serde_json::from_str::<OldDaemonMessage>(&wire).unwrap(),
+            OldDaemonMessage::Shutdown
+        ));
+        let _ = OldDaemonMessage::Status;
+
+        assert_eq!(ControlMessage::Status.shutdown_requester(), None);
+        let mine = ControlMessage::shutdown("daemon stop", "9.9.9");
+        assert!(mine.shutdown_requester().unwrap().starts_with(&format!(
+            "daemon stop, from pid {} (travsr 9.9.9)",
+            std::process::id()
+        )));
+    }
 
     #[test]
     fn query_message_round_trips() {
@@ -367,6 +489,30 @@ mod tests {
             }
             other => panic!("expected Query, got {other:?}"),
         }
+    }
+
+    // A Status reply from a daemon built before `daemon_version` existed omits
+    // the field, and must deserialize to `None` — which the client reads as
+    // "older than me, restart it". A reply that carries it round-trips.
+    #[test]
+    fn control_response_daemon_version_is_backward_compatible() {
+        // Old daemon: no `daemon_version` key on the wire.
+        let old = r#"{"ok":true,"message":"nodes: 1 | edges: 0"}"#;
+        let parsed: ControlResponse =
+            serde_json::from_str(old).expect("a pre-field reply must still parse");
+        assert_eq!(parsed.daemon_version, None);
+
+        // Current daemon: the field is present and round-trips.
+        let mut resp = ControlResponse::ok(Some("nodes: 1 | edges: 0".to_string()));
+        resp.daemon_version = Some("1.2.3".to_string());
+        let line = serde_json::to_string(&resp).unwrap();
+        assert!(line.contains(r#""daemon_version":"1.2.3""#), "{line}");
+        let back: ControlResponse = serde_json::from_str(&line).unwrap();
+        assert_eq!(back.daemon_version.as_deref(), Some("1.2.3"));
+
+        // A non-Status reply never carries it, so it is not serialized.
+        let bare = serde_json::to_string(&ControlResponse::ok(None)).unwrap();
+        assert!(!bare.contains("daemon_version"), "{bare}");
     }
 
     // #688: the extension hand-builds this line in TypeScript
@@ -482,15 +628,29 @@ mod tests {
     fn a_resolution_target_serialises_to_the_shape_the_extension_reads() {
         let target = LiveResolutionTarget {
             ref_line: 19,
+            ref_col: Some(6),
             name: "save".to_string(),
             edge_kind: "ref/call".to_string(),
             provider: "definition".to_string(),
         };
         let v = serde_json::to_value(&target).expect("serialise");
         assert_eq!(v["ref_line"], 19);
+        assert_eq!(v["ref_col"], 6);
         assert_eq!(v["name"], "save");
         assert_eq!(v["edge_kind"], "ref/call");
         assert_eq!(v["provider"], "definition");
+
+        // `ref_col` is omitted (not null) when absent, so an older extension that
+        // never reads it sees exactly the pre-#813 shape.
+        let no_col = LiveResolutionTarget {
+            ref_col: None,
+            ..target
+        };
+        let v = serde_json::to_value(&no_col).expect("serialise");
+        assert!(
+            v.get("ref_col").is_none(),
+            "ref_col must be omitted when None"
+        );
     }
 
     // RFC-027 section 8.7.5: the target response carries the saved file's own
@@ -503,6 +663,7 @@ mod tests {
         let resp = LiveResolutionTargets {
             own: vec![LiveResolutionTarget {
                 ref_line: 12,
+                ref_col: None,
                 name: "run".to_string(),
                 edge_kind: "ref/call".to_string(),
                 provider: "definition".to_string(),
@@ -511,6 +672,7 @@ mod tests {
                 file: "src/main.go".to_string(),
                 targets: vec![LiveResolutionTarget {
                     ref_line: 4,
+                    ref_col: None,
                     name: "Start".to_string(),
                     edge_kind: "ref/call".to_string(),
                     provider: "definition".to_string(),

@@ -15,10 +15,14 @@ pub const CONFIG: LanguageConfig = LanguageConfig {
 (struct_specifier name: (type_identifier) @struct.name)
 (union_specifier name: (type_identifier) @union.name)
 (enum_specifier name: (type_identifier) @enum.name)
+(enumerator name: (identifier) @variant.name)
 (namespace_definition name: (namespace_identifier) @namespace.name)
 (alias_declaration name: (type_identifier) @using.name)
 (function_declarator declarator: (identifier) @fn.name)
 (function_declarator declarator: (field_identifier) @fn.name)
+(function_declarator declarator: (destructor_name) @fn.name)
+(function_declarator declarator: (qualified_identifier name: (identifier) @member.name))
+(function_declarator declarator: (qualified_identifier name: (qualified_identifier name: (identifier) @member.name)))
 (field_declaration declarator: (field_identifier) @field.name)
 (preproc_def name: (identifier) @macro.name)
 (preproc_function_def name: (identifier) @macro.name)
@@ -32,6 +36,11 @@ pub const CONFIG: LanguageConfig = LanguageConfig {
         ("namespace.name", "namespace", "namespace"),
         ("using.name", "typedef", "type"),
         ("fn.name", "function", "fn"),
+        // A named enum member → `variant:Enum.Member`, contained by its enum.
+        ("variant.name", "variant", "variant"),
+        // An out-of-line member definition (`void Zoo::add(..) {..}`) is a method
+        // of the class its scope names; `qualified_member` builds `Zoo.add`.
+        ("member.name", "method", "method"),
         // #757: data members → `field:Owner.name`. A method's declarator is a
         // `function_declarator` (captured as `fn.name` above), so only true data
         // members reach this capture.
@@ -47,12 +56,28 @@ pub const CONFIG: LanguageConfig = LanguageConfig {
         ("class_specifier", "class"),
         ("struct_specifier", "struct"),
         ("union_specifier", "struct"),
+        ("enum_specifier", "enum"),
     ],
     decl_kinds: &["function_definition"],
     type_refinements: &[],
     post_parse: None,
+    name_hook: Some(qualified_member),
     get_grammar: || tree_sitter::Language::new(tree_sitter_cpp::LANGUAGE),
 };
+
+/// The `Class.member` name of an out-of-line member definition: its scope's
+/// last segment (`ns::Zoo::add` names `Zoo`, `Box<T>::get` names `Box`), the
+/// single named type Phase A qualifies an in-class declaration by.
+fn qualified_member(cap: tree_sitter::Node, sig_prefix: &str, source: &[u8]) -> Option<String> {
+    if sig_prefix != "method" {
+        return None;
+    }
+    let scope = cap.parent()?.child_by_field_name("scope")?;
+    let scope = scope.utf8_text(source).ok()?;
+    let class = scope.rsplit("::").next()?.split('<').next()?.trim();
+    let name = cap.utf8_text(source).ok()?;
+    (!class.is_empty()).then(|| format!("{class}.{name}"))
+}
 
 /// Whether a `.h` header is C++ rather than C.
 ///
@@ -205,6 +230,68 @@ mod tests {
     }
 
     #[test]
+    fn a_destructor_declaration_is_a_method_of_its_class() {
+        // scip-clang defines `Animal#~Animal().` on the declaration line; with
+        // no Phase A twin it orphaned the header, so every save of it purged
+        // the whole file instead of keeping its edges.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("animal.hpp");
+        std::fs::write(
+            &path,
+            "class Animal {\npublic:\n    virtual ~Animal() = default;\n};\n",
+        )
+        .unwrap();
+        let out = parse("corp", &path, "animal.hpp").unwrap();
+        let dtor = out
+            .nodes
+            .iter()
+            .find(|n| n.vname.signature == "method:Animal.~Animal");
+        assert_eq!(
+            dtor.map(|n| n.line),
+            Some(Some(3)),
+            "got {:?}",
+            out.nodes
+                .iter()
+                .map(|n| &n.vname.signature)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn out_of_line_definition_is_a_method_of_its_class() {
+        // `void Zoo::add(..) {..}` in the `.cpp` defines the member the header
+        // declares. With no node, clangd's answer (it resolves a call to the
+        // definition) mapped to nothing: 6/6 resolved, 0 kept.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("animal.cpp");
+        std::fs::write(
+            &path,
+            "void Zoo::add(int a) {\n  push(a);\n}\nDog::Dog(int n) : Animal(n) {}\nvoid ns::Zoo::run() {}\nvoid free_fn() {}\n",
+        )
+        .unwrap();
+        let out = parse("corp", &path, "animal.cpp").unwrap();
+        let sigs: Vec<&str> = out
+            .nodes
+            .iter()
+            .map(|n| n.vname.signature.as_str())
+            .collect();
+        for want in [
+            "method:Zoo.add",
+            "method:Dog.Dog",
+            "method:Zoo.run",
+            "fn:free_fn",
+        ] {
+            assert!(sigs.contains(&want), "missing {want}, got {sigs:?}");
+        }
+        let add = out
+            .nodes
+            .iter()
+            .find(|n| n.vname.signature == "method:Zoo.add")
+            .unwrap();
+        assert_eq!((add.line, add.end_line), (Some(1), Some(3)));
+    }
+
+    #[test]
     fn union_members_are_owner_qualified() {
         // #757 re-review: `union_specifier` was captured as a node but was not a
         // `method_container`, so its data members orphaned as unqualified
@@ -254,5 +341,18 @@ mod tests {
             .collect();
         assert!(sigs.contains(&"macro:PI"), "got {sigs:?}");
         assert!(sigs.contains(&"macro:SQ"), "got {sigs:?}");
+    }
+
+    #[test]
+    fn enum_members_are_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("e.cpp");
+        std::fs::write(&path, "class W {\n  enum class Mode { On, Off };\n};\n").unwrap();
+        let out = parse("", &path, "e.cpp").unwrap();
+        crate::generic::assert_variants(
+            &out,
+            "enum:Mode",
+            &["variant:Mode.Off", "variant:Mode.On"],
+        );
     }
 }
