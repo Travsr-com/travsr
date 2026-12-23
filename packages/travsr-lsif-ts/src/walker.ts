@@ -21,7 +21,9 @@
  * allocated per source file iteration.
  */
 
-import * as ts from 'typescript';
+import * as ts from 'typescript/ast';
+import { API, SymbolFlags, type Checker, type Symbol as TsSymbol } from 'typescript/sync';
+import * as fs from 'fs';
 import * as path from 'path';
 import { Emitter } from './emitter';
 import { assertFilesContained, isUnderRoot, resolveRoot, sanitizeTsconfig } from './security';
@@ -40,8 +42,8 @@ interface DefCtx {
   sf: ts.SourceFile;
   docId: number;
   defRangeIds: number[];
-  symbolInfos: Map<ts.Symbol, SymbolInfo>;
-  checker: ts.TypeChecker;
+  symbolInfos: Map<number, SymbolInfo>;
+  checker: Checker;
   emitter: Emitter;
   /** Absolute path to the tsconfig directory — used to compute repo-relative VName paths. */
   basePath: string;
@@ -51,17 +53,40 @@ interface RefCtx {
   sf: ts.SourceFile;
   docId: number;
   refRangeIds: number[];
-  symbolInfos: Map<ts.Symbol, SymbolInfo>;
-  checker: ts.TypeChecker;
+  symbolInfos: Map<number, SymbolInfo>;
+  checker: Checker;
   emitter: Emitter;
 }
 
 export function walk(tsconfigPath: string, emitter: Emitter, rootDir?: string): void {
-  const configFile = ts.readConfigFile(tsconfigPath, ts.sys.readFile);
+  // TypeScript 7 runs the compiler as a native process behind this API. The
+  // emitter bundle ships that binary beside itself (scripts/bundle-emitters.sh);
+  // run from a checkout, the typescript package finds its own.
+  const bundledTsc = path.join(
+    __dirname,
+    'travsr-lsif-ts-native',
+    process.platform === 'win32' ? 'tsc.exe' : 'tsc'
+  );
+  const api = new API({
+    cwd: path.dirname(tsconfigPath),
+    ...(fs.existsSync(bundledTsc) ? { tsserverPath: bundledTsc } : {}),
+    // The API infers this by probing its own import.meta.url, which the
+    // CommonJS bundle does not have. The same probe, on this file.
+    useCaseSensitiveFileNames:
+      process.platform !== 'win32' &&
+      !fs.existsSync(__filename.replace(/\w/g, (c) => (c === c.toUpperCase() ? c.toLowerCase() : c.toUpperCase()))),
+  });
+  try {
+    walkWith(api, tsconfigPath, emitter, rootDir);
+  } finally {
+    api.close();
+  }
+}
+
+function walkWith(api: API, tsconfigPath: string, emitter: Emitter, rootDir?: string): void {
+  const configFile = api.readConfigFile(tsconfigPath);
   if (configFile.error) {
-    throw new Error(
-      `tsconfig parse error: ${ts.flattenDiagnosticMessageText(configFile.error.messageText, '\n')}`
-    );
+    throw new Error(`tsconfig parse error: ${configFile.error.text}`);
   }
 
   // basePath drives three things: how relative config paths resolve, how VName
@@ -81,11 +106,9 @@ export function walk(tsconfigPath: string, emitter: Emitter, rootDir?: string): 
   // its own directory. `--root` only moves emitted paths and the containment
   // root: read against the repo root, a project tsconfig one level down
   // matched nothing and emitted no documents.
-  const parsed = ts.parseJsonConfigFileContent(
-    configFile.config,
-    ts.sys,
-    path.dirname(tsconfigPath)
-  );
+  const parsed = api.parseJsonConfigFileContent(configFile.config, {
+    configDirectory: path.dirname(tsconfigPath),
+  });
 
   // A plugin inherited through `extends` lands in parsed.options here even
   // though sanitizeTsconfig only saw this file's own keys. createProgram
@@ -99,15 +122,16 @@ export function walk(tsconfigPath: string, emitter: Emitter, rootDir?: string): 
 
   const fileSet = new Set(parsed.fileNames.map((f) => path.normalize(f)));
 
-  const program = ts.createProgram(parsed.fileNames, parsed.options);
-  const checker = program.getTypeChecker();
+  const program = api.createProgram(parsed.fileNames, parsed.options);
+  const checker = program.getProject().checker;
 
   // SEC-003 — Check 3: belt-and-suspenders filter so a future refactor cannot
   // bypass checks 1 & 2 and accidentally emit ranges for out-of-root files.
-  const projectFiles = program
-    .getSourceFiles()
+  const projectFiles = parsed.fileNames
+    .map((f) => program.getSourceFile(f))
     .filter(
-      (sf) =>
+      (sf): sf is ts.SourceFile =>
+        sf !== undefined &&
         !sf.isDeclarationFile &&
         fileSet.has(path.normalize(sf.fileName)) &&
         isUnderRoot(sf.fileName, repoRoot)
@@ -126,7 +150,7 @@ export function walk(tsconfigPath: string, emitter: Emitter, rootDir?: string): 
   emitter.emitContains(projectId, Array.from(documentIds.values()));
 
   // symbol → LSIF result-set data (populated in pass 1)
-  const symbolInfos = new Map<ts.Symbol, SymbolInfo>();
+  const symbolInfos = new Map<number, SymbolInfo>();
 
   // ── Pass 1: definitions ────────────────────────────────────────────────────
   for (const sf of projectFiles) {
@@ -166,14 +190,14 @@ function visitDef(node: ts.Node, ctx: DefCtx): void {
   const [symbol, nameNode, owner] = resolveDeclarationSymbol(node, ctx.checker);
 
   if (symbol && nameNode) {
-    if (!ctx.symbolInfos.has(symbol)) {
+    if (!ctx.symbolInfos.has(symbol.id)) {
       const vname = computeTravsrVName(node, ctx.sf, ctx.basePath, owner);
       const resultSetId = ctx.emitter.emitResultSet(vname);
       const defResultId = ctx.emitter.emitDefinitionResult();
       const refResultId = ctx.emitter.emitReferenceResult();
       ctx.emitter.emitEdge('textDocument/definition', resultSetId, defResultId);
       ctx.emitter.emitEdge('textDocument/references', resultSetId, refResultId);
-      ctx.symbolInfos.set(symbol, {
+      ctx.symbolInfos.set(symbol.id, {
         resultSetId,
         definitionResultId: defResultId,
         referenceResultId: refResultId,
@@ -181,14 +205,14 @@ function visitDef(node: ts.Node, ctx: DefCtx): void {
       });
     }
 
-    const info = ctx.symbolInfos.get(symbol)!;
+    const info = ctx.symbolInfos.get(symbol.id)!;
     const rangeId = ctx.emitter.emitRange(ctx.sf, nameNode);
     ctx.emitter.emitEdge('next', rangeId, info.resultSetId);
     ctx.emitter.emitItem(info.definitionResultId, [rangeId], ctx.docId, 'definitions');
     ctx.defRangeIds.push(rangeId);
   }
 
-  ts.forEachChild(node, (child) => visitDef(child, ctx));
+  node.forEachChild((child) => visitDef(child, ctx));
 }
 
 // ── Pass-2 visitor (module-level — one function object, no per-file allocation) ──
@@ -249,7 +273,7 @@ function visitRef(node: ts.Node, ctx: RefCtx): void {
     // Resolve the accessed symbol once: both the flag gate and the resultSet
     // lookup need it, and this arm now runs for every property access.
     const sym = ctx.checker.getSymbolAtLocation(node.name);
-    if (((sym?.flags ?? 0) & (ts.SymbolFlags.EnumMember | ts.SymbolFlags.Property)) !== 0) {
+    if (((sym?.flags ?? 0) & (SymbolFlags.EnumMember | SymbolFlags.Property)) !== 0) {
       const info = resolveRefTargetFromSymbol(sym, ctx.checker, ctx.symbolInfos);
       if (info) {
         const rangeId = ctx.emitter.emitRange(ctx.sf, node.name);
@@ -287,9 +311,9 @@ function visitRef(node: ts.Node, ctx: RefCtx): void {
         for (const typeExpr of clause.types) {
           const ifaceType = ctx.checker.getTypeAtLocation(typeExpr);
           const ifaceSymbol = resolveAlias(ifaceType.getSymbol(), ctx.checker);
-          if (!ifaceSymbol || !ctx.symbolInfos.has(ifaceSymbol)) continue;
+          if (!ifaceSymbol || !ctx.symbolInfos.has(ifaceSymbol.id)) continue;
 
-          const ifaceInfo = ctx.symbolInfos.get(ifaceSymbol)!;
+          const ifaceInfo = ctx.symbolInfos.get(ifaceSymbol.id)!;
 
           // Lazily create implementationResult for this interface
           if (ifaceInfo.implementationResultId === undefined) {
@@ -298,8 +322,12 @@ function visitRef(node: ts.Node, ctx: RefCtx): void {
             ifaceInfo.implementationResultId = implId;
           }
 
-          if (classSymbol && ctx.symbolInfos.has(classSymbol)) {
-            const rangeId = ctx.emitter.emitRange(ctx.sf, typeExpr.expression);
+          if (classSymbol && ctx.symbolInfos.has(classSymbol.id)) {
+            // TS 7 also types a JSDoc `@implements` as a TypeReferenceNode.
+            const target = ts.isExpressionWithTypeArguments(typeExpr)
+              ? typeExpr.expression
+              : typeExpr.typeName;
+            const rangeId = ctx.emitter.emitRange(ctx.sf, target);
             ctx.emitter.emitEdge('next', rangeId, ifaceInfo.resultSetId);
             ctx.emitter.emitItem(
               ifaceInfo.implementationResultId,
@@ -322,9 +350,9 @@ function visitRef(node: ts.Node, ctx: RefCtx): void {
 
             const baseMemberSymbol = ctx.checker.getPropertyOfType(baseType, member.name.text);
             const resolved = resolveAlias(baseMemberSymbol, ctx.checker);
-            if (!resolved || !ctx.symbolInfos.has(resolved)) continue;
+            if (!resolved || !ctx.symbolInfos.has(resolved.id)) continue;
 
-            const baseInfo = ctx.symbolInfos.get(resolved)!;
+            const baseInfo = ctx.symbolInfos.get(resolved.id)!;
             const rangeId = ctx.emitter.emitRange(ctx.sf, member.name);
             ctx.emitter.emitEdge('next', rangeId, baseInfo.resultSetId);
             ctx.emitter.emitItem(
@@ -341,7 +369,7 @@ function visitRef(node: ts.Node, ctx: RefCtx): void {
     }
   }
 
-  ts.forEachChild(node, (child) => visitRef(child, ctx));
+  node.forEachChild((child) => visitRef(child, ctx));
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -400,16 +428,16 @@ function computeTravsrVName(
     const className = findParentClassName(node) ?? '<anonymous>';
     signature = `method:${className}.${node.name.text}`;
   } else if (
-    ts.isMethodSignature(node) &&
+    ts.isMethodSignatureDeclaration(node) &&
     ts.isIdentifier(node.name) &&
     ts.isInterfaceDeclaration(node.parent)
   ) {
     // An interface method: tree-sitter names it `method:Iface.name` too.
     signature = `method:${node.parent.name.text}.${node.name.text}`;
   } else if (ts.isEnumMember(node) && ts.isIdentifier(node.name)) {
-    signature = `variant:${node.parent.name.text}.${node.name.text}`;
+    signature = `variant:${(node.parent as ts.EnumDeclaration).name.text}.${node.name.text}`;
   } else if (
-    (ts.isPropertyDeclaration(node) || ts.isPropertySignature(node)) &&
+    (ts.isPropertyDeclaration(node) || ts.isPropertySignatureDeclaration(node)) &&
     ts.isIdentifier(node.name)
   ) {
     // #757: a class field / interface member is `field:Owner.name`. The owner
@@ -505,8 +533,8 @@ function findParentType(node: ts.Node): string | undefined {
  */
 function resolveDeclarationSymbol(
   node: ts.Node,
-  checker: ts.TypeChecker
-): [ts.Symbol | undefined, ts.Node | undefined, string?] {
+  checker: Checker
+): [TsSymbol | undefined, ts.Node | undefined, string?] {
   if (ts.isClassDeclaration(node) && node.name) {
     return [checker.getSymbolAtLocation(node.name), node.name];
   }
@@ -517,7 +545,7 @@ function resolveDeclarationSymbol(
     return [checker.getSymbolAtLocation(node.name), node.name];
   }
   if (
-    (ts.isMethodDeclaration(node) || ts.isMethodSignature(node)) &&
+    (ts.isMethodDeclaration(node) || ts.isMethodSignatureDeclaration(node)) &&
     ts.isIdentifier(node.name)
   ) {
     return [checker.getSymbolAtLocation(node.name), node.name];
@@ -529,7 +557,7 @@ function resolveDeclarationSymbol(
     return [checker.getSymbolAtLocation(node.name), node.name];
   }
   if (
-    (ts.isPropertyDeclaration(node) || ts.isPropertySignature(node)) &&
+    (ts.isPropertyDeclaration(node) || ts.isPropertySignatureDeclaration(node)) &&
     ts.isIdentifier(node.name)
   ) {
     // Only a class field or interface member (a named owner) becomes a
@@ -554,8 +582,8 @@ function resolveDeclarationSymbol(
  */
 function resolveRefTarget(
   node: ts.Node,
-  checker: ts.TypeChecker,
-  symbolInfos: Map<ts.Symbol, SymbolInfo>
+  checker: Checker,
+  symbolInfos: Map<number, SymbolInfo>
 ): SymbolInfo | undefined {
   return resolveRefTargetFromSymbol(checker.getSymbolAtLocation(node), checker, symbolInfos);
 }
@@ -567,28 +595,29 @@ function resolveRefTarget(
  * for a second identical lookup.
  */
 function resolveRefTargetFromSymbol(
-  raw: ts.Symbol | undefined,
-  checker: ts.TypeChecker,
-  symbolInfos: Map<ts.Symbol, SymbolInfo>
+  raw: TsSymbol | undefined,
+  checker: Checker,
+  symbolInfos: Map<number, SymbolInfo>
 ): SymbolInfo | undefined {
   const resolved = resolveAlias(raw, checker);
   if (!resolved) return undefined;
-  const info = symbolInfos.get(resolved);
+  const info = symbolInfos.get(resolved.id);
   if (info) return info;
   // A CommonJS export reaches its members through a transient copy of the
   // symbol; the declaration's own name still holds the pass-1 symbol.
-  const name = resolved.valueDeclaration && ts.getNameOfDeclaration(resolved.valueDeclaration);
+  const decl = resolved.valueDeclaration?.resolve();
+  const name = decl && ts.getNameOfDeclaration(decl);
   const declared = name && checker.getSymbolAtLocation(name);
-  return declared ? symbolInfos.get(declared) : undefined;
+  return declared ? symbolInfos.get(declared.id) : undefined;
 }
 
 /** Follow alias chain; returns undefined if input is undefined. */
 function resolveAlias(
-  sym: ts.Symbol | undefined,
-  checker: ts.TypeChecker
-): ts.Symbol | undefined {
+  sym: TsSymbol | undefined,
+  checker: Checker
+): TsSymbol | undefined {
   if (!sym) return undefined;
-  if ((sym.flags & ts.SymbolFlags.Alias) !== 0) {
+  if ((sym.flags & SymbolFlags.Alias) !== 0) {
     return checker.getAliasedSymbol(sym);
   }
   return sym;
