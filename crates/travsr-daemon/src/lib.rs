@@ -21,8 +21,8 @@ use ignore::WalkBuilder;
 use travsr_analysis::skeleton::{embed_texts_for_file, EmbedRichness};
 use travsr_core::{canonical_corpus, canonical_corpus_local, Language, SIGNATURE_FORMAT_VERSION};
 use travsr_indexer::{
-    hash_bytes, link_imports_aliased, link_imports_go, link_imports_python_fs, link_imports_rust,
-    parse_tsconfig_path_aliases, FfiMarker,
+    hash_bytes, link_imports_aliased, link_imports_go, link_imports_python_fs,
+    link_imports_rust_fs, parse_tsconfig_path_aliases, rust_workspace_crates, FfiMarker,
 };
 use travsr_plugin_host::PluginIndexer;
 use travsr_retrieval::compute_kcore;
@@ -422,6 +422,8 @@ fn index_paths_parallel(
                 // tsconfig `paths` aliases (e.g. @/* -> src/*) for TS/JS import
                 // resolution; read once per shard, empty for repos without one.
                 let ts_aliases = parse_tsconfig_path_aliases(&repo);
+                // #1120: sibling workspace crates for Rust `use` resolution.
+                let rust_crates = rust_workspace_crates(&repo);
                 for abs_path in shard {
                     let vname_path = abs_path
                         .strip_prefix(&repo)
@@ -483,7 +485,7 @@ fn index_paths_parallel(
                             link_imports_aliased(&out.nodes, &vname_path, &corpus, &ts_aliases)
                         }
                         Some(Language::Rust) => {
-                            link_imports_rust(&out.nodes, &vname_path, &corpus)
+                            link_imports_rust_fs(&out.nodes, &vname_path, &corpus, &repo, &rust_crates)
                         }
                         Some(Language::Python) => {
                             link_imports_python_fs(&out.nodes, &vname_path, &corpus, &repo)
@@ -1381,9 +1383,14 @@ fn phase_b_inline_needed(
 /// cover.
 const PHASE_B_DIRTY_SEQ: &str = "phase_b_dirty_seq";
 
-/// Whether git is in the middle of a rebase: its state directory exists.
-fn rebase_in_progress(git_dir: &Path) -> bool {
-    git_dir.join("rebase-merge").is_dir() || git_dir.join("rebase-apply").is_dir()
+/// Whether git is in the middle of a rebase (or a `git am`, which shares
+/// `rebase-apply/`): its state directory exists. The directory is resolved
+/// through git, so a linked worktree checks its own state, not the main
+/// checkout's (#798).
+fn rebase_in_progress(repo_root: &Path) -> bool {
+    ["rebase-merge", "rebase-apply"]
+        .iter()
+        .any(|dir| hook::resolve_git_path(repo_root, dir).is_dir())
 }
 
 /// Whether reindexing `path` can drop committed call edges: only a file in a
@@ -1480,16 +1487,17 @@ mod rebase_tests {
     /// evidence of one in progress; the state directories are (#L13).
     #[test]
     fn only_a_rebase_state_directory_means_a_rebase_is_in_progress() {
-        let git = tempfile::tempdir().unwrap();
-        std::fs::write(git.path().join("REBASE_HEAD"), "0b0492a\n").unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join(".git")).unwrap();
+        std::fs::write(repo.path().join(".git/REBASE_HEAD"), "0b0492a\n").unwrap();
         assert!(
-            !super::rebase_in_progress(git.path()),
+            !super::rebase_in_progress(repo.path()),
             "leftover REBASE_HEAD"
         );
         for dir in ["rebase-merge", "rebase-apply"] {
-            let g = tempfile::tempdir().unwrap();
-            std::fs::create_dir(g.path().join(dir)).unwrap();
-            assert!(super::rebase_in_progress(g.path()), "{dir}");
+            let r = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(r.path().join(".git").join(dir)).unwrap();
+            assert!(super::rebase_in_progress(r.path()), "{dir}");
         }
     }
 }
@@ -1930,10 +1938,10 @@ pub fn init_repo_with_progress(
 
     // L13: warn if a rebase is in progress — init during rebase risks indexing
     // conflict-marker noise into graph.db; the user should finish rebasing first.
-    if rebase_in_progress(&repo_root.join(".git")) {
+    if rebase_in_progress(repo_root) {
         eprintln!(
-            "warning: a git rebase is in progress, consider finishing or aborting it \
-             before running `travsr init` to avoid indexing conflict markers"
+            "warning: a git rebase or `git am` is in progress, consider finishing or \
+             aborting it before running `travsr init` to avoid indexing conflict markers"
         );
     }
 
@@ -6757,6 +6765,8 @@ pub fn reindex_files_reporting(
     // tsconfig `paths` aliases (e.g. @/* -> src/*) for TS/JS import resolution;
     // read once per batch, empty for repos without one.
     let ts_aliases = parse_tsconfig_path_aliases(repo_root);
+    // #1120: sibling workspace crates for Rust `use` resolution.
+    let rust_crates = rust_workspace_crates(repo_root);
 
     for abs_path in paths {
         let vname_path = abs_path
@@ -6829,7 +6839,9 @@ pub fn reindex_files_reporting(
             Some(Language::TypeScript) => {
                 link_imports_aliased(&out.nodes, &vname_path, &corpus, &ts_aliases)
             }
-            Some(Language::Rust) => link_imports_rust(&out.nodes, &vname_path, &corpus),
+            Some(Language::Rust) => {
+                link_imports_rust_fs(&out.nodes, &vname_path, &corpus, repo_root, &rust_crates)
+            }
             Some(Language::Python) => {
                 link_imports_python_fs(&out.nodes, &vname_path, &corpus, repo_root)
             }

@@ -154,10 +154,21 @@ fn cmd_chain_hook_body(hook: &str, bin: &str) -> String {
 /// (joining an absolute path replaces, a relative path appends). Falls back to
 /// `<repo_root>/.git/hooks` when git is unavailable (issue #586).
 fn resolve_hooks_dir(repo_root: &Path) -> PathBuf {
+    resolve_git_path(repo_root, "hooks")
+}
+
+/// `git rev-parse --git-path <what>` for `repo_root`, resolved against it.
+///
+/// Common-dir aware for shared state (`hooks`) and per-worktree for a
+/// worktree's own state (`rebase-merge`), so it is right for a standard repo,
+/// a linked worktree, `git init --separate-git-dir` and a submodule alike,
+/// all of which have a `.git` file rather than a directory except the first.
+/// Falls back to `<repo_root>/.git/<what>` when git cannot answer.
+pub(crate) fn resolve_git_path(repo_root: &Path, what: &str) -> PathBuf {
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["rev-parse", "--git-path", "hooks"])
+        .args(["rev-parse", "--git-path", what])
         .output();
     if let Ok(out) = out {
         if out.status.success() {
@@ -169,7 +180,7 @@ fn resolve_hooks_dir(repo_root: &Path) -> PathBuf {
             }
         }
     }
-    repo_root.join(".git/hooks")
+    repo_root.join(".git").join(what)
 }
 
 /// Install the Travsr git hooks in the repo's hooks directory.
