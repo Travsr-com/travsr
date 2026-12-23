@@ -178,7 +178,7 @@ fn collect_inheritance(
     let mut cursor = QueryCursor::new();
     let mut iter = cursor.matches(q, root, source);
     while let Some(m) = iter.next() {
-        for &cap in m.captures {
+        for &cap in m.captures() {
             let Some(name) = cap_names.get(cap.index as usize) else {
                 continue;
             };
@@ -234,7 +234,7 @@ fn extract_file_edges(
         let mut iter = cursor.matches(call_q, tree.root_node(), source.as_slice());
 
         while let Some(m) = iter.next() {
-            for &cap in m.captures {
+            for &cap in m.captures() {
                 let Some(cap_name) = cap_names.get(cap.index as usize) else {
                     continue;
                 };
@@ -278,7 +278,7 @@ fn extract_file_edges(
                 match cap_name.as_str() {
                     "call.method" => {
                         let recv_type = m
-                            .captures
+                            .captures()
                             .iter()
                             .find(|c| {
                                 cap_names.get(c.index as usize).map(String::as_str)
@@ -355,7 +355,7 @@ fn extract_file_edges(
         while let Some(m) = iter.next() {
             let mut class_name: Option<&str> = None;
             let mut base_name: Option<&str> = None;
-            for &cap in m.captures {
+            for &cap in m.captures() {
                 let Some(cap_name) = cap_names.get(cap.index as usize) else {
                     continue;
                 };
@@ -394,7 +394,7 @@ fn extract_file_edges(
         while let Some(m) = iter.next() {
             let mut class_name: Option<&str> = None;
             let mut iface_name: Option<&str> = None;
-            for &cap in m.captures {
+            for &cap in m.captures() {
                 let Some(cap_name) = cap_names.get(cap.index as usize) else {
                     continue;
                 };
@@ -883,7 +883,7 @@ mod tests {
         let mut cursor = QueryCursor::new();
         let mut iter = cursor.matches(&query, tree.root_node(), source);
         while let Some(m) = iter.next() {
-            for &cap in m.captures {
+            for &cap in m.captures() {
                 let cap_name = cap_names.get(cap.index as usize).map(String::as_str);
                 if cap_name != Some("call.method") {
                     continue;
@@ -892,7 +892,7 @@ mod tests {
                     continue;
                 }
                 let caller_class = find_enclosing_fn_ts(cap.node, source).and_then(|(_, c)| c);
-                let recv = m.captures.iter().find(|c| {
+                let recv = m.captures().iter().find(|c| {
                     cap_names.get(c.index as usize).map(String::as_str) == Some("call.recv")
                 });
                 return recv.and_then(|r| resolve_receiver_type_ts(r.node, source, &caller_class));
