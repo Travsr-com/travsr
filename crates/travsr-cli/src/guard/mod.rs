@@ -203,6 +203,20 @@ fn decide() -> policy::Decision {
         return policy::Decision::unreadable_payload();
     };
     let repo_root = repo_root_for(&input);
+    // RFC-031: a workspace root has no index of its own, so each member decides.
+    let workspace = repo_root
+        .is_none()
+        .then(|| travsr_store::workspace::find_workspace_root(&start_dir(&input)?))
+        .flatten();
+    if let Some(ws) = workspace {
+        let mode = resolve_mode(Some(&ws));
+        return travsr_store::workspace::read_members(&ws)
+            .unwrap_or_default()
+            .iter()
+            .map(|m| policy::decide(&input, mode, Some(m)))
+            .find(|d| !matches!(d.output, payload::HookOutput::Neutral))
+            .unwrap_or_else(policy::Decision::no_member_answers);
+    }
     let mode = resolve_mode(repo_root.as_deref());
     policy::decide(&input, mode, repo_root.as_deref())
 }
@@ -227,19 +241,22 @@ fn read_payload() -> Option<HookInput> {
 /// fail-open condition, since a repo with no `.travsr` has no graph to redirect
 /// to either.
 fn repo_root_for(input: &HookInput) -> Option<PathBuf> {
+    // The read resolver: a linked worktree indexed by its own checkout keeps
+    // its own graph, and one that is not falls back to the main worktree's,
+    // which is the index the agent's MCP session is reading from too.
+    crate::repo::find_git_root(&start_dir(input)?).ok()
+}
+
+fn start_dir(input: &HookInput) -> Option<PathBuf> {
     // The host documents `cwd` as absolute. Anchoring a relative one to the
     // guard's own working directory rather than trusting it is what keeps a
     // relative payload from resolving a repo root that no file path can then
     // be made relative to.
-    let start = match input.cwd.as_deref().map(PathBuf::from) {
+    Some(match input.cwd.as_deref().map(PathBuf::from) {
         Some(p) if p.is_absolute() => p,
         Some(p) => std::env::current_dir().ok()?.join(p),
         None => std::env::current_dir().ok()?,
-    };
-    // The read resolver: a linked worktree indexed by its own checkout keeps
-    // its own graph, and one that is not falls back to the main worktree's,
-    // which is the index the agent's MCP session is reading from too.
-    crate::repo::find_git_root(&start).ok()
+    })
 }
 
 #[cfg(test)]

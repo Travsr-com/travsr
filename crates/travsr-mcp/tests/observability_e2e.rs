@@ -19,7 +19,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use assert_cmd::cargo::cargo_bin;
+mod support;
+use support::cargo_bin;
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -351,6 +352,46 @@ fn ac5c_explicit_repo_arg_matches_a_real_registry_key() {
         "a real, live registry key must resolve successfully when passed as `repo`, \
          got the anti-probe 'unknown repo' error instead (repo disambiguation is \
          unusable end-to-end for every global-mode tool, not just #636's): {payload}"
+    );
+}
+
+/// #1117 / #1110 through the real dispatcher: the basename `repos_list` prints
+/// selects its repo, and a basename two checkouts share is an `isError`
+/// answer naming both, not a silent pick.
+#[test]
+fn repo_arg_by_basename_resolves_or_reports_ambiguity_end_to_end() {
+    let fake_home = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let home = [("HOME", &*fake_home.path().to_string_lossy())];
+    let first = tmp.path().join("x/demo");
+    std::fs::create_dir_all(&first).unwrap();
+    init_test_repo_env(&first, &home);
+
+    let call = call_msg("get_index_status", serde_json::json!({ "repo": "demo" }));
+    let responses = run_mcp_global(fake_home.path(), &[INIT_MSG, &call]);
+    let payload = envelope_json(&tool_text(&responses[1]));
+    assert!(
+        payload.get("error").is_none(),
+        "basename must resolve: {payload}"
+    );
+
+    let second = tmp.path().join("y/demo");
+    std::fs::create_dir_all(&second).unwrap();
+    init_test_repo_env(&second, &home);
+    let responses = run_mcp_global(fake_home.path(), &[INIT_MSG, &call]);
+    assert_eq!(
+        responses[1]["result"]["isError"], true,
+        "got: {}",
+        responses[1]
+    );
+    // Read the message out of the JSON envelope: Windows paths are escaped there.
+    let payload = envelope_json(&tool_text(&responses[1]));
+    let err = payload["error"].as_str().unwrap_or_default();
+    assert!(err.contains("ambiguous repo 'demo'"), "got: {payload}");
+    assert!(
+        err.contains(&registry_key_for(fake_home.path(), &first))
+            && err.contains(&registry_key_for(fake_home.path(), &second)),
+        "both checkouts must be named: {err}"
     );
 }
 
