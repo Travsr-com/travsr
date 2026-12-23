@@ -385,6 +385,7 @@ pub(super) struct SourceResponse {
     /// index knows, so the page can mark its whole body.
     #[serde(skip_serializing_if = "Option::is_none")]
     end_line: Option<usize>,
+    index_matches_source: bool,
     lines: Vec<SourceLine>,
 }
 
@@ -491,6 +492,16 @@ pub(super) async fn source(
     if text.iter().take(8192).any(|b| *b == 0) {
         return Err(bad("not a text file"));
     }
+    use sha2::{Digest, Sha256};
+    let actual_hash: String = Sha256::digest(&text)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let index_matches_source = travsr_store::SqliteStore::open_read_only(&repo.db_path())
+        .and_then(|store| store.get_file_hash(&wanted))
+        .ok()
+        .flatten()
+        .is_some_and(|hash| hash == actual_hash);
     let text = String::from_utf8_lossy(&text);
     let all: Vec<&str> = text.lines().collect();
     let lines = peek_window(line, all.len())
@@ -507,6 +518,7 @@ pub(super) async fn source(
         path: rel,
         line,
         end_line,
+        index_matches_source,
         lines,
     }))
 }
