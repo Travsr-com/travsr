@@ -10,6 +10,8 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+mod federation;
+pub use federation::repository_connection;
 mod observability;
 mod protocol;
 pub mod query;
@@ -17,6 +19,7 @@ mod rerank;
 mod sanitize;
 mod seed;
 mod server;
+pub use server::{browse_global_tool_call, browse_tool_call, BROWSE_TOOLS, DIRECT_ONLY_TOOLS};
 pub use server::{tools_list as stdio_tools_list, tools_list_global as global_tools_list};
 pub mod session;
 pub mod sse;
@@ -31,20 +34,24 @@ pub use sse::{router as sse_router, AppState};
 // which run the same occurrence-store read as the MCP tools against a locally
 // opened store. The rest of `tools` stays private (MCP-only surface).
 pub use tools::{
-    find_pattern, find_pattern_raw, find_references, find_references_structured, ResolvedSymbol,
-    StructuredReferences,
+    find_pattern, find_pattern_raw, find_references, find_references_resolution,
+    find_references_structured, ResolvedSymbol, StructuredReferences,
 };
 // Re-exported for the `travsr graph` CLI subcommand.
 pub use query::AMBIGUOUS_DISPLAY_LIMIT;
 // #645 WS-B: the CLI `status` surface reuses this exact classifier so the CLI
 // and MCP notes never disagree about an index/HEAD mismatch.
 pub use tools::head_index_mismatch_note;
-pub use tools::{check_architecture_invariants, InvariantReport, PROVENANCE_FILTERS};
+pub use tools::{
+    check_architecture_invariants, get_graph_json_global, GraphJsonParams, InvariantReport,
+    PROVENANCE_FILTERS,
+};
 // The CLI surfaces the same call-graph completeness note as the MCP tools.
 // Shared rather than reimplemented: the doc on `phase_b_degraded_note` already
 // promised the two would never disagree, and until now only the MCP side used
 // it, so a terminal user got an empty answer with no indication why.
 pub use tools::phase_b_degraded_note;
+pub use tools::{for_vcs, plain_wording};
 // #448: exported solely so `travsr-daemon` can assert its own `SKIP_DIRS` still
 // matches this copy. The dependency edge runs daemon → mcp, so the equality can
 // only be checked from that side; without it a future edit to the daemon's list
@@ -65,7 +72,7 @@ pub use rerank::{
     install_model_blocking as install_rerank_model, model_installed as rerank_model_installed,
 };
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use travsr_store::SqliteStore;
@@ -107,6 +114,9 @@ pub fn serve_stdio(db_path: &Path) -> anyhow::Result<()> {
     if let Ok(cwd) = std::env::current_dir() {
         tools::set_launch_cwd(cwd);
     }
+    // #1049: fingerprint the binary on disk now, so a later tool call can warn
+    // if this long-lived server is left running after a rebuild.
+    server::record_startup_exe();
     // Inject the embed KNN hook so get_context's semantic seed selection (Step 4)
     // works in standalone `travsr mcp --stdio` mode, not just daemon mode.
     inject_embed_hook(&mut store, db_path);
@@ -125,8 +135,24 @@ pub fn serve_stdio_global() -> anyhow::Result<()> {
     if let Ok(cwd) = std::env::current_dir() {
         tools::set_launch_cwd(cwd);
     }
+    // #1049: same rebuilt-under-a-live-server guard as `serve_stdio`.
+    server::record_startup_exe();
     rerank::warm_background();
     server::run_global()
+}
+
+/// Global mode scoped to one workspace's members (RFC-031 D6): `repo` selects
+/// a member, and omitting it fans out across the members only.
+pub fn serve_stdio_workspace(root: PathBuf) -> anyhow::Result<()> {
+    // A wrong path would otherwise start a server that answers for no repo.
+    travsr_store::workspace::read_members(&root).with_context(|| {
+        format!(
+            "{} is not a travsr workspace; run `travsr init` there first",
+            root.display()
+        )
+    })?;
+    server::set_workspace(root);
+    serve_stdio_global()
 }
 
 /// The lazily-armed embed hooks for one repo, as installed on a `SqliteStore`.
@@ -456,6 +482,18 @@ fn build_embed_hooks(store: &SqliteStore, db_path: &Path) -> Option<EmbedHooks> 
 
 #[cfg(test)]
 mod tests {
+    /// A folder with no workspace manifest fails before serving, instead of
+    /// starting a server that answers for no repo.
+    #[test]
+    fn serve_stdio_workspace_refuses_a_folder_without_a_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let err = super::serve_stdio_workspace(tmp.path().to_path_buf()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("not a travsr workspace"),
+            "{err:#}"
+        );
+    }
+
     /// A repo that never ran `travsr embed init` has no backend, even when the
     /// machine has one installed and active: nothing starts, which is what
     /// `daemon status` and `embed status` already report for it.

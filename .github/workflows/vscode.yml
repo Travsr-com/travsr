@@ -69,10 +69,11 @@ jobs:
         # Audit only what ships in the .vsix (production `dependencies`). The
         # extension bundles no devDependencies, so vulns in the build/test
         # toolchain (@vscode/vsce, mocha, @vscode/test-electron and their
-        # transitive glob/minimatch/brace-expansion) never reach a user. Those
-        # are also currently unfixable: vsce requires the old-API minimatch/glob
-        # and the security patches only exist in incompatible new majors. Revisit
-        # (drop --omit=dev) once vsce ships a release on the patched deps.
+        # transitive glob/minimatch/brace-expansion) never reach a user. vsce's
+        # minimatch is overridden to a patched 11.x in package.json; the rest
+        # (mocha's glob, ovsx) are still unfixable because the security patches
+        # only exist in incompatible new majors. Revisit (drop --omit=dev) once
+        # those tools ship releases on the patched deps.
         run: npm audit --omit=dev --audit-level=high
 
       - name: Type-check
