@@ -212,6 +212,10 @@ jobs:
               node dist/travsr-lib/travsr-lsif-py \
               --root packages/travsr-lsif-py/fixtures/simple > dump.lsif
             grep -q '"label":"referenceResult"' dump.lsif
+            docker run --rm -v "$PWD:/w" -w /w "$image" \
+              node dist/travsr-lib/travsr-lsif-ts \
+              --project packages/travsr-lsif-ts/fixtures/tsconfig.json > dump.lsif
+            grep -q '"label":"referenceResult"' dump.lsif
           done
 
       # Asserts one narrow thing: the --omit=dev tree carries no native addon.
