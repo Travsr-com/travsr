@@ -5,10 +5,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod federation;
 pub mod fts_tokenize;
 pub mod migration;
 pub mod registry;
 mod seed_lexicon;
+pub mod workspace;
 
 pub use migration::{Migration, MigrationRunner, StoreMigratable};
 
@@ -1097,6 +1099,23 @@ pub trait Store {
     }
 }
 
+/// Batched, read-only input to graph ranking algorithms.
+pub trait GraphReader {
+    /// Lookup nodes within the reader's identity space.
+    fn read_nodes(&self, ids: &[NodeId]) -> Result<Vec<Node>, StoreError>;
+    /// Read outgoing edges for a batch of node identities.
+    fn read_outgoing(&self, ids: &[NodeId]) -> Result<Vec<Edge>, StoreError>;
+}
+
+impl<S: Store> GraphReader for S {
+    fn read_nodes(&self, ids: &[NodeId]) -> Result<Vec<Node>, StoreError> {
+        self.get_nodes(ids)
+    }
+    fn read_outgoing(&self, ids: &[NodeId]) -> Result<Vec<Edge>, StoreError> {
+        self.iter_edges_from_batch(ids)
+    }
+}
+
 /// One file's worth of parsed graph data, ready to write in a batch transaction.
 ///
 /// Produced by the parallel parse workers in `travsr-daemon` and consumed by
@@ -1204,6 +1223,12 @@ fn backfill_counts(node_count: i64, map_count: i64) -> (i64, i64) {
 /// for both platforms so the rest of the code needs no `cfg`: unix fills two
 /// members and leaves the third zero, windows fills all three.
 type FileIdentity = (u64, u64, u64);
+
+/// Compiler occurrences with the manifest snapshot they were captured against.
+type ExternalReferenceSnapshot = (
+    Vec<travsr_core::ExternalReference>,
+    Option<Vec<(String, String)>>,
+);
 
 /// Identity of the file currently at `path`, or `None` when it cannot be
 /// stat-ed (absent, or unreadable), which callers treat the same as gone.
@@ -2354,6 +2379,25 @@ impl SqliteStore {
         .map_err(|e| StoreError::Database(e.to_string()))
     }
 
+    /// Return the indexed paths and hashes for supported package manifests.
+    pub fn package_manifest_hashes(&self) -> Result<Vec<(String, String)>, StoreError> {
+        let result = (|| -> AnyResult<Vec<(String, String)>> {
+            let mut statement = self.conn.prepare(
+                "SELECT path, sha256 FROM files \
+                 WHERE path IN ('Cargo.toml', 'package.json', 'go.mod', 'pyproject.toml', \
+                                'composer.json', 'pubspec.yaml', 'pom.xml') \
+                    OR path LIKE '%/Cargo.toml' OR path LIKE '%/package.json' \
+                    OR path LIKE '%/go.mod' OR path LIKE '%/pyproject.toml' \
+                    OR path LIKE '%/composer.json' OR path LIKE '%/pubspec.yaml' \
+                    OR path LIKE '%/pom.xml' OR path LIKE '%.csproj' \
+                 ORDER BY path",
+            )?;
+            let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })();
+        result.map_err(|error| StoreError::Database(error.to_string()))
+    }
+
     pub fn get_file_hash(&self, path: &str) -> Result<Option<String>, StoreError> {
         self.conn
             .query_row(
@@ -2364,6 +2408,27 @@ impl SqliteStore {
             .optional()
             .context("reading file hash")
             .map_err(|e| StoreError::Database(e.to_string()))
+    }
+
+    /// The indexed file paths under directory `dir` (repo-relative, `/`
+    /// separated). A range over the `path` key, so it reads only those rows.
+    pub fn file_paths_under(&self, dir: &str) -> Result<Vec<String>, StoreError> {
+        (|| -> AnyResult<Vec<String>> {
+            let dir = dir.trim_end_matches('/');
+            // `0` sorts right after `/`, so the range is exactly `dir/...`.
+            let mut stmt = self
+                .conn
+                .prepare("SELECT path FROM files WHERE path > ?1 AND path < ?2")
+                .context("preparing file_paths_under")?;
+            let rows = stmt
+                .query_map(params![format!("{dir}/"), format!("{dir}0")], |row| {
+                    row.get::<_, String>(0)
+                })
+                .context("executing file_paths_under")?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .context("collecting file_paths_under")
+        })()
+        .map_err(|e| StoreError::Database(e.to_string()))
     }
 
     pub fn put_file_hash(&mut self, path: &str, hex: &str) -> Result<(), StoreError> {
@@ -2925,6 +2990,88 @@ impl SqliteStore {
         .map_err(|e| StoreError::Database(e.to_string()))
     }
 
+    /// Delete the stored nodes among `ids`, with their edges and FTS rows, as
+    /// [`Self::delete_nodes_for_path`] does for a path. An id that is not stored
+    /// costs one lookup. Returns the number of nodes removed.
+    pub fn delete_nodes_by_id(&mut self, ids: &[NodeId]) -> Result<u64, StoreError> {
+        (|| -> AnyResult<u64> {
+            let tx = self
+                .conn
+                .transaction()
+                .context("starting delete transaction")?;
+            let mut removed = 0u64;
+            // #299 F7: `edge_sites` has no FK cascade; as in `delete_file`, a
+            // site into or out of a node that is gone for good goes too. It has
+            // no index on `dst`, so the ids go in a temp table and one delete
+            // scans it once, not once per node.
+            tx.execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS _deleted_nodes(id INTEGER PRIMARY KEY); \
+                 DELETE FROM _deleted_nodes;",
+            )
+            .context("creating _deleted_nodes temp table")?;
+            for id in ids {
+                let id = node_id_to_i64(*id);
+                let stored = tx
+                    .prepare_cached("SELECT 1 FROM nodes WHERE id = ?1")?
+                    .exists(params![id])
+                    .context("looking up node to delete")?;
+                if !stored {
+                    continue;
+                }
+                tx.execute("DELETE FROM edges WHERE src = ?1 OR dst = ?1", params![id])
+                    .context("deleting edges for node")?;
+                tx.prepare_cached("INSERT OR IGNORE INTO _deleted_nodes(id) VALUES(?1)")?
+                    .execute(params![id])
+                    .context("recording deleted node id")?;
+                let tokens: Option<String> = tx
+                    .query_row(
+                        "SELECT tokens FROM nodes_fts_map WHERE node_id = ?1",
+                        params![id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .context("loading FTS tokens for node")?;
+                if let Some(tokens) = tokens {
+                    tx.execute(
+                        "INSERT INTO nodes_fts(nodes_fts, rowid, tokens) VALUES('delete', ?1, ?2)",
+                        params![id, tokens],
+                    )
+                    .context("retracting FTS row for node")?;
+                    tx.execute("DELETE FROM nodes_fts_map WHERE node_id = ?1", params![id])
+                        .context("removing nodes_fts_map row for node")?;
+                    Self::vocab_decrement(&tx, &tokens)?;
+                }
+                tx.execute(
+                    "INSERT INTO nodes_fts_words(nodes_fts_words, rowid, sig, path) \
+                     SELECT 'delete', node_id, sig_words, path_words \
+                     FROM nodes_fts_words_map WHERE node_id = ?1",
+                    params![id],
+                )
+                .context("retracting FTS word row for node")?;
+                tx.execute(
+                    "DELETE FROM nodes_fts_words_map WHERE node_id = ?1",
+                    params![id],
+                )
+                .context("removing nodes_fts_words_map row for node")?;
+                removed += tx
+                    .execute("DELETE FROM nodes WHERE id = ?1", params![id])
+                    .context("deleting node")? as u64;
+            }
+            if removed > 0 {
+                tx.execute(
+                    "DELETE FROM edge_sites \
+                     WHERE src IN (SELECT id FROM _deleted_nodes) \
+                        OR dst IN (SELECT id FROM _deleted_nodes)",
+                    [],
+                )
+                .context("deleting edge_sites for nodes")?;
+            }
+            tx.commit().context("committing delete transaction")?;
+            Ok(removed)
+        })()
+        .map_err(|e| StoreError::Database(format!("{e:#}")))
+    }
+
     /// True file-deletion GC: removes all nodes, both-direction edges, FTS rows,
     /// and the `files` hash row for `path`. Returns the set of caller file paths
     /// that had inbound edges to the deleted nodes so the daemon can enqueue them
@@ -2936,7 +3083,8 @@ impl SqliteStore {
         (|| -> AnyResult<DirtySet> {
             let tx = self
                 .conn
-                .transaction()
+                // IMMEDIATE, as in `reindex_replace`: it reads before it writes.
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .context("starting delete_file transaction")?;
 
             // Collect callers BEFORE any delete.
@@ -3087,9 +3235,12 @@ impl SqliteStore {
         content: Option<&str>,
     ) -> Result<ReplaceReport, StoreError> {
         (|| -> AnyResult<ReplaceReport> {
+            // IMMEDIATE: a deferred transaction that reads first cannot wait
+            // for the write lock, so another writer failed it at once with
+            // "database is locked" and a watch burst lost the file (#1171).
             let tx = self
                 .conn
-                .transaction()
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .context("starting reindex_replace transaction")?;
 
             // Snapshot old NodeIds (i64) before any delete.
@@ -3886,7 +4037,7 @@ impl SqliteStore {
                 preserved_any: !preserved.is_empty(),
             })
         })()
-        .map_err(|e| StoreError::Database(e.to_string()))
+        .map_err(|e| StoreError::Database(format!("{e:#}")))
     }
 
     /// Tier-2 disk-vs-graph reconciliation with §6.5 safety guards.
@@ -4727,6 +4878,18 @@ LIMIT ?4",
         .map_err(|e| StoreError::Database(e.to_string()))
     }
 
+    /// Read only the paths of nodes of a given kind for graph overviews.
+    pub fn node_paths_by_kind(&self, kind: &str) -> Result<Vec<String>, StoreError> {
+        (|| -> AnyResult<Vec<String>> {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT path FROM nodes WHERE kind = ?1")?;
+            let rows = stmt.query_map([kind], |row| row.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })()
+        .map_err(|e| StoreError::Database(e.to_string()))
+    }
+
     /// Fetch all nodes of a given `kind` (full-table scan — use for cheap kinds like "file").
     pub fn nodes_by_kind(&self, kind: &str) -> Result<Vec<Node>, StoreError> {
         (|| -> AnyResult<Vec<Node>> {
@@ -4988,57 +5151,106 @@ LIMIT ?4",
         provenance: &str,
     ) -> Result<Vec<(String, String)>, StoreError> {
         (|| -> AnyResult<Vec<(String, String)>> {
-            // Built as SQL rather than a bound parameter because the shape of the
-            // predicate differs per mode, not just its value. `provenance` is
-            // never interpolated: the exact-match arm binds it.
-            let (pred_e1, pred_e2, pred_e, bind_exact) = match provenance {
-                "" => ("", "", "", false),
-                "ratified" => (
-                    " AND e1.provenance <> 'live'",
-                    " AND e2.provenance <> 'live'",
-                    " AND e.provenance <> 'live'",
-                    false,
-                ),
-                _ => (
-                    " AND e1.provenance = ?1",
-                    " AND e2.provenance = ?1",
-                    " AND e.provenance = ?1",
-                    true,
-                ),
-            };
-            let sql = format!(
-                "SELECT DISTINCT src, dst FROM (
-                         SELECT n1.path AS src, n2.path AS dst
-                         FROM edges e1
-                         JOIN nodes n1 ON n1.id = e1.src
-                         JOIN edges e2 ON e2.src = e1.dst AND e2.kind = 'resolves-to'
-                         JOIN nodes n2 ON n2.id = e2.dst
-                         WHERE e1.kind = 'depends'{pred_e1}{pred_e2}
-                         UNION ALL
-                         SELECT ns.path AS src, nd.path AS dst
-                         FROM edges e
-                         JOIN nodes ns ON ns.id = e.src
-                         JOIN nodes nd ON nd.id = e.dst
-                         WHERE e.kind IN ('resolves-to', 'ref/call'){pred_e}
-                     )
-                     WHERE src <> '' AND dst <> '' AND src <> dst"
-            );
-            let mut stmt = self
+            use std::collections::{HashMap, HashSet};
+
+            // All scans observe one SQLite snapshot. The caller may already be
+            // inside a store transaction, in which case that snapshot suffices.
+            let snapshot = self
                 .conn
-                .prepare(&sql)
-                .context("preparing resolved_dep_pairs query")?;
-            let map_row =
-                |row: &rusqlite::Row<'_>| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?));
-            let rows = if bind_exact {
-                stmt.query_map([provenance], map_row)
-            } else {
-                stmt.query_map([], map_row)
+                .is_autocommit()
+                .then(|| self.conn.unchecked_transaction())
+                .transpose()?;
+            let mut paths = Vec::new();
+            let mut path_ids: HashMap<String, usize> = HashMap::new();
+            let mut nodes = HashMap::new();
+            {
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT id, path FROM nodes WHERE path <> ''")?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let node: i64 = row.get(0)?;
+                    let path = row.get_ref(1)?.as_str()?;
+                    let id = if let Some(&id) = path_ids.get(path) {
+                        id
+                    } else {
+                        let id = paths.len();
+                        paths.push(path.to_owned());
+                        path_ids.insert(path.to_owned(), id);
+                        id
+                    };
+                    nodes.insert(node, id);
+                }
             }
-            .context("executing resolved_dep_pairs query")?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row.context("decoding resolved_dep_pairs row")?);
+            // Resolve file paths once per node. This avoids two random node-table
+            // lookups for each call edge and groups the result by compact path IDs.
+            let (predicate, exact) = match provenance {
+                "" => ("", false),
+                "ratified" => (" AND provenance <> 'live'", false),
+                _ => (" AND provenance = ?1", true),
+            };
+            let mut pairs = HashSet::new();
+            let mut resolved_imports: HashMap<i64, Vec<usize>> = HashMap::new();
+            {
+                let sql = format!(
+                    "SELECT src, dst, kind FROM edges \
+                     WHERE kind IN ('resolves-to', 'ref/call'){predicate}"
+                );
+                let mut stmt = self.conn.prepare(&sql)?;
+                let mut rows = if exact {
+                    stmt.query([provenance])?
+                } else {
+                    stmt.query([])?
+                };
+                while let Some(row) = rows.next()? {
+                    let src: i64 = row.get(0)?;
+                    let dst: i64 = row.get(1)?;
+                    let Some(&target) = nodes.get(&dst) else {
+                        continue;
+                    };
+                    if row.get_ref(2)?.as_str()? == "resolves-to" {
+                        resolved_imports.entry(src).or_default().push(target);
+                    }
+                    if let Some(&source) = nodes.get(&src) {
+                        if source != target {
+                            pairs.insert((source, target));
+                        }
+                    }
+                }
             }
+            // Compose depends -> resolves-to just as the former SQL join did.
+            // A repository with no resolved imports can skip this scan entirely.
+            if !resolved_imports.is_empty() {
+                let sql = format!("SELECT src, dst FROM edges WHERE kind = 'depends'{predicate}");
+                let mut stmt = self.conn.prepare(&sql)?;
+                let mut rows = if exact {
+                    stmt.query([provenance])?
+                } else {
+                    stmt.query([])?
+                };
+                while let Some(row) = rows.next()? {
+                    let src: i64 = row.get(0)?;
+                    let dst: i64 = row.get(1)?;
+                    if let (Some(&source), Some(targets)) =
+                        (nodes.get(&src), resolved_imports.get(&dst))
+                    {
+                        pairs.extend(
+                            targets
+                                .iter()
+                                .filter(|&&target| source != target)
+                                .map(|&target| (source, target)),
+                        );
+                    }
+                }
+            }
+            if let Some(snapshot) = snapshot {
+                snapshot.commit()?;
+            }
+            let mut out: Vec<_> = pairs
+                .into_iter()
+                .map(|(src, dst)| (paths[src].clone(), paths[dst].clone()))
+                .collect();
+            out.sort_unstable();
             Ok(out)
         })()
         .map_err(|e| StoreError::Database(e.to_string()))
@@ -5477,6 +5689,45 @@ LIMIT ?4",
             Ok(out)
         })()
         .map_err(|e| StoreError::Database(e.to_string()))
+    }
+
+    /// Replace external semantic occurrences and their source manifest snapshot.
+    pub fn replace_external_references(
+        &mut self,
+        references: &[travsr_core::ExternalReference],
+    ) -> Result<(), StoreError> {
+        let manifests = self.package_manifest_hashes()?;
+        let value =
+            serde_json::json!({"references": references, "manifests": manifests}).to_string();
+        self.set_meta("external_references_v1", &value)
+    }
+
+    /// Read compiler occurrences and the associated manifest snapshot together.
+    pub fn external_reference_snapshot(&self) -> Result<ExternalReferenceSnapshot, StoreError> {
+        let Some(value) = self.get_meta("external_references_v1")? else {
+            return Ok((Vec::new(), None));
+        };
+        let mut value: serde_json::Value = serde_json::from_str(&value)
+            .map_err(|error| StoreError::Database(error.to_string()))?;
+        let manifests = serde_json::from_value(value["manifests"].take())
+            .map_err(|error| StoreError::Database(error.to_string()))?;
+        let references = serde_json::from_value(value["references"].take())
+            .map_err(|error| StoreError::Database(error.to_string()))?;
+        Ok((references, Some(manifests)))
+    }
+
+    /// Read compiler-resolved occurrences; older indexes have none.
+    pub fn external_references(&self) -> Result<Vec<travsr_core::ExternalReference>, StoreError> {
+        self.external_reference_snapshot()
+            .map(|(references, _)| references)
+    }
+
+    /// Return the indexed manifest snapshot associated with external occurrences.
+    pub fn external_reference_manifests(
+        &self,
+    ) -> Result<Option<Vec<(String, String)>>, StoreError> {
+        self.external_reference_snapshot()
+            .map(|(_, manifests)| manifests)
     }
 
     pub fn get_meta(&self, key: &str) -> Result<Option<String>, StoreError> {
@@ -12848,6 +13099,42 @@ mod tests {
         assert_eq!(count, 0, "zero-line and self-loop rows are skipped");
     }
 
+    /// A node deleted by id takes its occurrence sites, call and field, in
+    /// both directions with it, as `delete_file` does; other sites stay.
+    #[test]
+    fn delete_nodes_by_id_removes_its_sites() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let mut node = |sig: &str| {
+            let n = travsr_core::Node::new(
+                travsr_core::VName::new("c", "", "a.rs", "rust", sig),
+                "function",
+            );
+            store.put_node(&n).unwrap();
+            n.id
+        };
+        let (gone, caller, callee, other) = (
+            node("fn:gone"),
+            node("fn:caller"),
+            node("fn:callee"),
+            node("fn:other"),
+        );
+        store
+            .record_edge_sites(&[(caller, gone, 3, None), (gone, callee, 4, None)])
+            .unwrap();
+        store
+            .record_field_sites(&[(caller, gone, 5, None)])
+            .unwrap();
+        store
+            .record_edge_sites(&[(caller, other, 6, None)])
+            .unwrap();
+        assert_eq!(store.delete_nodes_by_id(&[gone]).unwrap(), 1);
+        let count: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM edge_sites", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1, "only the site between surviving nodes is left");
+    }
+
     #[test]
     fn reference_sites_empty_when_no_occurrences() {
         let store = SqliteStore::open_in_memory().unwrap();
@@ -13332,6 +13619,39 @@ mod tests {
             .map(|(_, sig, _, _)| sig)
             .collect();
         assert_eq!(got, vec!["fn:Zoo.feed".to_string()]);
+    }
+
+    #[test]
+    fn reindex_replace_waits_for_another_writer() {
+        // #1171: a watch burst lost files to "database is locked" while another
+        // connection wrote. The write must wait out the busy timeout instead.
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("graph.db");
+        let mut store = SqliteStore::open(&db).unwrap();
+        let node = travsr_core::Node::new(
+            travsr_core::VName::new("c", "", "a.rs", "rust", "fn:a"),
+            "function",
+        );
+        store.put_node(&node).unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn({
+            let db = db.clone();
+            move || {
+                let conn = rusqlite::Connection::open(&db).unwrap();
+                conn.execute_batch(
+                    "BEGIN IMMEDIATE; INSERT OR REPLACE INTO meta(key, value) VALUES('x', 'y');",
+                )
+                .unwrap();
+                locked_tx.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                conn.execute_batch("COMMIT").unwrap();
+            }
+        });
+        locked_rx.recv().unwrap();
+        store
+            .reindex_replace("c", "a.rs", &[node], &[], "h", None)
+            .unwrap();
+        writer.join().unwrap();
     }
 
     #[test]
@@ -15598,6 +15918,24 @@ mod tests {
         let got = store.get_file_hash("src/foo.ts").unwrap();
         assert_eq!(got, Some("abc123".to_string()));
         assert!(store.get_file_hash("nonexistent.ts").unwrap().is_none());
+    }
+
+    #[test]
+    fn file_paths_under_lists_only_that_directory() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        for p in [
+            "mv1/a.ts",
+            "mv1/in/b.ts",
+            "mv10/c.ts",
+            "mv1.ts",
+            "mv1-x/d.ts",
+        ] {
+            store.put_file_hash(p, "h").unwrap();
+        }
+        let mut got = store.file_paths_under("mv1").unwrap();
+        got.sort();
+        assert_eq!(got, vec!["mv1/a.ts", "mv1/in/b.ts"]);
+        assert!(store.file_paths_under("").unwrap().is_empty());
     }
 
     #[test]

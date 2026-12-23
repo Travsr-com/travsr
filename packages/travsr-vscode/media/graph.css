@@ -286,12 +286,7 @@ input[type=range] { width: 72px; accent-color: var(--green-300); cursor: pointer
 /* ── Main ────────────────────────────────────────────────────────────────── */
 #main {
   flex: 1; display: flex; min-height: 0; position: relative;
-  background-color: #121212;
-  background-image:
-    radial-gradient(1000px 580px at 58% 34%, rgba(134,223,134,.048), transparent 60%),
-    radial-gradient(850px 650px at 16% 82%, rgba(251,146,60,.03), transparent 56%),
-    radial-gradient(circle, #1e1e1e 1px, transparent 1px);
-  background-size: 100% 100%, 100% 100%, 26px 26px;
+  background: var(--bg);
   overflow: hidden;
 }
 #cy {
@@ -307,7 +302,8 @@ input[type=range] { width: 72px; accent-color: var(--green-300); cursor: pointer
 body.fx-off #fxAurora,
 body.fx-off #bgfx,
 body.fx-off #spotlight,
-body.fx-off #halo { display: none; }
+body.fx-off #halo,
+#grp-fx { display: none; }
 .blob { position: absolute; width: 55vw; height: 55vw; border-radius: 50%; will-change: transform; }
 .b1 { background: radial-gradient(circle, rgba(134,223,134,.12), transparent 62%);
   top: -15%; left: 33%; animation: drift1 38s ease-in-out infinite alternate; }
@@ -366,7 +362,7 @@ body.fx-off #halo { display: none; }
 /* Go-to-definition arrow in blast report list */
 .blast-goto {
   background: none; border: none;
-  color: var(--accent, #7cf2c5); cursor: pointer;
+  color: var(--node); cursor: pointer;
   font-size: 11px; padding: 0 4px; line-height: 1;
   opacity: 0.7; transition: opacity 0.15s;
   vertical-align: middle;
@@ -436,6 +432,8 @@ kbd {
   max-height: 480px; display: flex; flex-direction: column;
 }
 #peek.open { transform: translateY(0); }
+/* Closed, the panel sits just below the canvas and its shadow darkened the bottom edge. */
+#peek:not(.open) { box-shadow: none; }
 #peekHead {
   display: flex; align-items: center; gap: 9px; padding: 7px 14px;
   background: rgba(28,28,28,.92); border-bottom: 1px solid var(--border); font-size: 11.5px;
@@ -480,7 +478,7 @@ kbd {
 /* ── Detail panel ────────────────────────────────────────────────────────── */
 #detail {
   position: absolute; top: 0; right: 0; bottom: 0; width: 288px;
-  background: linear-gradient(180deg,#191919,#141414);
+  background: var(--bg-elev);
   border-left: 1px solid var(--border); padding: 16px 14px;
   overflow-y: auto; display: none; z-index: 7;
   box-shadow: -12px 0 32px rgba(0,0,0,.48);
@@ -492,13 +490,13 @@ kbd {
   justify-content: center; font-weight: 700; flex: none; font-size: 15px;
   box-shadow: 0 0 14px rgba(0,0,0,.32);
 }
-.d-sig { font-weight: 700; font-size: 13px; color: #efefef; word-break: break-all; letter-spacing: .1px; }
+.d-sig { font-weight: 700; font-size: 13px; color: var(--fg); word-break: break-all; letter-spacing: .1px; }
 .d-kind {
   display: inline-block; font-size: 9px; font-weight: 700; padding: 2px 9px;
   border-radius: var(--r-full); margin-top: 5px; letter-spacing: .7px; text-transform: uppercase;
 }
 .d-section {
-  margin-top: 12px; background: rgba(255,255,255,.022); border: 1px solid #222;
+  margin-top: 12px; background: rgba(255,255,255,.022); border: 1px solid var(--border);
   border-radius: var(--r-md); padding: 10px 11px; animation: rise .4s var(--ease) both;
 }
 .d-section:nth-of-type(2) { animation-delay: .05s; }
@@ -506,24 +504,24 @@ kbd {
 .d-section:nth-of-type(4) { animation-delay: .15s; }
 .d-section:nth-of-type(5) { animation-delay: .20s; }
 @keyframes rise { from { opacity: 0; transform: translateY(9px); } }
-.d-title { font-size: 9px; font-weight: 700; text-transform: uppercase; letter-spacing: 1.1px; color: #747474; margin-bottom: 7px; }
+.d-title { font-size: 9px; font-weight: 700; text-transform: uppercase; letter-spacing: 1.1px; color: var(--fg-subtle); margin-bottom: 7px; }
 .d-row {
   display: flex; justify-content: space-between; padding: 4px 0;
   border-bottom: 1px solid rgba(255,255,255,.04); font-size: 11px;
 }
 .d-row:last-child { border-bottom: none; }
 .d-key { color: var(--fg-muted); }
-.d-val { color: #e2e2e2; text-align: right; word-break: break-all; max-width: 170px; font-family: var(--font-mono); font-size: 10.5px; }
+.d-val { color: var(--fg); text-align: right; word-break: break-all; max-width: 170px; font-family: var(--font-mono); font-size: 10.5px; }
 .d-val.green { color: var(--green-300); }
 .d-val.gold  { color: var(--gold-300); }
 .d-val.orange { color: var(--orange-400); }
-.edge-li { padding: 3px 0; color: var(--ch-300); font-family: var(--font-mono); font-size: 10.5px; list-style: none; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.edge-li { padding: 3px 0; color: var(--fg-muted); font-family: var(--font-mono); font-size: 10.5px; list-style: none; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .edge-arrow { color: var(--green-300); font-weight: 700; }
 .edge-type { color: #686868; font-size: 9px; }
 .btn-action {
   display: block; width: 100%; margin-top: 6px; padding: 8px 11px;
-  text-align: left; background: rgba(255,255,255,.028); border: 1px solid #2a2a2a;
-  color: var(--ch-200); border-radius: 8px; cursor: pointer;
+  text-align: left; background: rgba(255,255,255,.028); border: 1px solid var(--border);
+  color: var(--fg); border-radius: 8px; cursor: pointer;
   font: 500 11.5px var(--font-ui); transition: all var(--dur-fast) var(--ease);
 }
 .btn-action:first-child { margin-top: 0; }
@@ -702,3 +700,50 @@ kbd {
 #node-search-results li.active { background: rgba(134,223,134,.12); color: var(--green-300); }
 #node-search-results li .match-kind { color: var(--ch-400); font-size: 10px; margin-left: 6px; }
 /* node-search-hit pulse is applied via Cytoscape style in graph.js */
+
+/* ── Repository overview: folder tree + focus graph (renderOverview) ─────── */
+#ovSide, #ovHead { display: none; }
+body.ov #minimapBox, body.ov .legend { display: none; }
+body.ov #ovSide {
+  display: flex; flex-direction: column; flex-shrink: 0; width: 280px;
+  border-right: 1px solid var(--border); background: var(--bg); position: relative; z-index: 3;
+}
+body.ov #ovHead {
+  display: flex; align-items: center; gap: 16px; position: absolute; top: 0; left: 280px; right: 0;
+  height: 56px; padding: 0 20px; border-bottom: 1px solid var(--border); background: var(--bg); z-index: 3;
+}
+body.ov #cy { margin-top: 56px; }
+#ovFilter {
+  margin: 12px 12px 8px; height: 28px; padding: 0 8px;
+  border: 1px solid var(--border); border-radius: 6px; outline: none;
+  background: var(--bg-input); color: var(--fg); font: 12px var(--font-ui);
+}
+#ovFilter::placeholder { color: var(--fg-subtle); }
+#ovFilter:focus { border-color: var(--node); }
+#ovTree { flex: 1; min-height: 0; overflow-y: auto; padding: 0 8px 12px; outline: none; }
+.ov-row {
+  display: flex; align-items: center; gap: 4px; height: 28px; padding-right: 8px;
+  border-radius: 4px; cursor: pointer; white-space: nowrap; color: var(--fg-muted); font-size: 12.5px;
+}
+.ov-row:hover { background: var(--bg-elev); color: var(--fg); }
+.ov-row.sel { background: var(--bg-elev); color: var(--fg); box-shadow: inset 2px 0 0 var(--node); }
+#ovTree:focus-visible .ov-row.act { outline: 1px solid var(--node); outline-offset: -1px; }
+.ov-chev { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 16px; height: 28px; }
+.ov-chev.has::before {
+  content: ''; width: 5px; height: 5px; margin-left: -2px;
+  border: solid var(--fg-subtle); border-width: 0 1.5px 1.5px 0;
+  transform: rotate(-45deg); transition: transform var(--dur-fast) var(--ease);
+}
+.ov-row[aria-expanded="true"] .ov-chev::before { transform: rotate(45deg); margin: -3px 0 0 0; }
+.ov-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ov-count { font: 11px var(--font-mono); color: var(--fg-subtle); }
+.ov-empty { padding: 8px; color: var(--fg-subtle); font-size: 12px; }
+.ov-title { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.ov-path { font: 600 13px var(--font-mono); color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ov-meta { font-size: 12px; color: var(--fg-muted); }
+.ov-btn {
+  margin-left: auto; flex: none; height: 28px; padding: 0 12px; cursor: pointer;
+  border: 1px solid var(--border); border-radius: 6px; background: var(--bg-elev); color: var(--fg);
+  font: 12px var(--font-ui);
+}
+.ov-btn:hover { border-color: var(--border-mid); }
