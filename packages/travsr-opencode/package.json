@@ -25,8 +25,13 @@
     "@opencode/plugin": "^2.0.27"
   },
   "devDependencies": {
-    "@opencode/plugin": "2.0.32",
+    "@opencode/plugin": "2.6.7",
     "@types/node": "22.15.3",
     "typescript": "5.8.3"
+  },
+  "overrides": {
+    "tar": "^8.0.2",
+    "minimatch": "^11.0.8",
+    "glob": "^14.0.6"
   }
 }
