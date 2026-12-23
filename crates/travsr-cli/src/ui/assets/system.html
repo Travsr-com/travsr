@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="stylesheet" href="/assets/shell.css">
+<link rel="stylesheet" href="/assets/nav.css">
+<link rel="stylesheet" href="/assets/theme.css">
+<link rel="stylesheet" href="/assets/system.css">
+<link rel="icon" href="/assets/icon.png">
+<title>Travsr · Architecture explorer</title>
+</head>
+<body class="ui-page vscode-dark explorer-page">
+<main class="explorer">
+  <header class="explorer-heading">
+    <div><div class="explorer-breadcrumb" id="system-breadcrumb">System / Overview</div><h1>Architecture explorer</h1><p>Explore repositories, their internal structure and verified connections.</p></div>
+    <button class="btn" id="system-reset">Reset view</button>
+  </header>
+  <div class="explorer-toolbar">
+    <select id="system-mode" aria-label="Query mode"><option value="graph">Explore graph</option><option value="get_context">Context</option><option value="get_callers">Callers</option><option value="find_references">References</option><option value="get_execution_path">Execution path</option><option value="get_blast_radius">Blast radius</option></select>
+    <input id="system-query" type="search" placeholder="Find repository or symbol" aria-label="Search system">
+    <input id="system-target" placeholder="Target symbol" aria-label="Target symbol" hidden>
+    <select id="system-repo" aria-label="Repository for blast radius" hidden></select>
+    <button class="btn primary" id="system-search">Explore</button>
+    <label>Depth <select id="system-depth"><option>1</option><option selected>2</option><option>3</option><option>4</option></select></label>
+    <label>Evidence <select id="system-filter"><option value="">All relationships</option><option value="manifest">Manifest</option><option value="compiler">Compiler-resolved</option><option value="source">Source candidates</option><option value="local">Internal graph</option></select></label>
+  </div>
+  <div class="explorer-grid">
+    <aside class="explorer-tree">
+      <div class="panel-heading"><h2>Repositories</h2><span id="system-count"></span></div>
+      <input id="system-repo-filter" type="search" placeholder="Filter repositories" aria-label="Filter repositories">
+      <div id="system-tree" aria-label="Repository explorer"></div>
+    </aside>
+    <div class="explorer-stage" id="system-stage">
+      <div class="stage-header"><span id="system-status" role="status">Loading graph…</span><div class="stage-controls"><button class="btn" id="system-zoom-out" aria-label="Zoom out">−</button><button class="btn" id="system-zoom-in" aria-label="Zoom in">+</button><button class="btn" id="system-fit">Fit</button><button class="btn" id="system-fullscreen">Fullscreen</button></div></div>
+      <div class="canvas-wrap"><div id="system-canvas" aria-label="Interactive architecture graph"></div><canvas id="system-minimap" width="160" height="100" aria-label="Graph minimap"></canvas></div>
+      <pre id="system-output" hidden></pre>
+      <div class="graph-legend"><span><i class="manifest"></i> Manifest dependency</span><span><i class="compiler"></i> Compiler-resolved</span><span><i class="source"></i> Source candidate</span><span><i class="internal"></i> Internal relationship</span></div>
+    </div>
+    <aside class="explorer-inspector"><div class="panel-heading"><h2>Inspector</h2><span id="system-selection">No selection</span></div><div id="system-detail" aria-live="polite"><h3>Explore the system</h3><p>Select a repository, symbol or relationship to inspect its evidence. Expand a repository to see its internal graph.</p></div></aside>
+  </div>
+</main>
+<script src="/assets/common.js"></script>
+<script src="/assets/cytoscape.min.js"></script>
+<script src="/assets/system.js"></script>
+</body>
+</html>
