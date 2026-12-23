@@ -446,7 +446,7 @@ fn tool_bin_dir(tool: &str) -> Option<PathBuf> {
 /// `local.properties` points somewhere else fails inside the sandbox with
 /// AGP's own message, which the java sidecar turns into a diagnostic naming
 /// `ANDROID_HOME`.
-fn android_sdk_root() -> Option<PathBuf> {
+pub(crate) fn android_sdk_root() -> Option<PathBuf> {
     let from_env = ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
         .iter()
         .filter_map(std::env::var_os)

@@ -997,7 +997,7 @@ mod tests {
             assert_eq!(all_repos().unwrap().len(), 2);
             assert_eq!(
                 unregister_resolving("b/travsr").unwrap(),
-                UnregisterResult::Removed
+                UnregisterResult::Removed(r"D:\b\travsr".to_string())
             );
             assert_eq!(
                 all_repos().unwrap().into_keys().collect::<Vec<_>>(),
@@ -1024,7 +1024,7 @@ mod tests {
             assert_eq!(all_repos().unwrap().len(), 1);
             assert_eq!(
                 unregister_resolving("a/core").unwrap(),
-                UnregisterResult::Removed
+                UnregisterResult::Removed("/mnt/backup/a/core".to_string())
             );
             assert!(all_repos().unwrap().is_empty());
         });

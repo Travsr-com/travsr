@@ -148,10 +148,11 @@ pub fn plan_cleanup(
 /// The languages that actually ran are not recorded, so the whole catalog is
 /// enumerated; a path carrying no ACE for the profile is skipped cheaply.
 #[cfg(windows)]
-fn toolchain_grant_paths() -> Vec<PathBuf> {
+fn toolchain_grant_paths(removed_repo: &str) -> Vec<PathBuf> {
+    let repo = std::path::Path::new(removed_repo);
     crate::phase_b::CATALOG
         .iter()
-        .map(|entry| super::toolchain::toolchain_access(entry.language))
+        .map(|entry| super::toolchain::toolchain_access(entry.language, repo))
         .flat_map(|access| {
             access
                 .read_paths
@@ -159,6 +160,10 @@ fn toolchain_grant_paths() -> Vec<PathBuf> {
                 .chain(access.write_paths)
                 .chain(access.exec_paths)
         })
+        // #904: the Android SDK is granted only to a repo that builds with
+        // AGP, which a removed (or deleted) repo may no longer show, so it is
+        // revoked either way.
+        .chain(super::toolchain::android_sdk_root())
         .collect()
 }
 
@@ -172,7 +177,7 @@ pub fn purge_repo_sandbox_grants(removed_repo: &str, remaining_repos: &[String])
         let plan = plan_cleanup(
             removed_repo,
             remaining_repos,
-            &toolchain_grant_paths(),
+            &toolchain_grant_paths(removed_repo),
             travsr_bin.as_deref(),
         );
         super::windows::execute_cleanup(&plan)
