@@ -1381,9 +1381,14 @@ fn phase_b_inline_needed(
 /// cover.
 const PHASE_B_DIRTY_SEQ: &str = "phase_b_dirty_seq";
 
-/// Whether git is in the middle of a rebase: its state directory exists.
-fn rebase_in_progress(git_dir: &Path) -> bool {
-    git_dir.join("rebase-merge").is_dir() || git_dir.join("rebase-apply").is_dir()
+/// Whether git is in the middle of a rebase (or a `git am`, which shares
+/// `rebase-apply/`): its state directory exists. The directory is resolved
+/// through git, so a linked worktree checks its own state, not the main
+/// checkout's (#798).
+fn rebase_in_progress(repo_root: &Path) -> bool {
+    ["rebase-merge", "rebase-apply"]
+        .iter()
+        .any(|dir| hook::resolve_git_path(repo_root, dir).is_dir())
 }
 
 /// Whether reindexing `path` can drop committed call edges: only a file in a
@@ -1480,16 +1485,17 @@ mod rebase_tests {
     /// evidence of one in progress; the state directories are (#L13).
     #[test]
     fn only_a_rebase_state_directory_means_a_rebase_is_in_progress() {
-        let git = tempfile::tempdir().unwrap();
-        std::fs::write(git.path().join("REBASE_HEAD"), "0b0492a\n").unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join(".git")).unwrap();
+        std::fs::write(repo.path().join(".git/REBASE_HEAD"), "0b0492a\n").unwrap();
         assert!(
-            !super::rebase_in_progress(git.path()),
+            !super::rebase_in_progress(repo.path()),
             "leftover REBASE_HEAD"
         );
         for dir in ["rebase-merge", "rebase-apply"] {
-            let g = tempfile::tempdir().unwrap();
-            std::fs::create_dir(g.path().join(dir)).unwrap();
-            assert!(super::rebase_in_progress(g.path()), "{dir}");
+            let r = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(r.path().join(".git").join(dir)).unwrap();
+            assert!(super::rebase_in_progress(r.path()), "{dir}");
         }
     }
 }
@@ -1930,10 +1936,10 @@ pub fn init_repo_with_progress(
 
     // L13: warn if a rebase is in progress — init during rebase risks indexing
     // conflict-marker noise into graph.db; the user should finish rebasing first.
-    if rebase_in_progress(&repo_root.join(".git")) {
+    if rebase_in_progress(repo_root) {
         eprintln!(
-            "warning: a git rebase is in progress, consider finishing or aborting it \
-             before running `travsr init` to avoid indexing conflict markers"
+            "warning: a git rebase or `git am` is in progress, consider finishing or \
+             aborting it before running `travsr init` to avoid indexing conflict markers"
         );
     }
 
