@@ -189,6 +189,13 @@ fn open_index(repo_root: &Path) -> Result<Index, String> {
     if stored.is_empty() {
         return Err("index records no commit".into());
     }
+    // RFC-031 plain mode: no HEAD, and the watcher keeps the index current.
+    if store.get_meta("vcs").ok().flatten().as_deref() == Some("none") {
+        return Ok(Index {
+            root: repo_root.to_path_buf(),
+            store,
+        });
+    }
     if head.is_empty() {
         return Err("HEAD could not be resolved, so staleness is unknown".into());
     }
@@ -570,6 +577,13 @@ impl Decision {
         Self::new(HookOutput::Neutral, "the guard errored internally")
     }
 
+    pub fn no_member_answers() -> Self {
+        Self::new(
+            HookOutput::Neutral,
+            "no workspace member's graph answers this",
+        )
+    }
+
     /// Whether this decision blocks the tool call. The property every
     /// fail-open test asserts the negation of.
     #[cfg(test)]
@@ -920,6 +934,27 @@ mod tests {
         assert!(open_index(d.path()).is_err());
         let i = input(r#"{"tool_name":"Grep","tool_input":{"pattern":"charge"}}"#);
         assert!(!decide(&i, GuardMode::Strict, Some(d.path())).blocks());
+    }
+
+    #[test]
+    fn a_plain_mode_index_is_used_without_a_head() {
+        use travsr_store::Store as _;
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join(".travsr")).unwrap();
+        let mut store = SqliteStore::open(&d.path().join(".travsr/graph.db")).unwrap();
+        store
+            .put_node(&travsr_core::Node::new(
+                travsr_core::VName::new("", "", "a.ts", "typescript", "fn:charge"),
+                "function",
+            ))
+            .unwrap();
+        store.set_meta("last_commit", "plain-1").unwrap();
+        assert!(open_index(d.path()).is_err(), "a git index needs a HEAD");
+        store.set_meta("vcs", "none").unwrap();
+        drop(store);
+        let i = input(r#"{"session_id":"s","tool_name":"Grep","tool_input":{"pattern":"charge"}}"#);
+        let decision = decide(&i, GuardMode::Strict, Some(d.path()));
+        assert!(decision.blocks(), "{}", decision.why);
     }
 
     #[test]
