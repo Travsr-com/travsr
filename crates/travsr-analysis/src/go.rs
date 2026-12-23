@@ -40,7 +40,7 @@ const _: () = {
 //   - vendor/ directories skipped by the daemon WalkBuilder (not this parser)
 //   - Generic type parameters dropped: `func Foo[T any]()` → sig="fn:Foo"
 //   - `import "C"` (cgo pseudo-package) emitted and then filtered in link_imports_go
-//   - Call/ref edges deferred to Phase 4 (Go LSIF / pyright-equivalent)
+//   - Call/ref edges deferred to Phase B (scip-go)
 //   - Multi-value var blocks: only first name in each spec is indexed
 //   - Methods on generic types (*Stack[T]) silently dropped — DEBT-020
 //   - Co-package edges only refreshed on `travsr init`, not per-commit — DEBT-024
@@ -60,6 +60,9 @@ const _: () = {
 //   @field.name  — field_identifier of a named struct field; a separate
 //                  pattern from @class.name so embedded/anonymous fields
 //                  (no `name:` field) simply fail to match, no special-casing
+//   @iface.owner — type_spec name that owns an interface method spec
+//   @iface.method — field_identifier of that method spec (embedded
+//                  interfaces have no name and fail to match, as fields do)
 const QUERIES: &str = r#"
 (function_declaration name: (identifier) @fn.name)
 (method_declaration
@@ -114,6 +117,11 @@ const QUERIES: &str = r#"
     type: (struct_type
       (field_declaration_list
         (field_declaration name: (field_identifier) @field.name)))))
+(type_declaration
+  (type_spec
+    name: (type_identifier) @iface.owner
+    type: (interface_type
+      (method_elem name: (field_identifier) @iface.method))))
 "#;
 
 /// Parse `abs_path` and emit graph records using `vname_path` as the stable
@@ -396,6 +404,27 @@ pub fn parse(corpus: &str, abs_path: &Path, vname_path: &str) -> anyhow::Result<
                 output.edges.push(emit::defines_edge(class_id, node.id));
                 output.nodes.push(node);
             }
+            "iface.owner" => {
+                let Some(iface) = find_cap_text(m, "iface.owner") else {
+                    continue;
+                };
+                let Some(method) = m.captures.iter().find(|c| {
+                    capture_names.get(c.index as usize).map(|s| s.as_str()) == Some("iface.method")
+                }) else {
+                    continue;
+                };
+                let Ok(method_name) = method.node.utf8_text(source.as_slice()) else {
+                    continue;
+                };
+                let iface = strip_generics(&iface).to_owned();
+                let iface_id = go_iface_node(corpus, vname_path, &iface).id;
+                let line = method.node.start_position().row as u32 + 1;
+                let node = go_method_node(corpus, vname_path, &iface, method_name)
+                    .with_line(line)
+                    .with_end_line(method.node.end_position().row as u32 + 1);
+                output.edges.push(emit::defines_edge(iface_id, node.id));
+                output.nodes.push(node);
+            }
             _ => {}
         }
     }
@@ -416,6 +445,161 @@ pub fn parse(corpus: &str, abs_path: &Path, vname_path: &str) -> anyhow::Result<
     output.ffi_markers.extend(cgo_markers);
 
     Ok(output)
+}
+
+/// Source use of an explicitly imported Go package.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PackageUse {
+    /// One-based source line.
+    pub line: u32,
+    /// Zero-based byte column.
+    pub column: u32,
+    /// Selector member, absent for the import declaration.
+    pub member: Option<String>,
+    /// Whether the selector is syntactically a call.
+    pub is_call: bool,
+}
+
+/// Locate imports, qualified selectors, and selectors on explicitly typed file-scope variables.
+pub fn package_uses(
+    source: &[u8],
+    module: &str,
+    package_name: &str,
+) -> anyhow::Result<Vec<PackageUse>> {
+    anyhow::ensure!(
+        source.len() <= MAX_FILE_BYTES as usize,
+        "Go source exceeds size limit"
+    );
+    let language = tree_sitter::Language::new(tree_sitter_go::LANGUAGE);
+    let mut parser = Parser::new();
+    parser.set_language(&language)?;
+    let tree = parser.parse(source, None).context("parsing Go source")?;
+    let imports = Query::new(&language, "(import_spec) @import")?;
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(&imports, tree.root_node(), source);
+    let mut aliases = std::collections::HashSet::new();
+    let mut uses = Vec::new();
+    while let Some(found) = matches.next() {
+        let import = found.captures[0].node;
+        if extract_import_path(import, source).as_deref() != Some(module) {
+            continue;
+        }
+        let alias = import
+            .child_by_field_name("name")
+            .and_then(|node| node.utf8_text(source).ok())
+            .unwrap_or(package_name);
+        if !matches!(alias, "_" | "." | "") {
+            aliases.insert(alias);
+        }
+        uses.push(PackageUse {
+            line: import.start_position().row as u32 + 1,
+            column: import.start_position().column as u32,
+            member: None,
+            is_call: false,
+        });
+    }
+    let declarations = Query::new(&language, "(var_spec) @declaration")?;
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(&declarations, tree.root_node(), source);
+    let mut receiver_types = std::collections::HashMap::new();
+    while let Some(found) = matches.next() {
+        let declaration = found.captures[0].node;
+        let mut parent = declaration.parent();
+        if parent.is_some_and(|node| node.kind() == "var_spec_list") {
+            parent = parent.and_then(|node| node.parent());
+        }
+        if !parent
+            .and_then(|node| node.parent())
+            .is_some_and(|node| node.kind() == "source_file")
+        {
+            continue;
+        }
+        let mut cursor = declaration.walk();
+        let names: Vec<_> = declaration
+            .children_by_field_name("name", &mut cursor)
+            .collect();
+        let [name] = names.as_slice() else { continue };
+        let qualified_type = declaration
+            .child_by_field_name("type")
+            .and_then(|node| {
+                if node.kind() == "pointer_type" {
+                    node.named_child(0)
+                } else {
+                    Some(node)
+                }
+            })
+            .or_else(|| {
+                let list = declaration.child_by_field_name("value")?;
+                let mut value = list.named_child(0)?;
+                if value.kind() == "unary_expression" {
+                    if value
+                        .child_by_field_name("operator")?
+                        .utf8_text(source)
+                        .ok()?
+                        != "&"
+                    {
+                        return None;
+                    }
+                    value = value.child_by_field_name("operand")?;
+                }
+                (value.kind() == "composite_literal")
+                    .then(|| value.child_by_field_name("type"))
+                    .flatten()
+            });
+        let Some(ty) = qualified_type.filter(|node| node.kind() == "qualified_type") else {
+            continue;
+        };
+        let Some(package) = ty.child_by_field_name("package") else {
+            continue;
+        };
+        let Some(member) = ty.child_by_field_name("name") else {
+            continue;
+        };
+        if package
+            .utf8_text(source)
+            .is_ok_and(|name| aliases.contains(name))
+        {
+            receiver_types.insert(name.utf8_text(source)?, member.utf8_text(source)?);
+        }
+    }
+    let selectors = Query::new(
+        &language,
+        r#"
+        (selector_expression operand: (identifier) @receiver field: (field_identifier) @member)
+        (qualified_type package: (package_identifier) @receiver name: (type_identifier) @member)
+    "#,
+    )?;
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(&selectors, tree.root_node(), source);
+    while let Some(found) = matches.next() {
+        let receiver = found.captures[0].node;
+        let member = found.captures[1].node;
+        let receiver = receiver.utf8_text(source)?;
+        let name = member.utf8_text(source)?;
+        let member_name = if aliases.contains(receiver) {
+            name.to_owned()
+        } else if let Some(ty) = receiver_types.get(receiver) {
+            format!("{ty}.{name}")
+        } else {
+            continue;
+        };
+        let Some(selector) = member.parent() else {
+            continue;
+        };
+        let is_call = selector.parent().is_some_and(|parent| {
+            parent.kind() == "call_expression"
+                && parent.child_by_field_name("function") == Some(selector)
+        });
+        uses.push(PackageUse {
+            line: member.start_position().row as u32 + 1,
+            column: member.start_position().column as u32,
+            member: Some(member_name),
+            is_call,
+        });
+    }
+    uses.sort_by_key(|site| (site.line, site.column));
+    uses.dedup();
+    Ok(uses)
 }
 
 /// Extract the unquoted import path from an `import_spec` AST node.
@@ -777,6 +961,21 @@ mod tests {
                 .any(|n| n.vname.signature == "interface:Doer" && n.kind == "interface"),
             "expected interface:Doer"
         );
+    }
+
+    #[test]
+    fn interface_method_spec_gets_a_method_node() {
+        // scip-go defines `Doer#Do().`; with no Phase A twin it stayed an
+        // orphan in the file, and a call through the interface pointed at it.
+        let out = parse("", &handler_path(), "handler.go").unwrap();
+        let node = out
+            .nodes
+            .iter()
+            .find(|n| n.vname.signature == "method:Doer.Do")
+            .expect("expected method:Doer.Do");
+        assert_eq!((node.kind.as_str(), node.line), ("method", Some(9)));
+        let iface = go_iface_node("", "handler.go", "Doer").id;
+        assert!(out.edges.iter().any(|e| e.src == iface && e.dst == node.id));
     }
 
     #[test]
@@ -1148,6 +1347,56 @@ mod tests {
         assert!(
             !out.nodes.iter().any(|n| n.kind == "field"),
             "embedded field must not emit a field node"
+        );
+    }
+}
+
+#[cfg(test)]
+mod package_use_tests {
+    use super::*;
+
+    #[test]
+    fn retains_repeated_selectors_on_one_line() {
+        let source =
+            b"package main\nimport sdk \"example.com/sdk\"\nfunc run() { sdk.New(); sdk.New() }\n";
+        let sites = package_uses(source, "example.com/sdk", "sdk").unwrap();
+        assert_eq!(sites.len(), 3);
+        assert_eq!(sites[1].line, sites[2].line);
+        assert_ne!(sites[1].column, sites[2].column);
+    }
+
+    #[test]
+    fn reports_import_and_written_selectors() {
+        let source = b"package main\nimport sdk \"example.com/sdk\"\nvar client *sdk.Client\nfunc run() { sdk.New(); other.New(); client.Execute() }\n";
+        let sites = package_uses(source, "example.com/sdk", "sdk").unwrap();
+        assert_eq!(
+            sites,
+            vec![
+                PackageUse {
+                    line: 2,
+                    column: 7,
+                    member: None,
+                    is_call: false
+                },
+                PackageUse {
+                    line: 3,
+                    column: 16,
+                    member: Some("Client".into()),
+                    is_call: false
+                },
+                PackageUse {
+                    line: 4,
+                    column: 17,
+                    member: Some("New".into()),
+                    is_call: true
+                },
+                PackageUse {
+                    line: 4,
+                    column: 44,
+                    member: Some("Client.Execute".into()),
+                    is_call: true
+                },
+            ]
         );
     }
 }

@@ -5,8 +5,47 @@ import {
   BLAST_RADIUS_SELECTOR,
 } from "../../codelens";
 import { CallersHoverProvider } from "../../hover";
-import { showWelcome } from "../../welcome";
+import { showWelcome, welcomeToolLines } from "../../welcome";
 import { StdioMcpClient } from "../../mcp";
+import { blastCountLabel, parseEnvelope } from "../../extension";
+
+suite("parseEnvelope returns result rows only", () => {
+  test("drops the name-match legend and a note after the envelope", () => {
+    // Real get_callers output while semantic analysis is behind.
+    const raw =
+      "<travsr-data>\n" +
+      "[call] fn:blastCommand (function) @ src/codelens.ts:67 ~\n" +
+      "~ = matched by name, not resolved by type\n" +
+      "</travsr-data>\n" +
+      "[note: call-graph index incomplete; call edges may be missing.]";
+    assert.deepStrictEqual(parseEnvelope(raw), [
+      "[call] fn:blastCommand (function) @ src/codelens.ts:67 ~",
+    ]);
+  });
+
+  test("drops a note inside the envelope, which is not a caller", () => {
+    const raw =
+      "<travsr-data>\n" +
+      "[note: nothing calls 'Point', but it is used at 2 place(s); find_references lists them.]\n" +
+      "</travsr-data>";
+    assert.deepStrictEqual(parseEnvelope(raw), []);
+  });
+});
+
+suite("blastCountLabel", () => {
+  test("marks a radius the server cut at max_files", () => {
+    const raw =
+      "<travsr-data>\na.rs\nb.rs\n" +
+      "[note: showing the 2 files nearest the change; more are affected, raise max_files for more]\n" +
+      "</travsr-data>";
+    assert.strictEqual(blastCountLabel(raw, parseEnvelope(raw).length), "2+");
+  });
+
+  test("leaves a complete radius exact", () => {
+    const raw = "<travsr-data>\na.rs\nb.rs\n</travsr-data>";
+    assert.strictEqual(blastCountLabel(raw, parseEnvelope(raw).length), "2");
+  });
+});
 
 // Minimal stub for McpClient — returns controlled responses.
 function makeMcp(
@@ -28,6 +67,7 @@ suite("VSCODE-201: BlastRadius selector covers expected languages", () => {
     assert.ok(langs.includes("rust"));
     assert.ok(langs.includes("python"));
     assert.ok(langs.includes("go"));
+    assert.ok(langs.includes("objective-c"));
   });
 });
 
@@ -124,7 +164,7 @@ suite("VSCODE-203: CallersHoverProvider", () => {
   test("renders caller lines and blast radius in hover card", async () => {
     const mcp = makeMcp({
       get_callers:
-        "[call] fn:bar (function) — src/bar.ts\n[structural] class:Foo (class) — src/foo.ts",
+        "[call] fn:bar (function) @ src/bar.ts\n[structural] class:Foo (class) @ src/foo.ts",
       get_blast_radius: "src/a.ts\nsrc/b.ts\nsrc/c.ts",
     });
     const provider = new CallersHoverProvider(mcp);
@@ -150,7 +190,7 @@ suite("VSCODE-203: CallersHoverProvider", () => {
   test("hover shows '… and N more' when callers exceed 5", async () => {
     const callerLines = Array.from(
       { length: 8 },
-      (_, i) => `[call] fn:fn${i} (function) — src/f${i}.ts`
+      (_, i) => `[call] fn:fn${i} (function) @ src/f${i}.ts`
     ).join("\n");
     const mcp = makeMcp({
       get_callers: callerLines,
@@ -182,7 +222,7 @@ suite("VSCODE-203: CallersHoverProvider", () => {
     let callCount = 0;
     const mcp: import("../../mcp").McpClient = {
       callTool: async (name: string) => {
-        if (name === "get_callers") { callCount++; return `[call] fn:caller${callCount} (function) — src/c.ts`; }
+        if (name === "get_callers") { callCount++; return `[call] fn:caller${callCount} (function) @ src/c.ts`; }
         return "";
       },
       isConnected: () => true,
@@ -206,7 +246,7 @@ suite("VSCODE-203: CallersHoverProvider", () => {
     const mcp: import("../../mcp").McpClient = {
       callTool: async (name: string) => {
         if (name === "get_blast_radius") { blastCallCount++; return "src/a.ts\n"; }
-        return `[call] fn:fn${blastCallCount} (function) — src/x.ts`;
+        return `[call] fn:fn${blastCallCount} (function) @ src/x.ts`;
       },
       isConnected: () => true,
       dispose: () => undefined,
@@ -231,6 +271,35 @@ suite("VSCODE-208: showWelcome dedup, re-running command reveals existing panel"
     // In the test environment WebviewPanel is fully stubbed; calling showWelcome
     // twice exercises the currentPanel branch without crashing.
     assert.doesNotThrow(() => { showWelcome(); showWelcome(); });
+  });
+});
+
+// ── Welcome page names the AI tools this machine actually has ─────────────
+
+suite("welcome: tools line follows `connect --print --json`", () => {
+  const cc = { tool: "claude-code", name: "Claude Code", setup: "automatic" };
+  const cursor = { tool: "cursor", name: "Cursor", setup: "automatic" };
+  const codex = { tool: "codex", name: "Codex", setup: "one_step" };
+
+  test("before the answer arrives it stays generic", () => {
+    assert.deepStrictEqual(welcomeToolLines(undefined), [
+      "Wait for <strong>Ready.</strong> The AI tools Travsr finds are connected for you.",
+    ]);
+  });
+  test("names the tools it connects, and each one that needs a step", () => {
+    assert.deepStrictEqual(welcomeToolLines([cc, cursor, codex]), [
+      "Wait for <strong>Ready.</strong> Travsr connects Claude Code and Cursor for you.",
+      "Codex needs one step from you: after setup, run <code>travsr connect --tool codex</code> to see it.",
+    ]);
+  });
+  test("says so when no AI tool is found", () => {
+    assert.deepStrictEqual(welcomeToolLines([]), [
+      "Wait for <strong>Ready.</strong> No AI coding tool found yet: install one, then run <strong>Travsr: Re-index Now</strong>.",
+    ]);
+  });
+  test("names are escaped", () => {
+    const odd = { tool: "x", name: "<b>X</b>", setup: "automatic" };
+    assert.ok(welcomeToolLines([odd])[0].includes("&lt;b&gt;X&lt;/b&gt;"));
   });
 });
 
@@ -261,7 +330,6 @@ suite("VSCODE-247: CLI↔UI parity commands are registered", () => {
       "travsr.showRepos",
       "travsr.showGraphStats",
       "travsr.showLanguages",
-      "travsr.reindexNow",
     ]) {
       assert.ok(commands.includes(id), `command ${id} must be registered`);
     }

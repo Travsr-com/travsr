@@ -33,16 +33,25 @@ const QUERIES: &str = r"
 (function_declaration name: (identifier) @fn.name)
 (function_signature name: (identifier) @fn.name)
 (method_definition name: (property_identifier) @method.name)
+(method_signature name: (property_identifier) @method.name)
+(abstract_method_signature name: (property_identifier) @method.name)
 (public_field_definition name: (property_identifier) @field.name)
 (property_signature name: (property_identifier) @field.name)
+(enum_body (property_identifier) @variant.name)
+(enum_body (enum_assignment name: (property_identifier) @variant.name))
 (program (lexical_declaration (variable_declarator) @topvar))
 (program (export_statement (lexical_declaration (variable_declarator) @topvar)))
 (program (variable_declaration (variable_declarator) @topvar))
 (program (export_statement (variable_declaration (variable_declarator) @topvar)))
 (import_statement source: (string (string_fragment) @import.source))
+(export_statement source: (string (string_fragment) @import.source))
 (call_expression
   function: (identifier) @require.fn
   arguments: (arguments . (string (string_fragment) @require.source)))
+(call_expression
+  arguments: (arguments
+    . (string . (string_fragment) @test.entry .)
+    . [(arrow_function) (function_expression)])) @test.scope
 ";
 
 /// Parse `abs_path` and emit graph records using `vname_path` as the stable
@@ -112,11 +121,12 @@ pub fn parse(corpus: &str, abs_path: &Path, vname_path: &str) -> anyhow::Result<
     let mut cursor = QueryCursor::new();
     let mut iter = cursor.matches(&query, tree.root_node(), source.as_slice());
 
-    // #479: TypeScript test entry points are BDD callbacks (`it(...)`,
-    // `test(...)`) for which Travsr emits no node (§9, out of scope for v1), so
-    // there is no `EntryPoint`. Instead a test *file* (`*.test.ts`, `*.spec.ts`,
-    // `__tests__/…`) is one whole `@test.scope`: every declaration in it is
-    // `Support`. The path gate is what keeps a production `testHelper` unmarked.
+    // #479: a test *file* (`*.test.ts`, `*.spec.ts`, `__tests__/…`) is one whole
+    // `@test.scope`: every declaration in it is `Support`. The path gate is what
+    // keeps a production `testHelper` unmarked. #674 adds the precise rule on
+    // top (a `describe` is its own scope, an `it`/`test` callback is an
+    // `EntryPoint`); this stays as the fallback for every declaration no
+    // `describe` encloses.
     let mut test_signals = crate::test_role::TestSignals::default();
     if ts_is_test_path(vname_path) {
         test_signals.push_scope_span(0, tree.root_node().end_position().row);
@@ -142,6 +152,58 @@ pub fn parse(corpus: &str, abs_path: &Path, vname_path: &str) -> anyhow::Result<
                 .is_some_and(|n| n == "require.fn")
                 && c.node.utf8_text(source.as_slice()) == Ok("require")
         });
+
+        // #674: BDD test callbacks. Handled per match rather than per capture,
+        // because the name literal and its enclosing call are needed together
+        // and because the callee's *text* decides which of the two test signals
+        // applies, which this parser has to do in Rust (see `is_require_call`).
+        let bdd = capture_node(m, &capture_names, "test.scope")
+            .zip(capture_node(m, &capture_names, "test.entry"))
+            .and_then(|(call, name_node)| {
+                let callee = call.child_by_field_name("function")?;
+                let role = bdd_role(callee.utf8_text(source.as_slice()).ok()?)?;
+                let name = name_node.utf8_text(source.as_slice()).ok()?.trim();
+                if name.is_empty() {
+                    return None;
+                }
+                Some((role, name.to_string(), call, name_node))
+            });
+        if let Some((role, name, call, name_node)) = bdd {
+            let name_row = name_node.start_position().row;
+            let chain = bdd_suite_chain(call, source.as_slice());
+            let parent_id = if chain.is_empty() {
+                file_id
+            } else {
+                emit::bdd_suite_node(corpus, vname_path, &chain.join(".")).id
+            };
+            let qualified = if chain.is_empty() {
+                name
+            } else {
+                format!("{}.{name}", chain.join("."))
+            };
+            let node = match role {
+                BddRole::Suite => {
+                    // The whole `describe(...)` is a test scope, so every
+                    // declaration nested in it is `Support` (#479) even when
+                    // nothing in the file's path says "test".
+                    test_signals
+                        .push_scope_span(call.start_position().row, call.end_position().row);
+                    emit::bdd_suite_node(corpus, vname_path, &qualified)
+                }
+                BddRole::Case => {
+                    // One line, the name literal, so only the callback node
+                    // itself becomes an `EntryPoint`; helpers around it stay
+                    // `Support` (#479 has entry win over scope).
+                    test_signals.push_entry_span(name_row, name_row);
+                    emit::bdd_test_node(corpus, vname_path, &qualified)
+                }
+            };
+            let node = node
+                .with_line(name_row as u32 + 1)
+                .with_end_line(call.end_position().row as u32 + 1);
+            output.edges.push(emit::defines_edge(parent_id, node.id));
+            output.nodes.push(node);
+        }
 
         for &capture in m.captures {
             let Some(cap_name) = capture_names.get(capture.index as usize) else {
@@ -199,9 +261,15 @@ pub fn parse(corpus: &str, abs_path: &Path, vname_path: &str) -> anyhow::Result<
                     // Anonymous containers (class expressions, object-literal methods) have
                     // no named class to bind to — parent the method to the file instead of
                     // emitting a class:<anonymous> node that nothing else ever creates.
-                    let parent_class = find_parent_class_name(capture.node, source.as_slice());
-                    let (class_name, container_id) = match &parent_class {
-                        Some(name) => {
+                    // An interface method signature (`describe(): string;`) is a
+                    // method of its interface, contained as `field.name` is.
+                    let parent = find_parent_type(capture.node, source.as_slice());
+                    let (class_name, container_id) = match &parent {
+                        Some(("interface", name)) => (
+                            name.as_str(),
+                            emit::interface_node(corpus, vname_path, name).id,
+                        ),
+                        Some((_, name)) => {
                             (name.as_str(), emit::class_node(corpus, vname_path, name).id)
                         }
                         None => ("<anonymous>", file_id),
@@ -231,6 +299,23 @@ pub fn parse(corpus: &str, abs_path: &Path, vname_path: &str) -> anyhow::Result<
                             .with_line(line)
                             .with_end_line(line);
                         output.edges.push(emit::defines_edge(container_id, node.id));
+                        output.nodes.push(node);
+                    }
+                }
+                "variant.name" => {
+                    // A named enum member → `variant:Enum.Member`, contained by
+                    // its enum. `enum_body` only ever sits in an
+                    // `enum_declaration`, one or two hops up.
+                    let owner = std::iter::successors(capture.node.parent(), |n| n.parent())
+                        .find(|n| n.kind() == "enum_declaration")
+                        .and_then(|d| d.child_by_field_name("name"))
+                        .and_then(|n| n.utf8_text(source.as_slice()).ok());
+                    if let Some(owner) = owner {
+                        let enum_id = emit::enum_node(corpus, vname_path, owner).id;
+                        let node = emit::variant_node(corpus, vname_path, owner, text)
+                            .with_line(line)
+                            .with_end_line(line);
+                        output.edges.push(emit::defines_edge(enum_id, node.id));
                         output.nodes.push(node);
                     }
                 }
@@ -268,7 +353,14 @@ pub fn parse(corpus: &str, abs_path: &Path, vname_path: &str) -> anyhow::Result<
                     output.edges.push(edge);
                 }
                 "import.source" => {
-                    // Import nodes are synthetic — no definition line.
+                    // Import nodes are synthetic, so no definition line.
+                    // Captured from `import ... from "x"` and, since the barrel
+                    // fix, from `export ... from "x"` too: a re-export carries
+                    // exactly the same file dependency, but it is an
+                    // `export_statement`, so the import-only pattern never saw
+                    // it and a barrel file produced no `depends` edge at all.
+                    // That left every importer of a barrel one hop short of the
+                    // real definition for blast radius and import reachability.
                     let node = emit::import_node(corpus, vname_path, text);
                     let edge = emit::depends_edge(file_id, node.id);
                     output.nodes.push(node);
@@ -297,6 +389,87 @@ pub fn parse(corpus: &str, abs_path: &Path, vname_path: &str) -> anyhow::Result<
     crate::test_role::apply_test_roles(&test_signals, &mut output.nodes);
 
     Ok(output)
+}
+
+/// #674: what a BDD framework call contributes. `describe(...)` opens a test
+/// scope; `it(...)` / `test(...)` is a test entry point.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BddRole {
+    Suite,
+    Case,
+}
+
+/// #674: classify a call by its callee text. A modifier suffix is dropped, so
+/// `it.only` / `test.each` / `describe.skip` classify as their base name.
+/// Anything else (`fetchAll("x", cb)`, `arr.map(...)`) is not a BDD call and
+/// emits nothing.
+fn bdd_role(callee: &str) -> Option<BddRole> {
+    match callee.split('.').next().unwrap_or(callee) {
+        "describe" => Some(BddRole::Suite),
+        "it" | "test" => Some(BddRole::Case),
+        _ => None,
+    }
+}
+
+/// #674: the `describe` names enclosing `call`, outermost first.
+///
+/// A callback's signature is qualified by this chain for the same reason a
+/// method is qualified by its class (N1): two suites in one file routinely reuse
+/// a case name, and an unqualified `test:works` would collapse them onto one
+/// VName. A `describe` whose own name is not a plain literal contributes no link
+/// (it has no node to contain anything), so the chain skips it.
+fn bdd_suite_chain(call: tree_sitter::Node<'_>, source: &[u8]) -> Vec<String> {
+    let mut chain: Vec<String> = Vec::new();
+    let mut cur = call.parent();
+    while let Some(n) = cur {
+        if n.kind() == "call_expression" {
+            if let Some(name) = bdd_suite_name(n, source) {
+                chain.push(name);
+            }
+        }
+        cur = n.parent();
+    }
+    chain.reverse();
+    chain
+}
+
+/// #674: the string-literal name of `call` when it is a `describe(...)` suite.
+fn bdd_suite_name(call: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
+    let callee = call.child_by_field_name("function")?;
+    if bdd_role(callee.utf8_text(source).ok()?) != Some(BddRole::Suite) {
+        return None;
+    }
+    let literal = call
+        .child_by_field_name("arguments")?
+        .named_child(0)
+        .filter(|n| n.kind() == "string")?;
+    if literal.named_child_count() != 1 {
+        return None; // escaped or interpolated: not one stable literal
+    }
+    let name = literal
+        .named_child(0)
+        .filter(|n| n.kind() == "string_fragment")?
+        .utf8_text(source)
+        .ok()?
+        .trim()
+        .to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+/// The node of the single capture named `want` in `m`, if the match has one.
+fn capture_node<'t>(
+    m: &tree_sitter::QueryMatch<'_, 't>,
+    capture_names: &[String],
+    want: &str,
+) -> Option<tree_sitter::Node<'t>> {
+    m.captures
+        .iter()
+        .find(|c| {
+            capture_names
+                .get(c.index as usize)
+                .is_some_and(|n| n == want)
+        })
+        .map(|c| c.node)
 }
 
 /// #479: true when a TypeScript/JavaScript file is a test file by path — a
@@ -393,24 +566,6 @@ fn has_napi_package_json(abs_path: &std::path::Path) -> bool {
     false
 }
 
-fn find_parent_class_name(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
-    let mut current = node.parent()?;
-    loop {
-        if matches!(
-            current.kind(),
-            "class_declaration" | "class" | "abstract_class_declaration"
-        ) {
-            let name = (0..current.child_count())
-                .filter_map(|i| current.child(i as u32))
-                .find(|child| child.kind() == "type_identifier")
-                .and_then(|n| n.utf8_text(source).ok())
-                .map(str::to_string);
-            return name;
-        }
-        current = current.parent()?;
-    }
-}
-
 /// #757: resolve the enclosing named type for a field/member capture, returning
 /// its signature prefix (`"class"` or `"interface"`) and name. Walks up to the
 /// first `class`/`interface` declaration; returns `None` for members of an
@@ -436,9 +591,175 @@ fn find_parent_type(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<(&'sta
     }
 }
 
+/// Locate imports and requires of `package` (or a subpath of it) and calls through their bindings.
+pub fn package_uses(
+    source: &[u8],
+    tsx: bool,
+    package: &str,
+) -> anyhow::Result<Vec<crate::go::PackageUse>> {
+    anyhow::ensure!(
+        source.len() <= MAX_FILE_BYTES as usize,
+        "TypeScript source exceeds size limit"
+    );
+    let language = if tsx {
+        tree_sitter::Language::new(tree_sitter_typescript::LANGUAGE_TSX)
+    } else {
+        tree_sitter::Language::new(tree_sitter_typescript::LANGUAGE_TYPESCRIPT)
+    };
+    let mut parser = Parser::new();
+    parser.set_language(&language)?;
+    let tree = parser
+        .parse(source, None)
+        .context("parsing TypeScript source")?;
+    let text = |node: tree_sitter::Node| node.utf8_text(source).unwrap_or_default();
+    let imported = |node: tree_sitter::Node| {
+        let spec = text(node).trim_matches(|c| matches!(c, '"' | '\'' | '`'));
+        spec == package
+            || spec
+                .strip_prefix(package)
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
+    let site = |node: tree_sitter::Node, member: Option<String>, is_call| crate::go::PackageUse {
+        line: node.start_position().row as u32 + 1,
+        column: node.start_position().column as u32,
+        member,
+        is_call,
+    };
+    let mut named = std::collections::HashMap::new();
+    let mut namespaces = std::collections::HashSet::new();
+    let mut uses = Vec::new();
+    let mut nodes = vec![tree.root_node()];
+    let mut calls = Vec::new();
+    while let Some(node) = nodes.pop() {
+        let mut cursor = node.walk();
+        nodes.extend(node.named_children(&mut cursor));
+        match node.kind() {
+            "import_statement" => {
+                if !node.child_by_field_name("source").is_some_and(imported) {
+                    continue;
+                }
+                uses.push(site(node, None, false));
+                let mut cursor = node.walk();
+                let clauses: Vec<_> = node
+                    .named_children(&mut cursor)
+                    .filter(|child| child.kind() == "import_clause")
+                    .collect();
+                for clause in clauses {
+                    let mut cursor = clause.walk();
+                    for binding in clause.named_children(&mut cursor) {
+                        match binding.kind() {
+                            "identifier" => {
+                                namespaces.insert(text(binding));
+                            }
+                            "namespace_import" => {
+                                if let Some(name) = binding.named_child(0) {
+                                    namespaces.insert(text(name));
+                                }
+                            }
+                            "named_imports" => {
+                                let mut cursor = binding.walk();
+                                for specifier in binding.named_children(&mut cursor) {
+                                    let Some(name) = specifier.child_by_field_name("name") else {
+                                        continue;
+                                    };
+                                    let local =
+                                        specifier.child_by_field_name("alias").unwrap_or(name);
+                                    named.insert(text(local), text(name));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            "call_expression" => {
+                let function = node.child_by_field_name("function");
+                let argument = node
+                    .child_by_field_name("arguments")
+                    .and_then(|arguments| arguments.named_child(0));
+                if function.is_some_and(|f| text(f) == "require")
+                    && argument.is_some_and(|a| a.kind() == "string" && imported(a))
+                {
+                    uses.push(site(node, None, false));
+                    let declarator = node
+                        .parent()
+                        .filter(|parent| parent.kind() == "variable_declarator");
+                    match declarator.and_then(|d| d.child_by_field_name("name")) {
+                        Some(name) if name.kind() == "identifier" => {
+                            namespaces.insert(text(name));
+                        }
+                        Some(pattern) if pattern.kind() == "object_pattern" => {
+                            let mut cursor = pattern.walk();
+                            for property in pattern.named_children(&mut cursor) {
+                                match property.kind() {
+                                    "shorthand_property_identifier_pattern" => {
+                                        named.insert(text(property), text(property));
+                                    }
+                                    "pair_pattern" => {
+                                        if let (Some(key), Some(value)) = (
+                                            property.child_by_field_name("key"),
+                                            property.child_by_field_name("value"),
+                                        ) {
+                                            named.insert(text(value), text(key));
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if let Some(function) = function {
+                    calls.push(function);
+                }
+            }
+            _ => {}
+        }
+    }
+    for function in calls {
+        let member = match function.kind() {
+            "identifier" => named.get(text(function)).map(|name| name.to_string()),
+            "member_expression" => function
+                .child_by_field_name("object")
+                .filter(|object| {
+                    object.kind() == "identifier" && namespaces.contains(text(*object))
+                })
+                .and(function.child_by_field_name("property"))
+                .map(|property| text(property).to_owned()),
+            _ => None,
+        };
+        if let Some(member) = member {
+            uses.push(site(function, Some(member), true));
+        }
+    }
+    uses.sort_by_key(|site| (site.line, site.column));
+    uses.dedup();
+    Ok(uses)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn package_uses_follow_import_and_require_bindings() {
+        let source = br#"import { greet, other as alias } from "sdk";
+import * as ns from "sdk/sub";
+import unrelated from "elsewhere";
+const { make, build: b } = require("sdk");
+const whole = require('sdk');
+export function run() { greet(1); alias(); ns.deep(); make(); b(); whole.top(); unrelated(); local(); }
+"#;
+        let sites = package_uses(source, false, "sdk").unwrap();
+        let members: Vec<_> = sites.iter().filter_map(|s| s.member.as_deref()).collect();
+        assert_eq!(members, ["greet", "other", "deep", "make", "build", "top"]);
+        assert_eq!(sites.iter().filter(|s| s.member.is_none()).count(), 4);
+        assert!(sites
+            .iter()
+            .filter(|s| s.member.is_some())
+            .all(|s| s.is_call));
+        assert!(package_uses(source, false, "sd").unwrap().is_empty());
+    }
 
     /// Parse `src` as `name` and return every `import:` signature it emitted.
     fn imports_of(name: &str, src: &str) -> Vec<String> {
@@ -452,6 +773,191 @@ mod tests {
             .filter(|n| n.kind == "import")
             .map(|n| n.vname.signature)
             .collect()
+    }
+
+    /// Parse `src` as `name` and return `(signature, kind, test_role)` for
+    /// every `test:`/`suite:` node it emitted, in document order.
+    fn bdd_nodes(name: &str, src: &str) -> Vec<(String, String, travsr_core::TestRole)> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        std::fs::write(&path, src).unwrap();
+        parse("", &path, name)
+            .unwrap()
+            .nodes
+            .into_iter()
+            .filter(|n| n.kind == "test" || n.kind == "suite")
+            .map(|n| (n.vname.signature, n.kind, n.test_role))
+            .collect()
+    }
+
+    /// #674: a BDD callback gets its own node, named from the string literal and
+    /// qualified by the `describe` chain, and #479's evaluator classifies it.
+    /// Before this, Phase A emitted no node for a callback body at all, so the
+    /// only categorization available was the whole-file path rule.
+    #[test]
+    fn interface_and_abstract_method_signatures_are_methods_of_their_type() {
+        // `describe(): string;` in an interface and `abstract speak(): string;`
+        // have no body. With no node, tsserver's answer (it resolves
+        // `a.describe()` on an `Animal` to the interface signature) mapped to
+        // nothing and was refused.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.ts");
+        std::fs::write(
+            &path,
+            "interface Animal {\n  describe(): string;\n}\nabstract class Base {\n  abstract speak(): string;\n}\n",
+        )
+        .unwrap();
+        let out = parse("", &path, "a.ts").unwrap();
+        let sigs: Vec<&str> = out
+            .nodes
+            .iter()
+            .map(|n| n.vname.signature.as_str())
+            .collect();
+        assert!(sigs.contains(&"method:Animal.describe"), "got {sigs:?}");
+        assert!(sigs.contains(&"method:Base.speak"), "got {sigs:?}");
+        let iface = out
+            .nodes
+            .iter()
+            .find(|n| n.vname.signature == "interface:Animal")
+            .unwrap();
+        let describe = out
+            .nodes
+            .iter()
+            .find(|n| n.vname.signature == "method:Animal.describe")
+            .unwrap();
+        assert!(
+            out.edges
+                .iter()
+                .any(|e| e.src == iface.id && e.dst == describe.id),
+            "contained by the interface node"
+        );
+    }
+
+    #[test]
+    fn bdd_callbacks_become_nodes_with_a_test_role() {
+        use travsr_core::TestRole::{EntryPoint, Support};
+        let got = bdd_nodes(
+            "checkout.ts",
+            "describe(\"Payments\", () => {\n\
+             \x20 it(\"charges the card\", () => {});\n\
+             \x20 describe(\"refunds\", () => {\n\
+             \x20   test(\"refunds the card\", function () {});\n\
+             \x20 });\n\
+             });\n",
+        );
+        assert_eq!(
+            got,
+            vec![
+                ("suite:Payments".to_string(), "suite".to_string(), Support),
+                (
+                    "test:Payments.charges the card".to_string(),
+                    "test".to_string(),
+                    EntryPoint
+                ),
+                (
+                    "suite:Payments.refunds".to_string(),
+                    "suite".to_string(),
+                    Support
+                ),
+                (
+                    "test:Payments.refunds.refunds the card".to_string(),
+                    "test".to_string(),
+                    EntryPoint
+                ),
+            ]
+        );
+    }
+
+    /// #674: a case node is contained by its enclosing suite, not the file, so
+    /// the graph carries the `describe` nesting.
+    #[test]
+    fn bdd_case_is_contained_by_its_suite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.ts");
+        std::fs::write(
+            &path,
+            "describe(\"Payments\", () => {\n  it(\"works\", () => {});\n});\n",
+        )
+        .unwrap();
+        let out = parse("", &path, "c.ts").unwrap();
+        let suite = emit::bdd_suite_node("", "c.ts", "Payments").id;
+        let case = emit::bdd_test_node("", "c.ts", "Payments.works").id;
+        assert!(
+            out.edges.iter().any(|e| e.src == suite
+                && e.dst == case
+                && e.kind == travsr_core::EdgeKind::DefinesBinding),
+            "expected suite -> case containment, got {:?}",
+            out.edges
+        );
+    }
+
+    /// #674: a VName signature is identity, so only a name that is stable across
+    /// re-runs may become one. A template literal or a computed name is not, so
+    /// no node is emitted for it and the callback falls back to the enclosing
+    /// scope's `Support` classification.
+    #[test]
+    fn a_non_literal_test_name_emits_no_node() {
+        assert!(bdd_nodes("t.ts", "it(`renders ${n} rows`, () => {});\n").is_empty());
+        assert!(bdd_nodes("t2.ts", "it(name, () => {});\n").is_empty());
+        assert!(bdd_nodes("t3.ts", "it(\"a \\\"b\\\" c\", () => {});\n").is_empty());
+        assert!(bdd_nodes("t4.ts", "it(\"\", () => {});\n").is_empty());
+    }
+
+    /// #674: the callee's text is the whole gate. An ordinary call that happens
+    /// to take a string and a callback is not a test.
+    #[test]
+    fn only_bdd_callee_names_become_test_nodes() {
+        assert!(bdd_nodes("p.ts", "on(\"click\", () => {});\n").is_empty());
+        assert!(bdd_nodes("p2.ts", "items.forEach(\"x\", () => {});\n").is_empty());
+        // `it.only` / `test.each` keep the base name.
+        assert_eq!(
+            bdd_nodes("p3.ts", "it.only(\"works\", () => {});\n")
+                .into_iter()
+                .map(|(s, _, _)| s)
+                .collect::<Vec<_>>(),
+            vec!["test:works"]
+        );
+    }
+
+    /// #674: a callback node lives in its own `test:` namespace, so it can never
+    /// shadow a real function definition that shares its name.
+    #[test]
+    fn a_callback_never_collides_with_a_real_definition() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.ts");
+        std::fs::write(
+            &path,
+            "export function works(): void {}\nit(\"works\", () => {});\n",
+        )
+        .unwrap();
+        let out = parse("", &path, "s.ts").unwrap();
+        let sigs: Vec<&str> = out
+            .nodes
+            .iter()
+            .map(|n| n.vname.signature.as_str())
+            .collect();
+        assert!(sigs.contains(&"fn:works"), "{sigs:?}");
+        assert!(sigs.contains(&"test:works"), "{sigs:?}");
+        assert_ne!(
+            emit::fn_node("", "s.ts", "works").id,
+            emit::bdd_test_node("", "s.ts", "works").id
+        );
+    }
+
+    /// #674 must not regress #479's whole-file path fallback: a declaration in a
+    /// `*.test.ts` file that no `describe` encloses is still `Support`.
+    #[test]
+    fn the_file_path_fallback_still_applies_outside_any_suite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("calibrate.test.ts");
+        std::fs::write(&path, "export function setupFixture(): void {}\n").unwrap();
+        let out = parse("", &path, "src/calibrate.test.ts").unwrap();
+        let helper = out
+            .nodes
+            .iter()
+            .find(|n| n.vname.signature == "fn:setupFixture")
+            .expect("helper node");
+        assert_eq!(helper.test_role, travsr_core::TestRole::Support);
     }
 
     /// #610: `require()` is a call expression, so the `import_statement`
@@ -502,6 +1008,87 @@ mod tests {
         assert_eq!(
             imports_of("a.js", "import { Animal } from \"./animal\";\n"),
             imports_of("b.js", "const { Animal } = require(\"./animal\");\n")
+        );
+    }
+
+    /// A barrel re-export (`export ... from "x"`) carries exactly the same
+    /// file dependency as an import, but it is an `export_statement`, so the
+    /// import-only pattern never matched it: a barrel emitted no import node,
+    /// and every importer of the barrel sat one unresolvable hop away from the
+    /// real definition.
+    #[test]
+    fn re_export_emits_an_import_node() {
+        assert_eq!(
+            imports_of("index.ts", "export { makeGreeter } from \"./greeter\";\n"),
+            vec!["import:./greeter"]
+        );
+        assert_eq!(
+            imports_of("star.ts", "export * from \"./util\";\n"),
+            vec!["import:./util"]
+        );
+        assert_eq!(
+            imports_of(
+                "dflt.mjs",
+                "export { default as scale } from \"./util.mjs\";\n"
+            ),
+            vec!["import:./util.mjs"]
+        );
+        // A type-only re-export is the same file dependency.
+        assert_eq!(
+            imports_of("types.ts", "export type { Greeting } from \"./greeter\";\n"),
+            vec!["import:./greeter"]
+        );
+    }
+
+    /// An `export` with no `from` clause names no other file, so it must not
+    /// manufacture an import node.
+    #[test]
+    fn local_export_emits_no_import_node() {
+        assert!(
+            imports_of("m.ts", "export const VERSION = \"1\";\n").is_empty(),
+            "a local const export is not a dependency"
+        );
+        assert!(
+            imports_of("f.ts", "export function run() {}\n").is_empty(),
+            "a local function export is not a dependency"
+        );
+        assert!(
+            imports_of("d.ts", "export default function run() {}\n").is_empty(),
+            "a default export is not a dependency"
+        );
+    }
+
+    /// A re-export must be indistinguishable downstream from a plain import:
+    /// same node signature, and the same `depends` edge out of the file node,
+    /// which is what `link_imports` later turns into a `resolves-to` hop.
+    #[test]
+    fn re_export_is_indistinguishable_from_a_plain_import() {
+        assert_eq!(
+            imports_of("re.ts", "export { A } from \"./a\";\n"),
+            imports_of("im.ts", "import { A } from \"./a\";\n")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("barrel.ts");
+        std::fs::write(&path, "export { A } from \"./a\";\n").unwrap();
+        let out = parse("", &path, "barrel.ts").unwrap();
+        let file_id = out
+            .nodes
+            .iter()
+            .find(|n| n.kind == "file")
+            .expect("file node must exist")
+            .id;
+        let import_id = out
+            .nodes
+            .iter()
+            .find(|n| n.vname.signature == "import:./a")
+            .expect("import:./a node must exist")
+            .id;
+        assert!(
+            out.edges.iter().any(|e| e.src == file_id
+                && e.dst == import_id
+                && e.kind == travsr_core::EdgeKind::Depends),
+            "a re-export must emit the same file --depends--> import edge an import does"
         );
     }
 
@@ -574,6 +1161,30 @@ mod tests {
                 .any(|(_, s)| *s == "var:local" || *s == "var:inner"),
             "locals must be dropped; got {sigs:?}"
         );
+    }
+
+    #[test]
+    fn enum_members_are_owner_qualified_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("e.ts");
+        std::fs::write(&path, "enum Tone {\n  Warm = \"warm\",\n  Terse,\n}\n").unwrap();
+        let out = parse("", &path, "e.ts").unwrap();
+        let id = |sig: &str| {
+            out.nodes
+                .iter()
+                .find(|n| n.vname.signature == sig)
+                .map(|n| n.id)
+                .expect(sig)
+        };
+        for member in ["variant:Tone.Warm", "variant:Tone.Terse"] {
+            assert!(
+                out.edges
+                    .iter()
+                    .any(|e| e.src == id("enum:Tone") && e.dst == id(member)),
+                "enum:Tone must contain {member}"
+            );
+        }
+        assert_eq!(out.nodes.iter().filter(|n| n.kind == "variant").count(), 2);
     }
 
     // #757: class fields (`public_field_definition`) and interface members

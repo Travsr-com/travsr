@@ -14,10 +14,15 @@ pub const CONFIG: LanguageConfig = LanguageConfig {
 (class_definition name: (_) @class.name)
 (object_definition name: (_) @object.name)
 (trait_definition name: (_) @trait.name)
+(enum_definition name: (_) @enum.name)
+(simple_enum_case name: (_) @variant.name)
+(full_enum_case name: (_) @variant.name)
 (function_definition name: (_) @fn.name)
+(function_declaration name: (_) @fn.name)
 (type_definition name: (type_identifier) @typedef.name)
 (template_body (val_definition pattern: (identifier) @field.name))
 (template_body (var_definition pattern: (identifier) @field.name))
+(class_definition class_parameters: (class_parameters (class_parameter name: (identifier) @field.name)))
 (import_declaration) @import
 (function_definition
   (annotation name: (type_identifier) @_sa)
@@ -28,7 +33,10 @@ pub const CONFIG: LanguageConfig = LanguageConfig {
         ("class.name", "class", "class"),
         ("object.name", "object", "class"),
         ("trait.name", "trait", "class"),
+        ("enum.name", "enum", "enum"),
         ("fn.name", "function", "fn"),
+        // A named enum member → `variant:Enum.Member`, contained by its enum.
+        ("variant.name", "variant", "variant"),
         ("typedef.name", "type", "type"),
         // #757: class/object/trait `val`/`var` members → `field:Owner.name`.
         // Anchored to `template_body` so local `val`s in method bodies are not
@@ -40,9 +48,12 @@ pub const CONFIG: LanguageConfig = LanguageConfig {
         ("class_definition", "class"),
         ("object_definition", "class"),
         ("trait_definition", "class"),
+        ("enum_definition", "enum"),
     ],
     decl_kinds: &[],
     type_refinements: &[],
+    post_parse: None,
+    name_hook: None,
     get_grammar: || tree_sitter::Language::new(tree_sitter_scala::LANGUAGE),
 };
 
@@ -66,6 +77,75 @@ mod tests {
     }
 
     #[test]
+    fn expression_bodied_def_span_stops_before_the_next_def() {
+        // tree-sitter-scala keeps an expression-bodied `function_definition`
+        // open across the newline and the next line's indent, so the raw end
+        // row lands on the following declaration. Two adjacent defs then own
+        // the boundary line and caller attribution has to break the tie by
+        // NodeId (#527 fallout). Spans must not overlap.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.scala");
+        std::fs::write(&path, "trait T {\n  def a =\n    1\n  def b =\n    2\n}\n").unwrap();
+        let out = parse("corp", &path, "t.scala").unwrap();
+        let mut spans: Vec<(u32, u32)> = out
+            .nodes
+            .iter()
+            .filter(|n| n.kind == "method")
+            .map(|n| (n.line.unwrap_or(0), n.end_line.unwrap_or(0)))
+            .collect();
+        spans.sort_unstable();
+        assert_eq!(spans, vec![(2, 3), (4, 5)]);
+    }
+
+    #[test]
+    fn an_abstract_def_gets_a_method_node() {
+        // SemanticDB defines `Animal#name().`; with no Phase A twin the abstract
+        // member stayed an orphan in the file.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.scala");
+        std::fs::write(
+            &path,
+            "trait Animal {\n  def name: String\n  def speak(): String\n}\n",
+        )
+        .unwrap();
+        let out = parse("corp", &path, "a.scala").unwrap();
+        let mut sigs: Vec<(&str, Option<u32>)> = out
+            .nodes
+            .iter()
+            .filter(|n| n.kind == "method")
+            .map(|n| (n.vname.signature.as_str(), n.line))
+            .collect();
+        sigs.sort_unstable();
+        assert_eq!(
+            sigs,
+            vec![
+                ("method:Animal.name", Some(2)),
+                ("method:Animal.speak", Some(3))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_class_parameter_is_a_field() {
+        // `class Dog(val name: String)`: SemanticDB defines `Dog#name.`, and with
+        // no Phase A twin a use of it pointed at an orphan.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.scala");
+        std::fs::write(
+            &path,
+            "class Dog(val name: String) {\n  def fetch = name\n}\n",
+        )
+        .unwrap();
+        let out = parse("corp", &path, "d.scala").unwrap();
+        let field = out
+            .nodes
+            .iter()
+            .find(|n| n.vname.signature == "field:Dog.name")
+            .expect("field:Dog.name");
+        assert_eq!(field.line, Some(1));
+    }
+
+    #[test]
     fn parse_class_trait_object() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sample.scala");
@@ -81,5 +161,26 @@ mod tests {
         assert!(kinds.contains(&"object"));
         assert!(kinds.contains(&"function"));
         assert!(kinds.contains(&"import"));
+    }
+
+    #[test]
+    fn enum_members_are_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("e.scala");
+        std::fs::write(
+            &path,
+            "enum Color:\n  case Red, Green\n  case Rgb(v: Int)\n",
+        )
+        .unwrap();
+        let out = parse("", &path, "e.scala").unwrap();
+        crate::generic::assert_variants(
+            &out,
+            "enum:Color",
+            &[
+                "variant:Color.Green",
+                "variant:Color.Red",
+                "variant:Color.Rgb",
+            ],
+        );
     }
 }

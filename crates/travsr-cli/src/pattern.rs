@@ -20,6 +20,7 @@ pub fn run(
     pattern: &str,
     scope: Option<String>,
     fixed: bool,
+    context: u32,
     format: OutputFormat,
 ) -> anyhow::Result<()> {
     if pattern.trim().is_empty() {
@@ -33,11 +34,21 @@ pub fn run(
     }
 
     let store = daemon_client::open_read_store(&db_path)?;
+
+    // `find_pattern` greps the *served* index's file set, so from a linked
+    // worktree served by another checkout every `path:line` printed below is
+    // that tree's, rendered as a repo-relative path that reads as this one's.
+    // Only this note applies here, and only its "which tree" half: the search
+    // reads no call edges, so the Phase B freshness warning would be beside the
+    // point — hence `reads_call_edges: false`, which also keeps that claim from
+    // riding in as the cross-checkout note's degraded caveat.
+    daemon_client::warn_if_cross_checkout(&db_path, false);
+
     // UX-009: use the raw (un-enveloped, un-escaped) pattern body. The plain
     // `find_pattern` returns the model-facing `<travsr-data>` envelope with
     // source text HTML-entity escaped (`->` → `-&gt;`); that is wrong for a
     // human terminal. `references` / `graph` already print raw — match them.
-    let output = travsr_mcp::find_pattern_raw(&store, pattern, scope.as_deref(), fixed);
+    let output = travsr_mcp::find_pattern_raw(&store, pattern, scope.as_deref(), fixed, context);
 
     match format {
         OutputFormat::Json => {
@@ -47,6 +58,7 @@ pub fn run(
                     "pattern": pattern,
                     "scope": scope,
                     "fixed": fixed,
+                    "context": context,
                     "output": output,
                 })
             );

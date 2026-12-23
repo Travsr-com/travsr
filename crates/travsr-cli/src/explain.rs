@@ -6,7 +6,9 @@
 //! sensitive and does not need daemon-warm state to be useful.
 
 use anyhow::Context as _;
-use travsr_mcp::query::{explain_query, ExplainDisposition, ExplainLeg, ExplainReport};
+use travsr_mcp::query::{
+    explain_query, ExplainDisposition, ExplainLeg, ExplainReport, ExplainToken,
+};
 
 use crate::daemon_client;
 use crate::repo::find_git_root;
@@ -19,6 +21,35 @@ pub enum OutputFormat {
     Json,
 }
 
+/// #540: how many of a token's matches reached the anchor set.
+fn anchor_note(t: &ExplainToken) -> Option<String> {
+    // #540: only a token that reached the anchor stage can lose matches to
+    // capacity. A token below `anchor_emit_cut` is suppressed before the
+    // loop and emits nothing at all; its absence is a relevance decision,
+    // so claiming "cut on capacity, not relevance" there states the exact
+    // opposite of what happened. Same class of error as the earlier "add a
+    // distinguishing term" line: a note that is right in one case and
+    // actively wrong in another.
+    //
+    // An unresolved token is carried by no symbol, so nothing was cut. For a
+    // compound token `symbol_freq` counts the symbols carrying its rarest
+    // word (`CoreNode` -> `core`, 615), only a bound on those carrying it.
+    if !(t.is_anchor_emit && t.resolved && t.symbol_freq > t.anchors_emitted) {
+        return None;
+    }
+    let (names, cut) = if travsr_core::ident::segments(&t.token).len() > 1 {
+        ("names at most", "up to ")
+    } else {
+        ("names", "")
+    };
+    Some(format!(
+        "{names} {} symbols, {} became anchors, {cut}{} did not reach the anchor set",
+        t.symbol_freq,
+        t.anchors_emitted,
+        t.symbol_freq - t.anchors_emitted
+    ))
+}
+
 fn print_leg(name: &str, leg: Option<&ExplainLeg>) {
     match leg {
         Some(l) => println!(
@@ -29,9 +60,44 @@ fn print_leg(name: &str, leg: Option<&ExplainLeg>) {
     }
 }
 
+/// #1147: the `exact` leg looks up the whole query as one name, while a seed's
+/// `source exact` means a single query token named it. For a sentence query the
+/// two disagree, so say which one the row measures when they do.
+fn exact_leg_note(report: &ExplainReport) -> Option<&'static str> {
+    let exact_seed = [&report.live, &report.fts_only]
+        .iter()
+        .any(|d| d.source == Some("exact"));
+    let leg_missed = report.legs.as_ref().is_some_and(|l| l.exact.is_none());
+    (exact_seed && leg_missed).then_some(
+        "the exact leg looks up the whole query as one name; \
+         `source exact` below means a query token named it (see query tokens)",
+    )
+}
+
 fn print_disposition(label: &str, d: &ExplainDisposition) {
     println!("  {label}:");
     println!("    confidence:  {}", d.confidence);
+    // #822: the confidence verdict is computed from these, not from the per-token
+    // idf shown above. A token just under `idf_coverage_min` still reads
+    // `resolved=true` but contributes 0 to `n_resolved`, which turns `coverage_ok`
+    // off; without these lines that is invisible and the output reads as though
+    // the token counted. Same `value / threshold` shape as the thresholds block.
+    println!(
+        "    coverage:    {:.3}  ({} token(s) at/above idf_coverage_min)",
+        d.coverage, d.n_resolved
+    );
+    println!(
+        "    gates:       coverage_ok={}  exact_anchor_present={}",
+        d.coverage_ok, d.exact_anchor_present
+    );
+    match d.max_rerank_score {
+        Some(r) => println!("    max_rerank:  {r:.4}"),
+        None => println!("    max_rerank:  (none, reranker absent or skipped)"),
+    }
+    println!(
+        "    anchor rescue fired: {}  (None -> weak when all gates pass)",
+        d.anchor_rescued
+    );
     if d.in_seed_set {
         println!(
             "    in seed set: yes (rank {}, weight {:.4}, source {})",
@@ -124,20 +190,8 @@ pub fn run(query_str: &str, symbol: &str, format: OutputFormat) -> anyhow::Resul
                 .map(|s| format!("  top_node={s}"))
                 .unwrap_or_default()
         );
-        // #540: only a token that reached the anchor stage can lose matches to
-        // capacity. A token below `anchor_emit_cut` is suppressed before the
-        // loop and emits nothing at all — its absence is a relevance decision,
-        // so claiming "cut on capacity, not relevance" there states the exact
-        // opposite of what happened. Same class of error as the earlier "add a
-        // distinguishing term" line: a note that is right in one case and
-        // actively wrong in another.
-        if t.is_anchor_emit && t.symbol_freq > t.anchors_emitted {
-            println!(
-                "      note: names {} symbols, {} became anchors, {} did not reach the anchor set",
-                t.symbol_freq,
-                t.anchors_emitted,
-                t.symbol_freq - t.anchors_emitted
-            );
+        if let Some(note) = anchor_note(t) {
+            println!("      note: {note}");
         }
     }
 
@@ -148,6 +202,9 @@ pub fn run(query_str: &str, symbol: &str, format: OutputFormat) -> anyhow::Resul
         print_leg("trigram", legs.trigram.as_ref());
         print_leg("l2a", legs.l2a.as_ref());
         print_leg("embed", legs.embed.as_ref());
+        if let Some(note) = exact_leg_note(&report) {
+            println!("      note: {note}");
+        }
     }
 
     println!("\ndisposition:");
@@ -155,4 +212,101 @@ pub fn run(query_str: &str, symbol: &str, format: OutputFormat) -> anyhow::Resul
     print_disposition("fts-only (embeddings disabled)", &report.fts_only);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use travsr_mcp::query::{ExplainLegMatches, ExplainThresholds};
+
+    fn token(token: &str, freq: usize, resolved: bool, anchors: usize) -> ExplainToken {
+        ExplainToken {
+            token: token.to_string(),
+            symbol_freq: freq,
+            idf_w: 0.3,
+            resolved,
+            is_anchor_emit: true,
+            top_node_signature: None,
+            anchors_emitted: anchors,
+        }
+    }
+
+    /// One word: its frequency is the count of symbols carrying it (#540).
+    #[test]
+    fn a_one_word_token_reports_its_exact_count() {
+        assert_eq!(
+            anchor_note(&token("sqlite", 168, true, 3)).as_deref(),
+            Some("names 168 symbols, 3 became anchors, 165 did not reach the anchor set")
+        );
+    }
+
+    /// `CoreNode` read "names 615 symbols" while none carried it: 615 is how
+    /// many carry its rarest word, `core`, only a bound on the compound.
+    #[test]
+    fn a_compound_token_reports_its_count_as_a_bound() {
+        let note = anchor_note(&token("CoreNode", 615, true, 0)).unwrap_or_default();
+        assert!(note.contains("at most 615"), "{note}");
+    }
+
+    /// A token nothing carries names no symbols, so nothing was cut.
+    #[test]
+    fn an_unresolved_token_has_no_note() {
+        assert_eq!(anchor_note(&token("FooNode", 1, false, 0)), None);
+    }
+
+    fn report(source: Option<&'static str>, exact: Option<ExplainLeg>) -> ExplainReport {
+        let d = ExplainDisposition {
+            in_seed_set: source.is_some(),
+            seed_rank: source.map(|_| 0),
+            weight: None,
+            source,
+            rerank_score: None,
+            confidence: "none",
+            n_resolved: 0,
+            coverage: 0.0,
+            coverage_ok: false,
+            exact_anchor_present: false,
+            max_rerank_score: None,
+            anchor_rescued: false,
+        };
+        ExplainReport {
+            query: "how is a RunId created".to_string(),
+            symbol: "struct:RunId".to_string(),
+            node_found: true,
+            target_signature: None,
+            target_path: None,
+            tokens: Vec::new(),
+            thresholds: ExplainThresholds {
+                idf_coverage_min: 0.0,
+                anchor_emit_cut: 0.0,
+                bm25_strong_floor: 0.0,
+                scope_strong_floor: 0.0,
+            },
+            legs: Some(ExplainLegMatches {
+                exact,
+                ..Default::default()
+            }),
+            is_noise: false,
+            oracle_cosine: None,
+            live: d.clone(),
+            fts_only: d,
+        }
+    }
+
+    /// #1147: an exact-sourced seed the whole-query exact leg missed.
+    #[test]
+    fn an_exact_seed_the_exact_leg_missed_has_a_note() {
+        assert!(exact_leg_note(&report(Some("exact"), None)).is_some());
+    }
+
+    #[test]
+    fn no_note_when_the_exact_leg_matched_or_the_seed_is_not_exact() {
+        let hit = ExplainLeg {
+            rank: 0,
+            raw_score: 1.0,
+        };
+        assert_eq!(exact_leg_note(&report(Some("exact"), Some(hit))), None);
+        assert_eq!(exact_leg_note(&report(Some("lexical"), None)), None);
+        assert_eq!(exact_leg_note(&report(None, None)), None);
+    }
 }

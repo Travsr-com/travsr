@@ -19,7 +19,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use assert_cmd::cargo::cargo_bin;
+mod support;
+use support::cargo_bin;
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -52,6 +53,9 @@ fn init_test_repo_env(tmp: &Path, env: &[(&str, &str)]) {
     let mut cmd = Command::new(cargo_bin("travsr"));
     cmd.arg("init")
         .current_dir(tmp)
+        // Plan 4.5: `init` starts no daemon and downloads nothing in tests.
+        .env("CI", "1")
+        .env("TRAVSR_SKIP_DOWNLOAD", "1")
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     for (k, v) in env {
@@ -75,6 +79,7 @@ fn run_mcp_with(
     messages: &[&str],
 ) -> Vec<serde_json::Value> {
     let mut cmd = Command::new(cargo_bin("travsr"));
+    cmd.env("CI", "1"); // no background daemon from `travsr mcp`
     cmd.arg("mcp")
         .args(extra_args)
         .current_dir(cwd)
@@ -181,10 +186,16 @@ fn registry_key_for(fake_home: &Path, repo_dir: &Path) -> String {
     // canonicalized path still carries the prefix and would otherwise not match.
     let repo_dir_str = repo_dir.to_string_lossy();
     let repo_dir_norm = travsr_store::registry::strip_verbatim_prefix(&repo_dir_str);
+    // #454: a row is either the legacy bare db-path string or `{ db_path, ... }`.
+    let db_path = |v: &serde_json::Value| -> Option<String> {
+        v.as_str()
+            .or_else(|| v.get("db_path")?.as_str())
+            .map(str::to_owned)
+    };
     repos
         .iter()
         .find(|(_, v)| {
-            v.as_str()
+            db_path(v)
                 .map(|s| s.contains(repo_dir_norm.trim_end_matches('/')))
                 .unwrap_or(false)
         })
@@ -341,6 +352,46 @@ fn ac5c_explicit_repo_arg_matches_a_real_registry_key() {
         "a real, live registry key must resolve successfully when passed as `repo`, \
          got the anti-probe 'unknown repo' error instead (repo disambiguation is \
          unusable end-to-end for every global-mode tool, not just #636's): {payload}"
+    );
+}
+
+/// #1117 / #1110 through the real dispatcher: the basename `repos_list` prints
+/// selects its repo, and a basename two checkouts share is an `isError`
+/// answer naming both, not a silent pick.
+#[test]
+fn repo_arg_by_basename_resolves_or_reports_ambiguity_end_to_end() {
+    let fake_home = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let home = [("HOME", &*fake_home.path().to_string_lossy())];
+    let first = tmp.path().join("x/demo");
+    std::fs::create_dir_all(&first).unwrap();
+    init_test_repo_env(&first, &home);
+
+    let call = call_msg("get_index_status", serde_json::json!({ "repo": "demo" }));
+    let responses = run_mcp_global(fake_home.path(), &[INIT_MSG, &call]);
+    let payload = envelope_json(&tool_text(&responses[1]));
+    assert!(
+        payload.get("error").is_none(),
+        "basename must resolve: {payload}"
+    );
+
+    let second = tmp.path().join("y/demo");
+    std::fs::create_dir_all(&second).unwrap();
+    init_test_repo_env(&second, &home);
+    let responses = run_mcp_global(fake_home.path(), &[INIT_MSG, &call]);
+    assert_eq!(
+        responses[1]["result"]["isError"], true,
+        "got: {}",
+        responses[1]
+    );
+    // Read the message out of the JSON envelope: Windows paths are escaped there.
+    let payload = envelope_json(&tool_text(&responses[1]));
+    let err = payload["error"].as_str().unwrap_or_default();
+    assert!(err.contains("ambiguous repo 'demo'"), "got: {payload}");
+    assert!(
+        err.contains(&registry_key_for(fake_home.path(), &first))
+            && err.contains(&registry_key_for(fake_home.path(), &second)),
+        "both checkouts must be named: {err}"
     );
 }
 
@@ -644,6 +695,9 @@ fn ac4_healthy_clean_repo_has_no_recommendation_field() {
         .arg("init")
         .current_dir(tmp.path())
         .env("TRAVSR_DISABLE_REGISTRY", "1")
+        // Plan 4.5: `init` starts no daemon and downloads nothing in tests.
+        .env("CI", "1")
+        .env("TRAVSR_SKIP_DOWNLOAD", "1")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -734,6 +788,9 @@ fn ac2_behind_by_nonzero_after_real_commits_past_the_indexed_head() {
         .arg("init")
         .current_dir(tmp.path())
         .env("TRAVSR_DISABLE_REGISTRY", "1")
+        // Plan 4.5: `init` starts no daemon and downloads nothing in tests.
+        .env("CI", "1")
+        .env("TRAVSR_SKIP_DOWNLOAD", "1")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -793,6 +850,9 @@ fn ac2_behind_by_zero_and_not_stale_immediately_after_init() {
         .arg("init")
         .current_dir(tmp.path())
         .env("TRAVSR_DISABLE_REGISTRY", "1")
+        // Plan 4.5: `init` starts no daemon and downloads nothing in tests.
+        .env("CI", "1")
+        .env("TRAVSR_SKIP_DOWNLOAD", "1")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -1035,6 +1095,9 @@ fn get_graph_health_completes_promptly_and_stays_correct_on_a_larger_repo() {
         .arg("init")
         .current_dir(tmp.path())
         .env("TRAVSR_DISABLE_REGISTRY", "1")
+        // Plan 4.5: `init` starts no daemon and downloads nothing in tests.
+        .env("CI", "1")
+        .env("TRAVSR_SKIP_DOWNLOAD", "1")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()

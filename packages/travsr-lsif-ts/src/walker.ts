@@ -9,6 +9,7 @@
  * Pass 2  (references): re-walks every file and emits:
  *   - RefCall          — call expressions resolved to a project declaration
  *   - RefImports       — named import specifiers resolved to a project declaration
+ *   - RefJsx           — JSX element usages (<Foo/>) resolved to the component
  *   - IsImplementation — `implements` clauses resolved to a project interface
  *   - Overrides        — method declarations that shadow a base-class method
  *
@@ -55,7 +56,7 @@ interface RefCtx {
   emitter: Emitter;
 }
 
-export function walk(tsconfigPath: string, emitter: Emitter): void {
+export function walk(tsconfigPath: string, emitter: Emitter, rootDir?: string): void {
   const configFile = ts.readConfigFile(tsconfigPath, ts.sys.readFile);
   if (configFile.error) {
     throw new Error(
@@ -63,13 +64,33 @@ export function walk(tsconfigPath: string, emitter: Emitter): void {
     );
   }
 
-  const basePath = path.dirname(tsconfigPath);
+  // basePath drives three things: how relative config paths resolve, how VName
+  // paths are computed (path.relative(basePath, file)), and the SEC-003
+  // containment root. Normally that is the tsconfig's own directory. When
+  // `rootDir` is supplied the tsconfig is a synthesized ephemeral file living
+  // outside the repo (#833) whose `files[]` are absolute paths into the repo;
+  // basePath must then be the real repo root so emitted paths stay
+  // repo-relative and match the tree-sitter node ids the Rust side computes.
+  const basePath = rootDir ? path.resolve(rootDir) : path.dirname(tsconfigPath);
 
   // SEC-003 — Check 1: reject plugins / escaping extends / escaping references
   // before handing the config to the TS compiler. Hard error, no fallback.
   sanitizeTsconfig(configFile.config, basePath);
 
-  const parsed = ts.parseJsonConfigFileContent(configFile.config, ts.sys, basePath);
+  // The config's own relative paths (`include`, `rootDir`) resolve against
+  // its own directory. `--root` only moves emitted paths and the containment
+  // root: read against the repo root, a project tsconfig one level down
+  // matched nothing and emitted no documents.
+  const parsed = ts.parseJsonConfigFileContent(
+    configFile.config,
+    ts.sys,
+    path.dirname(tsconfigPath)
+  );
+
+  // A plugin inherited through `extends` lands in parsed.options here even
+  // though sanitizeTsconfig only saw this file's own keys. createProgram
+  // ignores plugins, but drop them so the compiler input carries none.
+  parsed.options.plugins = undefined;
 
   // SEC-003 — Check 2: every resolved file must be inside the project root.
   // Uses realpathSync to follow symlinks. Catches malicious globs and files[].
@@ -142,11 +163,11 @@ export function walk(tsconfigPath: string, emitter: Emitter): void {
 // ── Pass-1 visitor (module-level — one function object, no per-file allocation) ──
 
 function visitDef(node: ts.Node, ctx: DefCtx): void {
-  const [symbol, nameNode] = resolveDeclarationSymbol(node, ctx.checker);
+  const [symbol, nameNode, owner] = resolveDeclarationSymbol(node, ctx.checker);
 
   if (symbol && nameNode) {
     if (!ctx.symbolInfos.has(symbol)) {
-      const vname = computeTravsrVName(node, ctx.sf, ctx.basePath);
+      const vname = computeTravsrVName(node, ctx.sf, ctx.basePath, owner);
       const resultSetId = ctx.emitter.emitResultSet(vname);
       const defResultId = ctx.emitter.emitDefinitionResult();
       const refResultId = ctx.emitter.emitReferenceResult();
@@ -173,8 +194,8 @@ function visitDef(node: ts.Node, ctx: DefCtx): void {
 // ── Pass-2 visitor (module-level — one function object, no per-file allocation) ──
 
 function visitRef(node: ts.Node, ctx: RefCtx): void {
-  // ── RefCall: call expressions ────────────────────────────────────────────
-  if (ts.isCallExpression(node)) {
+  // ── RefCall: call expressions, and `new` as a call to the class ──────────
+  if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
     const info = resolveRefTarget(node.expression, ctx.checker, ctx.symbolInfos);
     if (info) {
       const rangeId = ctx.emitter.emitRange(ctx.sf, node.expression);
@@ -196,6 +217,60 @@ function visitRef(node: ts.Node, ctx: RefCtx): void {
     const info = resolveRefTarget(importedName, ctx.checker, ctx.symbolInfos);
     if (info) {
       const rangeId = ctx.emitter.emitRange(ctx.sf, node.name);
+      ctx.emitter.emitEdge('next', rangeId, info.resultSetId);
+      ctx.emitter.emitItem(info.referenceResultId, [rangeId], ctx.docId, 'references', false);
+      ctx.refRangeIds.push(rangeId);
+    }
+  }
+
+  // ── RefMember: `Tone.Warm` reads an enum member, `this.itemsByFile` reads a
+  // class field or interface member ──────────────────────────────────────
+  // Not a call, so recorded as a use site only. A property access that is the
+  // callee of a call/new (`this.cb()` on a callable field) is already recorded
+  // with travsr_call=true by the RefCall arm above; a property access that is
+  // the tag of a JSX element (`<this.Comp/>`, `<Menu.Item/>`) is likewise
+  // already recorded by the RefJsx arm below. Recording either again here would
+  // double-count the field and emit a nested, overlapping range, so skip both.
+  // The `(EnumMember | Property)` flag gate below is what excludes a method used
+  // as a value (SymbolFlags.Method, not Property): methods are pass-1 symbols
+  // too, so resolveRefTargetFromSymbol would resolve one; only the flag gate
+  // keeps `const f = obj.method` from recording a spurious non-call reference.
+  if (
+    ts.isPropertyAccessExpression(node) &&
+    !(
+      (ts.isCallExpression(node.parent) || ts.isNewExpression(node.parent)) &&
+      node.parent.expression === node
+    ) &&
+    !(
+      (ts.isJsxOpeningElement(node.parent) || ts.isJsxSelfClosingElement(node.parent)) &&
+      node.parent.tagName === node
+    )
+  ) {
+    // Resolve the accessed symbol once: both the flag gate and the resultSet
+    // lookup need it, and this arm now runs for every property access.
+    const sym = ctx.checker.getSymbolAtLocation(node.name);
+    if (((sym?.flags ?? 0) & (ts.SymbolFlags.EnumMember | ts.SymbolFlags.Property)) !== 0) {
+      const info = resolveRefTargetFromSymbol(sym, ctx.checker, ctx.symbolInfos);
+      if (info) {
+        const rangeId = ctx.emitter.emitRange(ctx.sf, node.name);
+        ctx.emitter.emitEdge('next', rangeId, info.resultSetId);
+        ctx.emitter.emitItem(info.referenceResultId, [rangeId], ctx.docId, 'references', false);
+        ctx.refRangeIds.push(rangeId);
+      }
+    }
+  }
+
+  // ── RefJsx: <Foo/> and <Foo> usage resolves to the component declaration ──
+  // A JSX element is a usage of its tag. The TS AST models it as a
+  // JsxOpeningElement / JsxSelfClosingElement, not a CallExpression, so the
+  // RefCall arm above never sees it. Resolve the tag name the same way a callee
+  // is resolved; intrinsic lowercase tags (<div>) have no project symbol and
+  // fall out. isCall defaults to true so the rendering component is recorded as
+  // a caller, which is what get_callers and blast radius need.
+  if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+    const info = resolveRefTarget(node.tagName, ctx.checker, ctx.symbolInfos);
+    if (info) {
+      const rangeId = ctx.emitter.emitRange(ctx.sf, node.tagName);
       ctx.emitter.emitEdge('next', rangeId, info.resultSetId);
       ctx.emitter.emitItem(info.referenceResultId, [rangeId], ctx.docId, 'references');
       ctx.refRangeIds.push(rangeId);
@@ -252,7 +327,13 @@ function visitRef(node: ts.Node, ctx: RefCtx): void {
             const baseInfo = ctx.symbolInfos.get(resolved)!;
             const rangeId = ctx.emitter.emitRange(ctx.sf, member.name);
             ctx.emitter.emitEdge('next', rangeId, baseInfo.resultSetId);
-            ctx.emitter.emitItem(baseInfo.referenceResultId, [rangeId], ctx.docId, 'references');
+            ctx.emitter.emitItem(
+              baseInfo.referenceResultId,
+              [rangeId],
+              ctx.docId,
+              'references',
+              false
+            );
             ctx.refRangeIds.push(rangeId);
           }
         }
@@ -281,6 +362,10 @@ function visitRef(node: ts.Node, ctx: RefCtx): void {
  *   method:ClassName.name    → MethodDeclaration (requires parent class walk)
  *   var:varName              → TOP-LEVEL VariableDeclaration
  *   interface:InterfaceName  → InterfaceDeclaration
+ *   variant:Enum.Member      → EnumMember with an identifier name
+ *   field:Owner.name         → PropertyDeclaration / PropertySignature, owner
+ *                              being the nearest named class or interface
+ *                              (#757; mirrors typescript.rs find_parent_type)
  *
  * Returns undefined for unrecognised node kinds AND for non-top-level variable
  * declarations — the caller omits travsr_vname in that case, so the resultSet
@@ -299,7 +384,8 @@ function visitRef(node: ts.Node, ctx: RefCtx): void {
 function computeTravsrVName(
   node: ts.Node,
   sf: ts.SourceFile,
-  basePath: string
+  basePath: string,
+  owner?: string
 ): { path: string; signature: string } | undefined {
   const relPath = path.relative(basePath, sf.fileName).replace(/\\/g, '/');
   let signature: string;
@@ -313,6 +399,27 @@ function computeTravsrVName(
   } else if (ts.isMethodDeclaration(node) && ts.isIdentifier(node.name)) {
     const className = findParentClassName(node) ?? '<anonymous>';
     signature = `method:${className}.${node.name.text}`;
+  } else if (
+    ts.isMethodSignature(node) &&
+    ts.isIdentifier(node.name) &&
+    ts.isInterfaceDeclaration(node.parent)
+  ) {
+    // An interface method: tree-sitter names it `method:Iface.name` too.
+    signature = `method:${node.parent.name.text}.${node.name.text}`;
+  } else if (ts.isEnumMember(node) && ts.isIdentifier(node.name)) {
+    signature = `variant:${node.parent.name.text}.${node.name.text}`;
+  } else if (
+    (ts.isPropertyDeclaration(node) || ts.isPropertySignature(node)) &&
+    ts.isIdentifier(node.name)
+  ) {
+    // #757: a class field / interface member is `field:Owner.name`. The owner
+    // is the nearest named class or interface, resolved once by the caller
+    // (resolveDeclarationSymbol) and passed in. A member of an anonymous class
+    // expression or a bare object type (`type T = { x }`) has no named owner;
+    // resolveDeclarationSymbol drops it in pass 1 (returns [undefined, undefined])
+    // and tree-sitter writes no node for it either, so this branch is only
+    // reached with an owner defined.
+    signature = `field:${owner}.${node.name.text}`;
   } else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
     // Tree-sitter only indexes program-child declarators (`(program
     // (lexical_declaration (variable_declarator)))`). A local has no node, so
@@ -370,13 +477,36 @@ function findParentClassName(node: ts.Node): string | undefined {
 }
 
 /**
+ * Owner name for a class field or interface member, mirroring
+ * `find_parent_type` in travsr-analysis/src/typescript.rs so the emitter and
+ * tree-sitter compute the same `field:Owner.name`. Walks up (through object
+ * types, exactly as the Rust walk does) to the nearest class or interface and
+ * returns its name. An anonymous class expression stops the walk and yields
+ * undefined — matching the Rust `?` that returns None when the class node has
+ * no name rather than climbing to an outer owner.
+ */
+function findParentType(node: ts.Node): string | undefined {
+  let current: ts.Node | undefined = node.parent;
+  while (current) {
+    if (ts.isClassDeclaration(current) || ts.isClassExpression(current)) {
+      return current.name?.text;
+    }
+    if (ts.isInterfaceDeclaration(current)) {
+      return current.name.text;
+    }
+    current = current.parent;
+  }
+  return undefined;
+}
+
+/**
  * Given a declaration node, return [symbol, nameNode] if it is a named
  * declaration kind we want to index, otherwise [undefined, undefined].
  */
 function resolveDeclarationSymbol(
   node: ts.Node,
   checker: ts.TypeChecker
-): [ts.Symbol | undefined, ts.Node | undefined] {
+): [ts.Symbol | undefined, ts.Node | undefined, string?] {
   if (ts.isClassDeclaration(node) && node.name) {
     return [checker.getSymbolAtLocation(node.name), node.name];
   }
@@ -386,11 +516,34 @@ function resolveDeclarationSymbol(
   if (ts.isFunctionDeclaration(node) && node.name) {
     return [checker.getSymbolAtLocation(node.name), node.name];
   }
-  if (ts.isMethodDeclaration(node) && ts.isIdentifier(node.name)) {
+  if (
+    (ts.isMethodDeclaration(node) || ts.isMethodSignature(node)) &&
+    ts.isIdentifier(node.name)
+  ) {
     return [checker.getSymbolAtLocation(node.name), node.name];
   }
   if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
     return [checker.getSymbolAtLocation(node.name), node.name];
+  }
+  if (ts.isEnumMember(node) && ts.isIdentifier(node.name)) {
+    return [checker.getSymbolAtLocation(node.name), node.name];
+  }
+  if (
+    (ts.isPropertyDeclaration(node) || ts.isPropertySignature(node)) &&
+    ts.isIdentifier(node.name)
+  ) {
+    // Only a class field or interface member (a named owner) becomes a
+    // `field:Owner.name` node. An inline object-type member (`type T = { x }`)
+    // has no owner, so computeTravsrVName drops it; registering it here anyway
+    // would emit an opaque, signature-less resultSet that maps to no graph node
+    // (tree-sitter drops it too). Gate on the owner so pass 1 matches the drop,
+    // and hand the resolved owner back so computeTravsrVName does not walk the
+    // parent chain a second time.
+    const owner = findParentType(node);
+    if (owner === undefined) {
+      return [undefined, undefined];
+    }
+    return [checker.getSymbolAtLocation(node.name), node.name, owner];
   }
   return [undefined, undefined];
 }
@@ -404,9 +557,29 @@ function resolveRefTarget(
   checker: ts.TypeChecker,
   symbolInfos: Map<ts.Symbol, SymbolInfo>
 ): SymbolInfo | undefined {
-  const raw = checker.getSymbolAtLocation(node);
+  return resolveRefTargetFromSymbol(checker.getSymbolAtLocation(node), checker, symbolInfos);
+}
+
+/**
+ * Resolve an already-looked-up symbol to its pass-1 SymbolInfo. Split out of
+ * resolveRefTarget so a caller that has already called getSymbolAtLocation (the
+ * RefMember flag gate, which now runs for every property access) does not pay
+ * for a second identical lookup.
+ */
+function resolveRefTargetFromSymbol(
+  raw: ts.Symbol | undefined,
+  checker: ts.TypeChecker,
+  symbolInfos: Map<ts.Symbol, SymbolInfo>
+): SymbolInfo | undefined {
   const resolved = resolveAlias(raw, checker);
-  return resolved ? symbolInfos.get(resolved) : undefined;
+  if (!resolved) return undefined;
+  const info = symbolInfos.get(resolved);
+  if (info) return info;
+  // A CommonJS export reaches its members through a transient copy of the
+  // symbol; the declaration's own name still holds the pass-1 symbol.
+  const name = resolved.valueDeclaration && ts.getNameOfDeclaration(resolved.valueDeclaration);
+  const declared = name && checker.getSymbolAtLocation(name);
+  return declared ? symbolInfos.get(declared) : undefined;
 }
 
 /** Follow alias chain; returns undefined if input is undefined. */
