@@ -174,6 +174,25 @@ pub fn init(root: &Path, opts: &Opts) -> anyhow::Result<bool> {
             std::fs::remove_file(&manifest)
                 .with_context(|| format!("removing {}", manifest.display()))?;
         }
+        // A plain folder inside a workspace is not one of its members.
+        if let Some(ws) = root
+            .parent()
+            .and_then(travsr_store::workspace::find_workspace_root)
+        {
+            let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+            let member = travsr_store::workspace::read_members(&ws)
+                .is_ok_and(|members| members.contains(&canonical));
+            if !opts.quiet && !member {
+                eprintln!(
+                    "{} is inside the workspace {}, which serves only its members; add it \
+                     with `travsr workspace add {} --workspace {}` once it is indexed",
+                    root.display(),
+                    ws.display(),
+                    root.display(),
+                    ws.display()
+                );
+            }
+        }
         return Ok(false);
     }
     // A folder inside a workspace would become a second, nested workspace, and

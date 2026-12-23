@@ -73,6 +73,20 @@ fn normalize(root: &Path, member: &str) -> PathBuf {
     path.canonicalize().unwrap_or(path)
 }
 
+/// How the manifest records `member` (canonical): relative to `root` when it
+/// is under it, as `members` is, so the entry survives the folder moving.
+fn manifest_entry(root: &Path, member: &Path) -> anyhow::Result<String> {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let entry = match member.strip_prefix(&root) {
+        Ok(rel) if !rel.as_os_str().is_empty() => rel,
+        _ => member,
+    };
+    Ok(entry
+        .to_str()
+        .context("repository path is not UTF-8")?
+        .replace('\\', "/"))
+}
+
 fn member_locations(membership: &Membership) -> anyhow::Result<BTreeMap<String, PathBuf>> {
     if membership.member_ids.is_empty() {
         return Ok(BTreeMap::new());
@@ -97,7 +111,9 @@ fn member_location(
         .member_ids
         .get(member)
         .and_then(|id| locations.get(id))
-        .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone()))
+        // A registered folder that is gone, as after the workspace moved,
+        // falls back to the manifest entry.
+        .and_then(|path| path.canonicalize().ok())
         .unwrap_or_else(|| normalize(root, member))
 }
 
@@ -272,19 +288,20 @@ pub fn add_member(root: &Path, member: &Path) -> anyhow::Result<()> {
     } else {
         None
     };
+    let entry = manifest_entry(root, Path::new(&member))?;
     update_manifest(root, |membership| {
         if let Some(id) = id {
             let previous: Vec<_> = membership
                 .member_ids
                 .iter()
-                .filter(|(path, existing)| *existing == &id && *path != &member)
+                .filter(|(path, existing)| *existing == &id && *path != &entry)
                 .map(|(path, _)| path.clone())
                 .collect();
             membership.explicit.retain(|path| !previous.contains(path));
             for path in previous {
                 membership.member_ids.remove(&path);
             }
-            membership.member_ids.insert(member.clone(), id);
+            membership.member_ids.insert(entry.clone(), id);
         }
         membership
             .excluded
@@ -294,7 +311,7 @@ pub fn add_member(root: &Path, member: &Path) -> anyhow::Result<()> {
             .iter()
             .any(|m| normalize(root, m) == Path::new(&member))
         {
-            membership.explicit.push(member);
+            membership.explicit.push(entry);
         }
         Ok(())
     })
@@ -335,12 +352,9 @@ pub fn remove_member(root: &Path, member: &Path) -> anyhow::Result<()> {
             before != membership.discovered.len() + membership.explicit.len(),
             "repository is not a workspace member"
         );
-        let member = member
-            .to_str()
-            .context("repository path is not UTF-8")?
-            .to_owned();
-        if !membership.excluded.contains(&member) {
-            membership.excluded.push(member);
+        let entry = manifest_entry(root, &member)?;
+        if !membership.excluded.contains(&entry) {
+            membership.excluded.push(entry);
         }
         Ok(())
     })
@@ -448,5 +462,37 @@ mod tests {
         );
         let below = tmp.path().join("alpha/src");
         assert_eq!(find_workspace_root(&below).as_deref(), Some(tmp.path()));
+    }
+
+    /// A removed repo stays removed after the workspace folder moves.
+    #[test]
+    fn exclusions_survive_the_workspace_moving() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, moved) = (tmp.path().join("ws"), tmp.path().join("ws_moved"));
+        std::fs::create_dir_all(root.join("alpha")).unwrap();
+        write_manifest(&root, &["alpha".to_string()]).unwrap();
+        remove_member(&root, &root.join("alpha")).unwrap();
+        std::fs::rename(&root, &moved).unwrap();
+        assert_eq!(
+            excluded_members(&moved).unwrap(),
+            vec![moved.join("alpha").canonicalize().unwrap()]
+        );
+    }
+
+    /// A member registered at a folder that is gone is found by its entry.
+    #[test]
+    fn a_gone_registered_location_falls_back_to_the_manifest_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("docs")).unwrap();
+        let membership = Membership {
+            explicit: vec!["docs".to_string()],
+            member_ids: BTreeMap::from([("docs".to_string(), "id".to_string())]),
+            ..Membership::default()
+        };
+        let locations = BTreeMap::from([("id".to_string(), tmp.path().join("old/docs"))]);
+        assert_eq!(
+            member_location(tmp.path(), &membership, &locations, "docs"),
+            tmp.path().join("docs").canonicalize().unwrap()
+        );
     }
 }
