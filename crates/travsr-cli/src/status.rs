@@ -290,7 +290,14 @@ pub fn run(verbose: bool) -> anyhow::Result<()> {
         let cwd = cwd.clone();
         std::thread::spawn(move || head_at(&cwd))
     };
-    let repo_root = find_git_root(&cwd)?;
+    let repo_root = match find_git_root(&cwd) {
+        Ok(root) => root,
+        // RFC-031 D4: a workspace root reports each member.
+        Err(e) => match travsr_store::workspace::find_workspace_root(&cwd) {
+            Some(ws) => return crate::workspace::status(&ws, verbose),
+            None => return Err(e),
+        },
+    };
     let head = head_handle.join().ok().flatten();
 
     let db_path = repo_root.join(".travsr").join("graph.db");
@@ -309,8 +316,16 @@ pub fn run(verbose: bool) -> anyhow::Result<()> {
             }
         };
 
-    let last_commit = payload.last_commit.as_deref().unwrap_or("(none)");
-    let phase_b_state = phase_b_state(&payload);
+    // A plain folder stores an internal `plain-<millis>` stamp there, not a commit.
+    let last_commit = match payload.last_commit.as_deref() {
+        _ if payload.vcs.as_deref() == Some("none") => "none (plain folder)",
+        Some(commit) => commit,
+        None => "(none)",
+    };
+    let mut phase_b_state = phase_b_state(&payload);
+    if payload.vcs.as_deref() == Some("none") {
+        phase_b_state = travsr_mcp::plain_wording(&phase_b_state);
+    }
     // RFC-021 P5: reranker state. Old daemons omit the field (serde default
     // empty) — suppress the segment then so mixed CLI/daemon versions stay clean.
     let rerank_segment = if payload.rerank.is_empty() {
@@ -322,6 +337,13 @@ pub fn run(verbose: bool) -> anyhow::Result<()> {
         "nodes: {} | edges: {} | schema: v{} | last_commit: {} | semantic: {}{}",
         payload.nodes, payload.edges, payload.schema, last_commit, phase_b_state, rerank_segment
     );
+    // RFC-031 D2: no git hooks here, so say what keeps the index fresh.
+    if payload.vcs.as_deref() == Some("none") {
+        println!(
+            "freshness: watcher (plain mode, no git; the whole folder is re-scanned when the \
+             daemon starts)"
+        );
+    }
 
     // #809: the daemon shed watch events because the indexer queue filled. A shed
     // event is recovered by the head reconcile or next commit, so this is not an
@@ -840,6 +862,7 @@ mod tests {
 
     fn payload(last: &str, phase_b: &str, dirty: bool) -> StatusPayload {
         StatusPayload {
+            vcs: None,
             nodes: 1,
             fts_nodes: 1,
             edges: 0,
