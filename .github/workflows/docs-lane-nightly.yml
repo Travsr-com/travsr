@@ -77,14 +77,6 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
-      # The gates are measured against arctic-embed-m-v1.5 and only that model:
-      # DOC_FLOOR and DOC_RERANK_FLOOR are raw score thresholds in one model's
-      # space (plan §13 item 2 is the open portability question). Pinning it
-      # here keeps a backend default change from being misread as an accuracy
-      # regression.
-      - name: Install embedding backend (arctic-embed-m-v1.5)
-        run: ./target/release/travsr embed init --backend arctic-embed-m-v1.5
-
       # `--semantic` builds Phase B synchronously, so the index is final before
       # any gate runs. Plain `init` deliberately leaves `phase_b_commit` unset
       # for the daemon to pick up, and Gate 5 stops and starts a daemon in the
@@ -98,6 +90,27 @@ jobs:
       # dominates.
       - name: Index this repo
         run: ./target/release/travsr init --semantic
+
+      # The gates are measured against arctic-embed-m-v1.5 and only that model:
+      # DOC_FLOOR and DOC_RERANK_FLOOR are raw score thresholds in one model's
+      # space (plan §13 item 2 is the open portability question). Pinning it
+      # here keeps a backend default change from being misread as an accuracy
+      # regression.
+      # Must run AFTER `travsr init`: `embed init` only writes the per-repo backend
+      # config (turning semantic search on for this repo) when .travsr/graph.db
+      # already exists. Run before init it only installs the sidecar globally, the
+      # repo stays unactivated, every docs query returns nothing and the gates are
+      # vacuous.
+      - name: Install embedding backend (arctic-embed-m-v1.5)
+        run: ./target/release/travsr embed init --backend arctic-embed-m-v1.5
+
+      - name: Assert this repo is activated for semantic search
+        run: |
+          ./target/release/travsr embed status | tee embed-status.txt
+          if grep -q 'Repo model *: not configured' embed-status.txt; then
+            echo '::error::embed init did not activate this repo (run it after travsr init)'
+            exit 1
+          fi
 
       - name: Build embeddings (code + doc spaces)
         run: ./target/release/travsr embed reindex
