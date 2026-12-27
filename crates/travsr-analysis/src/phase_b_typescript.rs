@@ -623,7 +623,7 @@ fn bound_without_node(call: tree_sitter::Node<'_>, name: &str, source: &[u8]) ->
                 return false;
             }
         }
-        if s.child_by_field_name("parameter").is_some_and(&is_name) {
+        if s.child_by_field_name("parameter").is_some_and(is_name) {
             return false;
         }
         let mut c = s.walk();
