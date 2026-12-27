@@ -1033,7 +1033,7 @@ impl LivePrecision {
     /// the shipping gate.
     pub fn precision(&self) -> Option<f64> {
         let verified = self.agree + self.disagree;
-        (verified > 0).then(|| self.agree as f64 / verified as f64)
+        (verified > 0).then_some(self.agree as f64 / verified as f64)
     }
 
     /// Fraction of live claims that could be checked at all.
